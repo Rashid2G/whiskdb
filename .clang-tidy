@@ -22,7 +22,11 @@ Checks: >
   -modernize-avoid-c-arrays,
   -cppcoreguidelines-owning-memory,
   -bugprone-easily-swappable-parameters,
-  -readability-function-cognitive-complexity
+  -readability-function-cognitive-complexity,
+  -readability-identifier-length,
+  -readability-implicit-bool-conversion,
+  -cppcoreguidelines-avoid-do-while,
+  -cppcoreguidelines-pro-bounds-array-to-pointer-decay
 
 WarningsAsErrors: ''
 HeaderFilterRegex: '(src|include|app)/.*'

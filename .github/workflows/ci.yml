@@ -26,7 +26,7 @@ jobs:
       - name: Install Build & WASM Toolchain Dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build g++-14 libsqlite3-dev clang lld clang-tidy python3
+          sudo apt-get install -y cmake ninja-build g++-14 libsqlite3-dev clang lld clang-19 clang-tidy-19 python3
 
       - name: Cache Wasmtime C API
         id: cache-wasmtime
@@ -44,23 +44,13 @@ jobs:
 
       - name: Verify Clang-Tidy & WASM Toolchain
         run: |
-          clang-tidy --version
+          clang-19 --version
+          clang-tidy-19 --version
           clang++ --target=wasm32 --version
           echo 'extern "C" int add(int a, int b) { return a + b; }' \
             | clang++ --target=wasm32 -std=c++23 -O2 -nostdlib -Wl,--no-entry -Wl,--export-all -x c++ - -o /tmp/ci_smoke.wasm
           ls -lh /tmp/ci_smoke.wasm
           rm -f /tmp/ci_smoke.wasm
-
-      - name: Configure & Run Clang-Tidy Static Analysis
-        run: |
-          cmake -S . -B build/tidy -G Ninja \
-            -DCMAKE_BUILD_TYPE=Debug \
-            -DCMAKE_C_COMPILER=clang \
-            -DCMAKE_CXX_COMPILER=clang++ \
-            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
-            -DWASMTIME_ROOT="${{ runner.temp }}/wasmtime-${{ env.WASMTIME_VERSION }}"
-          find src app -name '*.cpp' | sort | xargs clang-tidy -p build/tidy \
-            --warnings-as-errors='bugprone-use-after-move,bugprone-dangling-handle,bugprone-infinite-loop,clang-analyzer-core.*'
 
       - name: Configure Debug Build with Sanitizers (ASAN + UBSAN)
         env:
@@ -108,6 +98,17 @@ jobs:
           python3 clients/python/test_whiskdb_client.py --whiskdb-bin ./build/release/whiskdb
           ./build/release/whisk_bench --quick --mode memory_only
           ./build/release/whisk_bench --colocation --iterations 100
+
+      - name: Configure & Run Clang-Tidy Static Analysis
+        run: |
+          cmake -S . -B build/tidy -G Ninja \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_C_COMPILER=clang-19 \
+            -DCMAKE_CXX_COMPILER=clang++-19 \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+            -DWASMTIME_ROOT="${{ runner.temp }}/wasmtime-${{ env.WASMTIME_VERSION }}"
+          find src app -name '*.cpp' | sort | xargs clang-tidy-19 -p build/tidy \
+            --warnings-as-errors='bugprone-use-after-move,bugprone-dangling-handle,bugprone-infinite-loop,clang-analyzer-core.*'
 
   docs:
     name: Docs Build (MkDocs Strict)
