@@ -195,6 +195,43 @@ Result<WhiskListResult> WhiskClient::ListModules() {
     return out;
 }
 
+Result<WhiskDeleteResponse> WhiskClient::DeleteModule(std::string_view name) {
+    WhiskDeleteRequest del_req;
+    del_req.module_name = std::string(name);
+
+    Request req;
+    req.opcode = Opcode::WhiskDelete;
+    EncodeWhiskDeleteRequest(req.payload, del_req);
+
+    auto resp_res = client_.Send(req);
+    if (!resp_res) {
+        return MakeError(resp_res.error().Code(), resp_res.error().Message());
+    }
+
+    if (resp_res->status != ErrorCode::Ok) {
+        return std::unexpected(MakeServerError(*resp_res));
+    }
+
+    return DecodeWhiskDeleteResponse(resp_res->payload);
+}
+
+Result<std::string> WhiskClient::GetStats() {
+    Request req;
+    req.opcode = Opcode::Stats;
+    req.payload.clear();
+
+    auto resp_res = client_.Send(req);
+    if (!resp_res) {
+        return MakeError(resp_res.error().Code(), resp_res.error().Message());
+    }
+
+    if (resp_res->status != ErrorCode::Ok) {
+        return std::unexpected(MakeServerError(*resp_res));
+    }
+
+    return std::string(reinterpret_cast<const char*>(resp_res->payload.data()), resp_res->payload.size());
+}
+
 Result<std::string> WhiskClient::Snapshot() {
     Request req;
     req.opcode = Opcode::Snapshot;

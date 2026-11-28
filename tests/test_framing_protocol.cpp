@@ -66,7 +66,9 @@ void test_protocol_request() {
         Opcode::WhiskCall,
         Opcode::WhiskList,
         Opcode::Logs,
-        Opcode::Snapshot
+        Opcode::Snapshot,
+        Opcode::WhiskDelete,
+        Opcode::Stats
     };
 
     for (auto op : valid_opcodes) {
@@ -82,24 +84,24 @@ void test_protocol_request() {
         assert(frame.size() == 9);
 
         // Full frame decode
-        auto dec_res = DecodeRequest(frame);
+        auto dec_res = DecodeRequestFrame(frame);
         assert(dec_res.has_value());
         assert(dec_res->opcode == op);
         assert(dec_res->payload == req.payload);
 
         // Frame body only (without 4-byte header)
         std::span<const uint8_t> body(frame.data() + 4, frame.size() - 4);
-        auto dec_body_res = DecodeRequest(body);
+        auto dec_body_res = DecodeRequestBody(body);
         assert(dec_body_res.has_value());
         assert(dec_body_res->opcode == op);
         assert(dec_body_res->payload == req.payload);
     }
 
-    // Bad/unknown opcodes: 0x00, 0x08, 0xFF
-    const std::vector<uint8_t> bad_opcodes = {0x00, 0x08, 0x09, 0x55, 0xFF};
+    // Bad/unknown opcodes: 0x00, 0x0A, 0xFF
+    const std::vector<uint8_t> bad_opcodes = {0x00, 0x0A, 0x55, 0xFF};
     for (uint8_t bad_op : bad_opcodes) {
         std::vector<uint8_t> body = {bad_op, 0x11, 0x22};
-        auto res = DecodeRequest(body);
+        auto res = DecodeRequestBody(body);
         assert(!res.has_value());
         assert(res.error().Code() == ErrorCode::UnknownOpcode);
     }
@@ -107,7 +109,7 @@ void test_protocol_request() {
     // Truncated request body (0 bytes)
     {
         std::vector<uint8_t> empty_body;
-        auto res = DecodeRequest(empty_body);
+        auto res = DecodeRequestBody(empty_body);
         assert(!res.has_value());
         assert(res.error().Code() == ErrorCode::ProtocolError);
     }
@@ -131,7 +133,7 @@ void test_protocol_response() {
         assert(frame.size() == 18);
 
         // Full frame decode
-        auto dec = DecodeResponse(frame);
+        auto dec = DecodeResponseFrame(frame);
         assert(dec.has_value());
         assert(dec->status == ErrorCode::Ok);
         assert(dec->exec_us == 9876543210ULL);
@@ -139,7 +141,7 @@ void test_protocol_response() {
 
         // Frame body only
         std::span<const uint8_t> body(frame.data() + 4, frame.size() - 4);
-        auto dec_body = DecodeResponse(body);
+        auto dec_body = DecodeResponseBody(body);
         assert(dec_body.has_value());
         assert(dec_body->status == ErrorCode::Ok);
         assert(dec_body->exec_us == 9876543210ULL);
@@ -157,7 +159,7 @@ void test_protocol_response() {
         std::vector<uint8_t> frame;
         EncodeResponse(frame, resp);
 
-        auto dec = DecodeResponse(frame);
+        auto dec = DecodeResponseFrame(frame);
         assert(dec.has_value());
         assert(dec->status == ErrorCode::PayloadTooLarge);
         assert(dec->exec_us == 0);
@@ -167,9 +169,37 @@ void test_protocol_response() {
     // Truncated response (< 10 bytes body)
     {
         std::vector<uint8_t> trunc_body = {0x00, 0x00, 0x01, 0x02}; // only 4 bytes instead of 10
-        auto res = DecodeResponse(trunc_body);
+        auto res = DecodeResponseBody(trunc_body);
         assert(!res.has_value());
         assert(res.error().Code() == ErrorCode::ProtocolError);
+    }
+}
+
+void test_protocol_framing_edge_cases() {
+    std::println("Running test_protocol_framing_edge_cases...");
+
+    // Regression: DecodeRequestBody must NOT treat first 4 bytes == body.size() - 4 as length header!
+    {
+        // First 4 bytes spell 0x00000005 (= 9 - 4), byte 0 is invalid opcode 0x00, byte 4 is 0x01 (Ping).
+        std::vector<uint8_t> ambiguous_body = {0x00, 0x00, 0x00, 0x05, 0x01, 'P', 'I', 'N', 'G'};
+        auto res = DecodeRequestBody(ambiguous_body);
+        assert(!res.has_value());
+        assert(res.error().Code() == ErrorCode::UnknownOpcode);
+    }
+
+    // Truncated full frame (< 4 bytes header)
+    {
+        std::vector<uint8_t> short_frame = {0x00, 0x00, 0x01};
+        assert(!DecodeRequestFrame(short_frame).has_value());
+        assert(!DecodeResponseFrame(short_frame).has_value());
+    }
+
+    // Frame length header mismatch with actual frame bytes
+    {
+        std::vector<uint8_t> bad_frame = {0x00, 0x00, 0x00, 0x10, 0x01, 'P'}; // claims 16 bytes, only 2 follow
+        auto req_res = DecodeRequestFrame(bad_frame);
+        assert(!req_res.has_value());
+        assert(req_res.error().Code() == ErrorCode::ProtocolError);
     }
 }
 
@@ -178,6 +208,7 @@ int main() {
     test_framing_boundaries();
     test_protocol_request();
     test_protocol_response();
+    test_protocol_framing_edge_cases();
     std::println("=== All Framing & Protocol Tests Passed! ===");
     return 0;
 }

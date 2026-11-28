@@ -24,13 +24,14 @@ class TcpSession;
 /**
  * @brief Multi-threaded Asio asynchronous TCP server for WhiskDB.
  *
- * NOTE: Request handler invocations are synchronous on the Asio I/O threads.
- * If handlers perform heavy compute or blocking operations, this can stall the
- * respective I/O thread.
+ * I/O threads handle non-blocking socket framing and enqueue decoded requests
+ * onto a bounded per-session FIFO queue executed on a worker thread pool so
+ * blocking operations (such as WAL group commit) never stall Asio I/O threads.
  */
 class Server {
 public:
-    Server(std::string host, uint16_t port, RequestHandler handler, idx_t io_threads = 2);
+    Server(std::string host, uint16_t port, RequestHandler handler, idx_t io_threads = 2,
+           idx_t worker_threads = 16);
     ~Server();
 
     Server(const Server&) = delete;
@@ -48,6 +49,7 @@ private:
     void DoAccept();
     void RegisterSession(const std::shared_ptr<TcpSession>& session);
     void UnregisterSession(const std::shared_ptr<TcpSession>& session);
+    asio::thread_pool::executor_type WorkerExecutor() noexcept { return request_pool_.get_executor(); }
 
     friend class TcpSession;
 
@@ -59,6 +61,7 @@ private:
     idx_t io_threads_count_{2};
 
     asio::io_context io_context_;
+    asio::thread_pool request_pool_;
     std::unique_ptr<asio::ip::tcp::acceptor> acceptor_;
     std::vector<std::thread> worker_threads_;
     std::atomic<bool> is_running_{false};

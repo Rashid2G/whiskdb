@@ -361,4 +361,54 @@ Result<LogsRequest> DecodeLogsRequest(std::span<const uint8_t> in) {
     return MakeError(ErrorCode::ProtocolError, "Invalid LogsRequest payload length (expected 0 or 4 bytes)");
 }
 
+// ============================================================================
+// Opcode::WhiskDelete Codecs
+// ============================================================================
+
+Result<void> EncodeWhiskDeleteRequest(std::vector<uint8_t>& out, const WhiskDeleteRequest& req) {
+    if (req.module_name.empty()) {
+        return MakeError(ErrorCode::InvalidArgument, "module_name cannot be empty");
+    }
+    WriteStringBE(out, req.module_name);
+    return {};
+}
+
+Result<WhiskDeleteRequest> DecodeWhiskDeleteRequest(std::span<const uint8_t> in) {
+    auto name_res = ReadStringBE(in);
+    if (!name_res) {
+        return MakeError(name_res.error().Code(), name_res.error().Message());
+    }
+    if (name_res->empty()) {
+        return MakeError(ErrorCode::ProtocolError, "module_name cannot be empty");
+    }
+    if (!in.empty()) {
+        return MakeError(ErrorCode::ProtocolError, "Trailing extra bytes in WhiskDeleteRequest");
+    }
+    return WhiskDeleteRequest{.module_name = std::move(*name_res)};
+}
+
+void EncodeWhiskDeleteResponse(std::vector<uint8_t>& out, const WhiskDeleteResponse& resp) {
+    WriteStringBE(out, resp.module_name);
+    out.push_back(resp.deleted ? 1 : 0);
+}
+
+Result<WhiskDeleteResponse> DecodeWhiskDeleteResponse(std::span<const uint8_t> in) {
+    auto name_res = ReadStringBE(in);
+    if (!name_res) {
+        return MakeError(name_res.error().Code(), name_res.error().Message());
+    }
+    if (in.empty()) {
+        return MakeError(ErrorCode::ProtocolError, "Truncated deleted flag in WhiskDeleteResponse");
+    }
+    bool deleted = (in[0] != 0);
+    in = in.subspan(1);
+    if (!in.empty()) {
+        return MakeError(ErrorCode::ProtocolError, "Trailing extra bytes in WhiskDeleteResponse");
+    }
+    return WhiskDeleteResponse{
+        .module_name = std::move(*name_res),
+        .deleted = deleted
+    };
+}
+
 } // namespace database

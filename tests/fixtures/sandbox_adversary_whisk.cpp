@@ -101,3 +101,35 @@ WHISK_FUNC(escape_transaction_attack) {
     out.append_char('}');
     return whisk::Error(out.view());
 }
+
+WHISK_FUNC(sql_sandbox_escape_attack) {
+    (void)whisk::Exec("INSERT INTO safety_items (id, label) VALUES (10, 'dirty_sandbox')");
+    int64_t attach_rc = whisk::Exec("ATTACH DATABASE '/tmp/pwn.db' AS pwn");
+    int64_t pragma_rc = whisk::Exec("PRAGMA journal_mode = WAL");
+    int64_t vacuum_rc = whisk::Exec("VACUUM");
+    int64_t begin_rc = whisk::Exec("/* bypass */ BEGIN");
+
+    whisk::Buf<256> out;
+    out.append("{\"attach_rc\":");
+    out.append_int(attach_rc);
+    out.append(",\"pragma_rc\":");
+    out.append_int(pragma_rc);
+    out.append(",\"vacuum_rc\":");
+    out.append_int(vacuum_rc);
+    out.append(",\"begin_rc\":");
+    out.append_int(begin_rc);
+    out.append_char('}');
+    return whisk::Error(out.view());
+}
+
+WHISK_FUNC(runaway_cte_attack) {
+    (void)whisk::Exec("INSERT INTO safety_items (id, label) VALUES (11, 'dirty_cte')");
+    whisk::StrView res = whisk::Query(
+        "WITH RECURSIVE inf(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM inf) SELECT COUNT(*) FROM inf");
+    (void)res;
+    whisk::Buf<128> out;
+    out.append("{\"query_status\":");
+    out.append_int(static_cast<int64_t>(whisk::LastQueryStatus()));
+    out.append_char('}');
+    return whisk::Error(out.view());
+}

@@ -2,7 +2,6 @@
 host = "0.0.0.0"
 port = 8080
 data_dir = "./data"
-page_size = 4096
 
 # Durability mode: strict | group_commit | relaxed | memory_only
 durability_mode = "group_commit"

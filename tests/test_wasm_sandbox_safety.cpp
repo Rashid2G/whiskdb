@@ -242,6 +242,43 @@ void RunSandboxSafetySuite() {
         VerifyPostFaultLiveness(engine, port, next_liveness_id);
     }
 
+    // =========================================================================
+    // Scenario 7: sql_sandbox_escape_attack (ATTACH, mutating PRAGMA, VACUUM, comment-BEGIN)
+    // =========================================================================
+    {
+        std::println("--- [7/8] Testing sql_sandbox_escape_attack ---");
+        const int64_t before_rows = CountRows(engine, "safety_items");
+        auto sbox_res = engine.CallWhisk("adversary", "sql_sandbox_escape_attack", "{}");
+        assert(!sbox_res.has_value());
+
+        const int64_t denied = -static_cast<int64_t>(ErrorCode::AccessDenied);
+        const int64_t invalid = -static_cast<int64_t>(ErrorCode::InvalidArgument);
+        const std::string expected_json = std::format(
+            R"({{"attach_rc":{},"pragma_rc":{},"vacuum_rc":{},"begin_rc":{}}})",
+            denied, denied, denied, invalid);
+        assert(sbox_res.error().Message().find(expected_json) != std::string::npos);
+        assert(CountRows(engine, "safety_items") == before_rows);
+
+        VerifyPostFaultLiveness(engine, port, next_liveness_id);
+    }
+
+    // =========================================================================
+    // Scenario 8: runaway_cte_attack (SQLite progress_handler interrupts infinite CTE)
+    // =========================================================================
+    {
+        std::println("--- [8/8] Testing runaway_cte_attack ---");
+        const int64_t before_rows = CountRows(engine, "safety_items");
+        auto cte_res = engine.CallWhisk("adversary", "runaway_cte_attack", "{}");
+        assert(!cte_res.has_value());
+
+        const int64_t timeout_rc = -static_cast<int64_t>(ErrorCode::Timeout);
+        const std::string expected_json = std::format(R"({{"query_status":{}}})", timeout_rc);
+        assert(cte_res.error().Message().find(expected_json) != std::string::npos);
+        assert(CountRows(engine, "safety_items") == before_rows);
+
+        VerifyPostFaultLiveness(engine, port, next_liveness_id);
+    }
+
     engine.StopServer();
     std::error_code ec;
     std::filesystem::remove_all(temp_dir, ec);

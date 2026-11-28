@@ -263,7 +263,7 @@ void TestCounterWhiskE2E() {
 }
 
 void TestSdkErgonomicsInWasm() {
-    constexpr std::string_view kErgonomicsTestCpp = R"(
+    constexpr std::string_view kErgonomicsTestCpp = R"cpp(
 #include "whisk_guest.hpp"
 
 WHISK_FUNC(test_buf_formatting) {
@@ -333,7 +333,93 @@ WHISK_FUNC(test_query_helpers) {
 
     return whisk::Ok("{\"all_helpers_passed\":true}");
 }
-)";
+
+WHISK_FUNC(test_sdk_v2_features) {
+    whisk::StrView args = WHISK_ARGS();
+
+    // Depth-aware JSON parsing: must ignore "id" inside nested objects and string literals
+    int64_t top_id = 0;
+    if (!whisk::JsonGetInt(args, "id", top_id) || top_id != 42) {
+        return whisk::Error("wrong top-level id");
+    }
+
+    double price = 0.0;
+    if (!whisk::JsonGetDouble(args, "price", price) || price < 19.74 || price > 19.76) {
+        return whisk::Error("failed JsonGetDouble");
+    }
+
+    bool active = false;
+    bool disabled = true;
+    if (!whisk::JsonGetBool(args, "active", active) || !active) {
+        return whisk::Error("failed JsonGetBool active");
+    }
+    if (!whisk::JsonGetBool(args, "disabled", disabled) || disabled) {
+        return whisk::Error("failed JsonGetBool disabled");
+    }
+
+    char unesc_buf[128];
+    whisk::StrView unesc_msg;
+    if (!whisk::JsonGetStrUnescaped(args, "escaped", unesc_buf, sizeof(unesc_buf), unesc_msg) ||
+        !unesc_msg.equals("hi\n\"q\"A")) {
+        return whisk::Error("failed JsonGetStrUnescaped");
+    }
+
+    // Bugfix check: append_double on <= -1e18 must produce "null" not "-null"
+    whisk::Buf<32> dbl_buf;
+    dbl_buf.append_double(-1e20);
+    if (!dbl_buf.view().equals("null")) {
+        return whisk::Error("append_double(-1e20) did not emit null");
+    }
+
+    // Overflow-safe Ok(): reject > 256 KiB instead of truncating invalid JSON
+    static char g_oversize_payload[256 * 1024 + 16];
+    for (size_t i = 0; i < sizeof(g_oversize_payload); ++i) {
+        g_oversize_payload[i] = 'a';
+    }
+    if (whisk::Ok(whisk::StrView(g_oversize_payload, sizeof(g_oversize_payload))) == 0) {
+        return whisk::Error("Ok() should reject >256 KiB payload");
+    }
+
+    // Host ABI v2: NowMs, LastInsertRowId, LastError
+    if (whisk::NowMs() < 1700000000000LL) {
+        return whisk::Error("unexpected NowMs");
+    }
+    if (whisk::Exec("CREATE TABLE IF NOT EXISTS sdk_v2 (id INTEGER PRIMARY KEY AUTOINCREMENT, label TEXT, val REAL)") < 0) {
+        return whisk::Error("create sdk_v2 failed");
+    }
+    if (whisk::Exec("INSERT INTO sdk_v2 (label, val) VALUES ('line1\n\"ok\"', 12.5)") != 1 ||
+        whisk::LastInsertRowId() != 1) {
+        return whisk::Error("LastInsertRowId mismatch");
+    }
+
+    if (whisk::Exec("SELECT * FROM nonexistent_table_sdk_v2") >= 0 || whisk::LastError().empty()) {
+        return whisk::Error("expected LastError after failing SQL");
+    }
+
+    // QueryInto + QueryCursor
+    char qbuf[4096];
+    whisk::StrView qres = whisk::QueryInto(
+        qbuf, sizeof(qbuf),
+        "SELECT id, val, label, NULL FROM sdk_v2 ORDER BY id");
+    whisk::QueryCursor cursor(qres);
+    if (!cursor.Valid() || cursor.RowCount() != 1 || cursor.Empty()) {
+        return whisk::Error("QueryCursor row count mismatch");
+    }
+    int64_t row_id = 0;
+    double row_val = 0.0;
+    whisk::StrView row_label;
+    char label_scratch[128];
+    if (!cursor.GetInt(0, 0, row_id) || row_id != 1 ||
+        !cursor.GetDouble(0, 1, row_val) || row_val < 12.4 || row_val > 12.6 ||
+        !cursor.GetStrUnescaped(0, 2, label_scratch, sizeof(label_scratch), row_label) ||
+        !row_label.equals("line1\n\"ok\"") ||
+        !cursor.IsNull(0, 3)) {
+        return whisk::Error("QueryCursor cell decode failed");
+    }
+
+    return whisk::Ok("{\"sdk_v2\":\"ok\"}");
+}
+)cpp";
 
     std::filesystem::path temp_dir = std::filesystem::temp_directory_path() / "whisk_sdk_tests";
     auto wasm_bytes_res = CompileWhiskSourceToWasm(kErgonomicsTestCpp, temp_dir, "test_ergonomics");
@@ -381,6 +467,15 @@ WHISK_FUNC(test_query_helpers) {
     assert(rc3 == 0);
     std::string res3 = guest.ReadResult();
     assert(res3.find("\"all_helpers_passed\":true") != std::string::npos);
+
+    // 4. Test Guest SDK v2 (depth-aware JSON, unescape, append_double fix, QueryInto/QueryCursor, ABI v2)
+    std::string v2_json =
+        R"({"meta":{"id":999},"note":"\"id\":777","id":42,"price":19.75,"active":true,"disabled":false,"escaped":"hi\n\"q\"\u0041"})";
+    int32_t v2_ptr = guest.AllocAndWriteString(v2_json);
+    int32_t rc4 = guest.CallFunc("test_sdk_v2_features", v2_ptr, static_cast<int32_t>(v2_json.size()));
+    assert(rc4 == 0);
+    std::string res4 = guest.ReadResult();
+    assert(res4.find("\"sdk_v2\":\"ok\"") != std::string::npos);
 }
 
 } // namespace

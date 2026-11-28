@@ -21,6 +21,10 @@ using namespace database;
 
 namespace {
 
+#ifndef WHISKDB_VERSION
+#define WHISKDB_VERSION "0.1.0"
+#endif
+
 constexpr idx_t SHA256_SHORT_LEN = 12;
 
 void PrintUsage(std::FILE* out) {
@@ -36,6 +40,8 @@ void PrintUsage(std::FILE* out) {
     std::println(out, "  publish <module_name> <file.wasm>         Publish a WebAssembly Whisk module");
     std::println(out, "  call <module> <func> [json_args]          Invoke a Whisk function (default args: \"{{}}\")");
     std::println(out, "  list                                      List deployed Whisk modules");
+    std::println(out, "  delete <module_name>                      Delete a deployed Whisk module");
+    std::println(out, "  stats                                     Display server runtime statistics");
     std::println(out, "  logs [-n <limit> | --lines <limit>]       Print server execution logs (default: 200)");
     std::println(out, "  snapshot                                  Trigger server snapshot");
     std::println(out, "");
@@ -43,6 +49,7 @@ void PrintUsage(std::FILE* out) {
     std::println(out, "  --host H                                  Server hostname or IP (default: 127.0.0.1)");
     std::println(out, "  --port P                                  Server port (default: 8080)");
     std::println(out, "  --json                                    Output machine-readable JSON");
+    std::println(out, "  -v, --version                             Print version and exit");
     std::println(out, "  -h, --help                                Show this help message");
 }
 
@@ -276,6 +283,9 @@ int RunRepl(WhiskClient& client) {
                     std::println("  .publish <module_name> <file.wasm>   Publish a WebAssembly Whisk module");
                     std::println("  .call <module> <func> [json_args]    Invoke a Whisk function");
                     std::println("  .list                                List deployed Whisk modules");
+                    std::println("  .delete <module_name>                Delete a deployed Whisk module");
+                    std::println("  .stats                               Display server runtime statistics");
+                    std::println("  .tables                              List SQL tables in the database");
                     std::println("  .logs [N]                            Print server logs (default: 200)");
                     std::println("  .snapshot                            Trigger server snapshot");
                     std::println("  .quit                                Exit the REPL");
@@ -328,6 +338,39 @@ int RunRepl(WhiskClient& client) {
                         PrintReplError(ErrorText(list_res.error()));
                     } else {
                         PrintListResult(*list_res, false);
+                    }
+                    continue;
+                }
+                if (cmd == ".delete") {
+                    std::string_view mod_name = NextToken(rest);
+                    if (mod_name.empty() || !TrimView(rest).empty()) {
+                        PrintReplError("usage: .delete <module_name>");
+                        continue;
+                    }
+                    auto del_res = client.DeleteModule(mod_name);
+                    if (!del_res) {
+                        PrintReplError(ErrorText(del_res.error()));
+                    } else {
+                        std::println("Deleted module '{}'", del_res->module_name);
+                    }
+                    continue;
+                }
+                if (cmd == ".stats") {
+                    auto stats_res = client.GetStats();
+                    if (!stats_res) {
+                        PrintReplError(ErrorText(stats_res.error()));
+                    } else {
+                        std::println("{}", *stats_res);
+                    }
+                    continue;
+                }
+                if (cmd == ".tables") {
+                    auto res = client.Query(
+                        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name;");
+                    if (!res) {
+                        PrintReplError(ErrorText(res.error()));
+                    } else {
+                        std::print("{}", FormatResultTable(*res));
                     }
                     continue;
                 }
@@ -451,6 +494,9 @@ int main(int argc, char* argv[]) {
             port = *port_opt;
         } else if (arg == "--json") {
             output_json = true;
+        } else if (arg == "-v" || arg == "--version") {
+            std::println("whisk {}", WHISKDB_VERSION);
+            return 0;
         } else if (arg == "-h" || arg == "--help") {
             PrintUsage(stdout);
             return 0;
@@ -725,6 +771,40 @@ int main(int argc, char* argv[]) {
         return 0;
     }
 
+    if (command == "delete") {
+        if (command_args.size() != 1) {
+            std::println(stderr, "error: usage: whisk delete <module_name>");
+            return 2;
+        }
+        auto del_res = client.DeleteModule(command_args[0]);
+        if (!del_res) {
+            std::println(stderr, "error: {}", ErrorText(del_res.error()));
+            return 1;
+        }
+        if (output_json) {
+            std::println("{{\"module_name\":\"{}\",\"deleted\":{}}}",
+                         EscapeJsonString(del_res->module_name),
+                         del_res->deleted ? "true" : "false");
+        } else {
+            std::println("Deleted module '{}'", del_res->module_name);
+        }
+        return 0;
+    }
+
+    if (command == "stats") {
+        if (!command_args.empty()) {
+            std::println(stderr, "error: usage: whisk stats");
+            return 2;
+        }
+        auto stats_res = client.GetStats();
+        if (!stats_res) {
+            std::println(stderr, "error: {}", ErrorText(stats_res.error()));
+            return 1;
+        }
+        std::println("{}", *stats_res);
+        return 0;
+    }
+
     if (command == "logs") {
         idx_t limit = LogsRequest::DEFAULT_LIMIT;
         for (idx_t k = 0; k < command_args.size(); ++k) {
@@ -775,9 +855,24 @@ int main(int argc, char* argv[]) {
             std::println(stderr, "error: {}", ErrorText(logs_res.error()));
             return 1;
         }
-        std::print("{}", *logs_res);
-        if (!logs_res->empty() && logs_res->back() != '\n') {
-            std::println("");
+        if (output_json) {
+            std::vector<std::string> lines;
+            std::string_view sv(*logs_res);
+            while (!sv.empty()) {
+                const size_t nl = sv.find('\n');
+                if (nl == std::string_view::npos) {
+                    lines.emplace_back(sv);
+                    break;
+                }
+                lines.emplace_back(sv.substr(0, nl));
+                sv.remove_prefix(nl + 1);
+            }
+            std::println("{}", FormatJsonStringArray(lines));
+        } else {
+            std::print("{}", *logs_res);
+            if (!logs_res->empty() && logs_res->back() != '\n') {
+                std::println("");
+            }
         }
         return 0;
     }

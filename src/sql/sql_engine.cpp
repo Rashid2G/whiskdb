@@ -30,6 +30,19 @@ struct ScopedStmtFinalizer {
     }
 };
 
+bool EqualsIgnoreCase(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(a[i])) !=
+            std::tolower(static_cast<unsigned char>(b[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool IsCatalogTable(const char* name) {
     if (name == nullptr) {
         return false;
@@ -39,15 +52,10 @@ bool IsCatalogTable(const char* name) {
     if (s.size() < prefix.size()) {
         return false;
     }
-    for (size_t i = 0; i < prefix.size(); ++i) {
-        if (std::tolower(static_cast<unsigned char>(s[i])) != prefix[i]) {
-            return false;
-        }
-    }
-    return true;
+    return EqualsIgnoreCase(s.substr(0, prefix.size()), prefix);
 }
 
-bool IsDdlStatement(std::string_view sql) {
+std::string_view ExtractLeadingKeyword(std::string_view sql) noexcept {
     size_t pos = 0;
     while (pos < sql.size()) {
         if (std::isspace(static_cast<unsigned char>(sql[pos]))) {
@@ -70,41 +78,93 @@ bool IsDdlStatement(std::string_view sql) {
             }
             if (pos + 1 < sql.size()) {
                 pos += 2;
+            } else {
+                pos = sql.size();
             }
             continue;
         }
         break;
     }
     if (pos >= sql.size()) {
-        return false;
+        return {};
     }
     size_t end = pos;
-    while (end < sql.size() && std::isalpha(static_cast<unsigned char>(sql[end]))) {
+    while (end < sql.size() && (std::isalnum(static_cast<unsigned char>(sql[end])) || sql[end] == '_')) {
         end++;
     }
-    std::string_view word = sql.substr(pos, end - pos);
-    auto iequals = [](std::string_view a, std::string_view b) {
-        if (a.size() != b.size()) {
-            return false;
-        }
-        for (size_t i = 0; i < a.size(); ++i) {
-            if (std::tolower(static_cast<unsigned char>(a[i])) !=
-                std::tolower(static_cast<unsigned char>(b[i]))) {
-                return false;
-            }
-        }
-        return true;
-    };
-    return iequals(word, "CREATE") || iequals(word, "DROP") || iequals(word, "ALTER");
+    return sql.substr(pos, end - pos);
 }
+
+bool IsDdlStatement(std::string_view sql) noexcept {
+    std::string_view word = ExtractLeadingKeyword(sql);
+    return EqualsIgnoreCase(word, "CREATE") || EqualsIgnoreCase(word, "DROP") ||
+           EqualsIgnoreCase(word, "ALTER");
+}
+
+bool IsVacuumStatement(std::string_view sql) noexcept {
+    return EqualsIgnoreCase(ExtractLeadingKeyword(sql), "VACUUM");
+}
+
+bool IsAllowedPragma(const char* pragma_name, const char* pragma_arg) noexcept {
+    if (pragma_name == nullptr) {
+        return false;
+    }
+    std::string_view name(pragma_name);
+    // Schema introspection pragmas never mutate state (even with a table argument)
+    if (EqualsIgnoreCase(name, "table_info") ||
+        EqualsIgnoreCase(name, "table_xinfo") ||
+        EqualsIgnoreCase(name, "table_list") ||
+        EqualsIgnoreCase(name, "index_list") ||
+        EqualsIgnoreCase(name, "index_info") ||
+        EqualsIgnoreCase(name, "foreign_key_list")) {
+        return true;
+    }
+    // State-reading pragmas are allowed only in read-only form (no assignment argument)
+    if (pragma_arg == nullptr &&
+        (EqualsIgnoreCase(name, "database_list") ||
+         EqualsIgnoreCase(name, "foreign_keys") ||
+         EqualsIgnoreCase(name, "compile_options") ||
+         EqualsIgnoreCase(name, "journal_mode") ||
+         EqualsIgnoreCase(name, "temp_store") ||
+         EqualsIgnoreCase(name, "synchronous") ||
+         EqualsIgnoreCase(name, "page_count"))) {
+        return true;
+    }
+    return false;
+}
+
+struct ScopedProgressHandler {
+    sqlite3* db{nullptr};
+    ~ScopedProgressHandler() {
+        if (db != nullptr) {
+            sqlite3_progress_handler(db, 0, nullptr, nullptr);
+        }
+    }
+};
+
+struct ScopedInternalTxGuard {
+    std::atomic<int>* depth{nullptr};
+    explicit ScopedInternalTxGuard(std::atomic<int>* d) noexcept : depth(d) {
+        if (depth != nullptr) {
+            depth->fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    ~ScopedInternalTxGuard() {
+        if (depth != nullptr) {
+            depth->fetch_sub(1, std::memory_order_release);
+        }
+    }
+};
 
 } // namespace
 
 SqlEngine::SqlEngine(PrivateTag, sqlite3* db, idx_t cache_capacity)
     : db_(db),
       statement_cache_(std::make_unique<StatementCache>(cache_capacity)),
-      internal_catalog_depth_(0) {
+      internal_catalog_depth_(0),
+      internal_tx_depth_(0) {
     if (db_ != nullptr) {
+        ConfigureLimitsAndGuards();
         sqlite3_set_authorizer(db_, &SqlEngine::AuthorizerCallback, this);
     }
 }
@@ -155,12 +215,51 @@ SqlEngine::CatalogWriteGuard SqlEngine::AcquireCatalogWriteGuard() {
     return CatalogWriteGuard(this);
 }
 
+void SqlEngine::ConfigureLimitsAndGuards() {
+    if (db_ == nullptr) {
+        return;
+    }
+    sqlite3_db_config(db_, SQLITE_DBCONFIG_DEFENSIVE, 1, nullptr);
+    sqlite3_limit(db_, SQLITE_LIMIT_LENGTH, 16 * 1024 * 1024);
+    sqlite3_limit(db_, SQLITE_LIMIT_SQL_LENGTH, 1 * 1024 * 1024);
+    sqlite3_limit(db_, SQLITE_LIMIT_COMPOUND_SELECT, 64);
+    sqlite3_limit(db_, SQLITE_LIMIT_EXPR_DEPTH, 256);
+}
+
+int SqlEngine::ProgressHandlerCallback(void* user_data) {
+    auto* self = static_cast<SqlEngine*>(user_data);
+    if (self == nullptr) {
+        return 0;
+    }
+    self->sql_step_count_ += 1000;
+    if (self->max_sql_steps_ > 0 && self->sql_step_count_ > self->max_sql_steps_) {
+        return 1;
+    }
+    return 0;
+}
+
 int SqlEngine::AuthorizerCallback(void* user_data, int action_code, const char* arg1,
                                   const char* arg2, const char* /*db_name*/,
                                   const char* /*trigger_or_view*/) {
     auto* self = static_cast<SqlEngine*>(user_data);
     if (self == nullptr) {
         return SQLITE_OK;
+    }
+
+    // Never allow filesystem database attachment or detachment from inside the in-memory sandbox
+    if (action_code == SQLITE_ATTACH || action_code == SQLITE_DETACH) {
+        return SQLITE_DENY;
+    }
+
+    // Only allow safe read-only introspection pragmas
+    if (action_code == SQLITE_PRAGMA && !IsAllowedPragma(arg1, arg2)) {
+        return SQLITE_DENY;
+    }
+
+    // Block explicit transaction/savepoint statements outside TransactionGuard
+    if (self->internal_tx_depth_.load(std::memory_order_acquire) == 0 &&
+        (action_code == SQLITE_TRANSACTION || action_code == SQLITE_SAVEPOINT)) {
+        return SQLITE_DENY;
     }
 
     if (self->internal_catalog_depth_.load(std::memory_order_acquire) == 0) {
@@ -188,6 +287,10 @@ int SqlEngine::AuthorizerCallback(void* user_data, int action_code, const char* 
 }
 
 Error SqlEngine::MakeSqliteError(int rc, std::string_view override_msg) const {
+    if ((rc & 0xFF) == SQLITE_INTERRUPT) {
+        return Error(ErrorCode::Timeout, "SQL statement exceeded execution step limit");
+    }
+
     std::string msg;
     if (!override_msg.empty()) {
         msg = std::string(override_msg);
@@ -199,6 +302,8 @@ Error SqlEngine::MakeSqliteError(int rc, std::string_view override_msg) const {
     ErrorCode code = ErrorCode::InvalidArgument;
     if ((rc & 0xFF) == SQLITE_AUTH) {
         code = ErrorCode::AccessDenied;
+    } else if ((rc & 0xFF) == SQLITE_TOOBIG) {
+        code = ErrorCode::PayloadTooLarge;
     } else if (rc == SQLITE_NOMEM) {
         code = ErrorCode::OutOfMemory;
     } else if (msg.find("no such table") != std::string::npos) {
@@ -220,6 +325,9 @@ Result<QueryResult> SqlEngine::Execute(std::string_view sql, std::span<const Val
     auto first_non_space = std::find_if_not(sql.begin(), sql.end(), is_space);
     if (first_non_space == sql.end()) {
         return MakeError(ErrorCode::InvalidArgument, "SQL statement is empty");
+    }
+    if (IsVacuumStatement(sql)) {
+        return MakeError(ErrorCode::AccessDenied, "VACUUM is forbidden in WhiskDB");
     }
 
     const bool internal_bypass = (internal_catalog_depth_.load(std::memory_order_acquire) > 0);
@@ -324,7 +432,13 @@ Result<QueryResult> SqlEngine::Execute(std::string_view sql, std::span<const Val
         }
     }
 
-    // Step statement and fetch rows
+    // Step statement and fetch rows under a step-budget progress handler
+    sql_step_count_ = 0;
+    ScopedProgressHandler progress_guard{max_sql_steps_ > 0 ? db_ : nullptr};
+    if (max_sql_steps_ > 0) {
+        sqlite3_progress_handler(db_, 1000, &SqlEngine::ProgressHandlerCallback, this);
+    }
+
     while (true) {
         int step_rc = sqlite3_step(stmt);
         if (step_rc == SQLITE_ROW) {
@@ -399,6 +513,10 @@ Result<QueryResult> SqlEngine::Execute(std::string_view sql, std::span<const Val
 Result<void> SqlEngine::ExecuteScript(std::string_view sql) {
     std::lock_guard<std::mutex> lock(mutex_);
 
+    if (IsVacuumStatement(sql)) {
+        return MakeError(ErrorCode::AccessDenied, "VACUUM is forbidden in WhiskDB");
+    }
+
     std::string sql_str(sql);
     char* errmsg = nullptr;
     int rc = sqlite3_exec(db_, sql_str.c_str(), nullptr, nullptr, &errmsg);
@@ -413,11 +531,55 @@ Result<void> SqlEngine::ExecuteScript(std::string_view sql) {
     return {};
 }
 
+Result<void> SqlEngine::ExecuteTransactionControl(std::string_view sql) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    ScopedInternalTxGuard tx_guard(&internal_tx_depth_);
+    std::string sql_str(sql);
+    char* errmsg = nullptr;
+    int rc = sqlite3_exec(db_, sql_str.c_str(), nullptr, nullptr, &errmsg);
+    if (rc != SQLITE_OK) {
+        std::string msg = (errmsg != nullptr) ? errmsg : sqlite3_errmsg(db_);
+        if (errmsg != nullptr) {
+            sqlite3_free(errmsg);
+        }
+        return std::unexpected(MakeSqliteError(rc, msg));
+    }
+    return {};
+}
+
+class SqlEngine::ScopedAuthorizerSuspend {
+public:
+    explicit ScopedAuthorizerSuspend(SqlEngine* engine) noexcept : engine_(engine) {
+        if (engine_ != nullptr && engine_->db_ != nullptr) {
+            sqlite3_set_authorizer(engine_->db_, nullptr, nullptr);
+        }
+    }
+
+    ~ScopedAuthorizerSuspend() {
+        if (engine_ != nullptr && engine_->db_ != nullptr) {
+            sqlite3_set_authorizer(engine_->db_, &SqlEngine::AuthorizerCallback, engine_);
+        }
+    }
+
+    ScopedAuthorizerSuspend(const ScopedAuthorizerSuspend&) = delete;
+    ScopedAuthorizerSuspend& operator=(const ScopedAuthorizerSuspend&) = delete;
+
+private:
+    SqlEngine* engine_{nullptr};
+};
+
 Result<std::vector<uint8_t>> SqlEngine::Serialize() {
     std::lock_guard<std::mutex> lock(mutex_);
 
+    // sqlite3_serialize internally runs PRAGMA "main".page_count (and BEGIN/COMMIT on empty DBs).
+    ScopedAuthorizerSuspend auth_guard(this);
+
     sqlite3_int64 size = 0;
     unsigned char* ptr = sqlite3_serialize(db_, "main", &size, 0);
+    if (size < 0) {
+        return std::unexpected(MakeSqliteError(SQLITE_ERROR, "sqlite3_serialize failed"));
+    }
     if (ptr == nullptr && size > 0) {
         return MakeError(ErrorCode::OutOfMemory, "sqlite3_serialize memory allocation failed");
     }
@@ -445,6 +607,9 @@ Result<void> SqlEngine::Deserialize(std::span<const uint8_t> bytes) {
         return MakeError(ErrorCode::OutOfMemory, "sqlite3_malloc64 failed for deserialize");
     }
 
+    // Temporarily lift authorizer around sqlite3_deserialize and engine session pragmas
+    ScopedAuthorizerSuspend auth_guard(this);
+
     std::memcpy(buf, bytes.data(), bytes.size());
     int rc = sqlite3_deserialize(db_, "main", buf, static_cast<sqlite3_int64>(bytes.size()),
                                  static_cast<sqlite3_int64>(bytes.size()),
@@ -453,10 +618,6 @@ Result<void> SqlEngine::Deserialize(std::span<const uint8_t> bytes) {
         return std::unexpected(MakeSqliteError(rc));
     }
 
-    // Reapply authorizer after deserialize
-    sqlite3_set_authorizer(db_, &SqlEngine::AuthorizerCallback, this);
-
-    // Reapply session pragmas on the reconnected main database
     char* errmsg = nullptr;
     const char* pragmas =
         "PRAGMA foreign_keys = ON; "
@@ -464,6 +625,7 @@ Result<void> SqlEngine::Deserialize(std::span<const uint8_t> bytes) {
         "PRAGMA synchronous = OFF; "
         "PRAGMA journal_mode = MEMORY;";
     rc = sqlite3_exec(db_, pragmas, nullptr, nullptr, &errmsg);
+    ConfigureLimitsAndGuards();
     if (rc != SQLITE_OK) {
         std::string msg = (errmsg != nullptr) ? errmsg : sqlite3_errmsg(db_);
         if (errmsg != nullptr) {
@@ -473,6 +635,16 @@ Result<void> SqlEngine::Deserialize(std::span<const uint8_t> bytes) {
     }
 
     return {};
+}
+
+void SqlEngine::SetMaxSqlSteps(idx_t max_steps) noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    max_sql_steps_ = max_steps;
+}
+
+idx_t SqlEngine::MaxSqlSteps() const noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return max_sql_steps_;
 }
 
 SqlEngine::CacheStats SqlEngine::GetCacheStats() const {

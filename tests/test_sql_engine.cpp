@@ -503,6 +503,85 @@ void TestPerfSanity() {
     std::println("  PASSED");
 }
 
+void TestSandboxLockdownAndLimits() {
+    std::println("--- Test 12: Sandbox Lockdown, StatementCache Survival, Limits & Deserialize ---");
+    auto engine_res = SqlEngine::Open(64);
+    assert(engine_res.has_value());
+    auto& engine = *engine_res.value();
+
+    assert(engine.Execute("CREATE TABLE tx_cache_test (id INTEGER PRIMARY KEY, val INT);").has_value());
+
+    // 1. StatementCache survives TransactionGuard begin/commit/rollback
+    const auto s_before = engine.GetCacheStats();
+    for (int iter = 0; iter < 10; ++iter) {
+        auto tx = TransactionGuard::Begin(engine);
+        assert(tx.has_value());
+        std::vector<Value> params{static_cast<int64_t>(iter), static_cast<int64_t>(iter * 10)};
+        assert(engine.Execute("INSERT INTO tx_cache_test VALUES (?1, ?2);", params).has_value());
+        assert(tx->Commit().has_value());
+    }
+    const auto s_after = engine.GetCacheStats();
+    assert(s_after.hits >= s_before.hits + 9);
+
+    // 2. Authorizer / VACUUM / Comment-prefixed Transaction Control blocks
+    const char* denied_sqls[] = {
+        "ATTACH DATABASE ':memory:' AS evil;",
+        "DETACH DATABASE main;",
+        "PRAGMA journal_mode = WAL;",
+        "PRAGMA foreign_keys = OFF;",
+        "VACUUM;",
+        "/* leading block */ VACUUM;",
+    };
+    for (const char* sql : denied_sqls) {
+        auto r = engine.Execute(sql);
+        assert(!r.has_value());
+        assert(r.error().Code() == ErrorCode::AccessDenied);
+    }
+
+    const char* tx_ctrl_sqls[] = {
+        "BEGIN;",
+        "-- comment bypass\nBEGIN;",
+        "/* block bypass */ SAVEPOINT evil_sp;",
+    };
+    for (const char* sql : tx_ctrl_sqls) {
+        auto r = engine.Execute(sql);
+        assert(!r.has_value());
+        assert(r.error().Code() == ErrorCode::AccessDenied ||
+               r.error().Code() == ErrorCode::InvalidArgument);
+    }
+
+    // 3. Read-only introspection pragmas still succeed
+    assert(engine.Execute("PRAGMA table_info('tx_cache_test');").has_value());
+    assert(engine.Execute("PRAGMA foreign_keys;").has_value());
+    assert(engine.Execute("PRAGMA page_count;").has_value());
+
+    // 4. SQLite step budget progress handler cancels runaway recursive CTE
+    engine.SetMaxSqlSteps(10'000);
+    auto cte = engine.Execute(
+        "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt) SELECT MAX(x) FROM cnt;");
+    assert(!cte.has_value());
+    assert(cte.error().Code() == ErrorCode::Timeout);
+    engine.SetMaxSqlSteps(SqlEngine::kDefaultMaxSqlSteps);
+
+    // 5. Serialize -> Deserialize preserves authorizer, defensive config, and cache stats
+    auto snap = engine.Serialize();
+    assert(snap.has_value() && !snap->empty());
+
+    auto engine2_res = SqlEngine::Open(64);
+    assert(engine2_res.has_value());
+    auto& engine2 = *engine2_res.value();
+    assert(engine2.Deserialize(*snap).has_value());
+
+    auto att2 = engine2.Execute("ATTACH DATABASE ':memory:' AS evil2;");
+    assert(!att2.has_value());
+    assert(att2.error().Code() == ErrorCode::AccessDenied);
+
+    auto sel2 = engine2.Execute("SELECT COUNT(*) FROM tx_cache_test;");
+    assert(sel2.has_value() && std::get<int64_t>(sel2->rows[0][0]) == 10);
+
+    std::println("  PASSED");
+}
+
 int main() {
     std::println("=========================================");
     std::println("Running WhiskDB SqlEngine Test Suite");
@@ -519,6 +598,7 @@ int main() {
     TestSerializeDeserialize();
     TestConcurrentExecute();
     TestPerfSanity();
+    TestSandboxLockdownAndLimits();
 
     std::println("\n=========================================");
     std::println("ALL SQL ENGINE TESTS PASSED SUCCESSFULLY!");

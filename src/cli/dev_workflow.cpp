@@ -8,14 +8,17 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <format>
 #include <fstream>
 #include <string_view>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <vector>
 
 namespace database {
 
@@ -23,7 +26,6 @@ namespace {
 
 constexpr std::string_view kManifestFilename = "whisk.toml";
 constexpr std::string_view kGuestHeaderFilename = "whisk_guest.hpp";
-constexpr std::string_view kTestPrefix = "test_";
 
 struct Manifest {
     std::string name;
@@ -53,6 +55,13 @@ std::string DeriveModuleName(const std::filesystem::path& project_dir) {
     }
     if (name.empty() || name == "." || name == "..") {
         name = "whisk_module";
+    }
+    for (char& c : name) {
+        const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                        (c >= '0' && c <= '9') || c == '_' || c == '-';
+        if (!ok) {
+            c = '_';
+        }
     }
     return name;
 }
@@ -224,20 +233,62 @@ Result<std::vector<uint8_t>> ReadBinaryFile(const std::filesystem::path& path) {
     return bytes;
 }
 
-Result<std::string> RunCommandCapture(const std::string& cmd) {
-    std::string full_cmd = cmd + " 2>&1";
-    std::FILE* pipe = ::popen(full_cmd.c_str(), "r");
-    if (pipe == nullptr) {
-        return MAKE_ERROR(ErrorCode::Internal, "Failed to spawn compiler command");
+Result<std::string> RunCommandCapture(const std::vector<std::string>& args) {
+    if (args.empty()) {
+        return MAKE_ERROR(ErrorCode::InvalidArgument, "Command arguments cannot be empty");
     }
 
+    int pipe_fds[2] = {-1, -1};
+    if (::pipe(pipe_fds) != 0) {
+        return MAKE_ERROR(ErrorCode::Internal, "Failed to create pipe for compiler process: {}",
+                          std::strerror(errno));
+    }
+
+    std::vector<char*> argv_ptrs;
+    argv_ptrs.reserve(args.size() + 1);
+    for (const auto& arg : args) {
+        argv_ptrs.push_back(const_cast<char*>(arg.c_str()));
+    }
+    argv_ptrs.push_back(nullptr);
+
+    pid_t pid = ::fork();
+    if (pid < 0) {
+        ::close(pipe_fds[0]);
+        ::close(pipe_fds[1]);
+        return MAKE_ERROR(ErrorCode::Internal, "Failed to fork compiler process: {}",
+                          std::strerror(errno));
+    }
+
+    if (pid == 0) {
+        ::close(pipe_fds[0]);
+        (void)::dup2(pipe_fds[1], STDOUT_FILENO);
+        (void)::dup2(pipe_fds[1], STDERR_FILENO);
+        if (pipe_fds[1] > STDERR_FILENO) {
+            ::close(pipe_fds[1]);
+        }
+        ::execvp(argv_ptrs[0], argv_ptrs.data());
+        ::_exit(127);
+    }
+
+    ::close(pipe_fds[1]);
     std::string output;
     std::array<char, 512> buf{};
-    while (std::fgets(buf.data(), static_cast<int>(buf.size()), pipe) != nullptr) {
-        output += buf.data();
+    while (true) {
+        const ssize_t n = ::read(pipe_fds[0], buf.data(), buf.size());
+        if (n > 0) {
+            output.append(buf.data(), static_cast<size_t>(n));
+        } else if (n == 0) {
+            break;
+        } else if (errno != EINTR) {
+            break;
+        }
+    }
+    ::close(pipe_fds[0]);
+
+    int status = 0;
+    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
     }
 
-    int status = ::pclose(pipe);
     int exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
     if (exit_code != 0) {
         return MAKE_ERROR(ErrorCode::Internal,
@@ -321,16 +372,21 @@ WHISK_INIT() {
 
 WHISK_FUNC(hello) {
     whisk::StrView args = WHISK_ARGS();
+    char name_buf[160];
     whisk::StrView name("world");
     whisk::StrView parsed_name;
-    if (whisk::JsonGetStr(args, "name", parsed_name) && !parsed_name.empty()) {
+    if (whisk::JsonGetStrUnescaped(args, "name", name_buf, sizeof(name_buf), parsed_name) &&
+        !parsed_name.empty()) {
         name = parsed_name;
     }
 
     whisk::Buf<256> out;
-    out.append("{\"greeting\":\"hello, ");
-    out.append(name);
-    out.append("\"}");
+    out.append("{\"greeting\":");
+    whisk::Buf<192> greeting_msg;
+    greeting_msg.append("hello, ");
+    greeting_msg.append(name);
+    out.append_json_str(greeting_msg.view());
+    out.append("}");
     return whisk::Ok(out.view());
 }
 
@@ -408,15 +464,23 @@ Result<BuildResult> BuildProject(
     }
 
     std::string clangxx = LocateClangxx();
-    std::string cmd = std::format(
-        "\"{}\" --target=wasm32 -O3 -nostdlib -fno-exceptions -fno-rtti "
-        "-Wl,--no-entry -Wl,--export-dynamic -I\"{}\" \"{}\" -o \"{}\"",
+    std::vector<std::string> argv = {
         clangxx,
-        sdk_res->string(),
+        "--target=wasm32",
+        "-std=c++23",
+        "-O3",
+        "-nostdlib",
+        "-fno-exceptions",
+        "-fno-rtti",
+        "-Wl,--no-entry",
+        "-Wl,--export-dynamic",
+        "-I" + sdk_res->string(),
         entry_path.string(),
-        output_path.string());
+        "-o",
+        output_path.string(),
+    };
 
-    auto compile_res = RunCommandCapture(cmd);
+    auto compile_res = RunCommandCapture(argv);
     if (!compile_res) {
         return std::unexpected(compile_res.error());
     }
@@ -476,32 +540,30 @@ Result<TestSummary> TestProject(
         return std::unexpected(wasm_bytes_res.error());
     }
 
-    TempDirGuard temp_guard{MakeUniqueTempDir()};
-    EngineOptions opts;
-    opts.data_dir = temp_guard.path;
-    opts.durability = DurabilityMode::MemoryOnly;
+    std::vector<std::string> test_funcs;
+    {
+        TempDirGuard probe_dir{MakeUniqueTempDir()};
+        EngineOptions probe_opts;
+        probe_opts.data_dir = probe_dir.path;
+        probe_opts.durability = DurabilityMode::MemoryOnly;
 
-    auto engine_res = Engine::Open(std::move(opts));
-    if (!engine_res) {
-        return std::unexpected(engine_res.error());
-    }
-    auto& engine = *engine_res;
-
-    auto pub_res = engine->PublishModule(build_res->module_name, *wasm_bytes_res);
-    if (!pub_res) {
-        return std::unexpected(pub_res.error());
+        auto probe_res = Engine::Open(std::move(probe_opts));
+        if (!probe_res) {
+            return std::unexpected(probe_res.error());
+        }
+        auto pub_res = (*probe_res)->PublishModule(build_res->module_name, *wasm_bytes_res);
+        if (!pub_res) {
+            return std::unexpected(pub_res.error());
+        }
+        auto tf_res = (*probe_res)->ListModuleTestFuncs(build_res->module_name);
+        if (!tf_res) {
+            return std::unexpected(tf_res.error());
+        }
+        test_funcs = std::move(*tf_res);
     }
 
     TestSummary summary;
     summary.module_name = build_res->module_name;
-
-    std::vector<std::string> test_funcs;
-    for (const auto& fn : build_res->exported_funcs) {
-        if (fn.starts_with(kTestPrefix)) {
-            test_funcs.push_back(fn);
-        }
-    }
-
     summary.total = static_cast<idx_t>(test_funcs.size());
     summary.results.reserve(test_funcs.size());
 
@@ -509,8 +571,32 @@ Result<TestSummary> TestProject(
         TestCaseResult tc;
         tc.name = fn;
 
+        TempDirGuard test_dir{MakeUniqueTempDir()};
+        EngineOptions opts;
+        opts.data_dir = test_dir.path;
+        opts.durability = DurabilityMode::MemoryOnly;
+
+        auto engine_res = Engine::Open(std::move(opts));
+        if (!engine_res) {
+            tc.passed = false;
+            tc.error = engine_res.error().Message();
+            ++summary.failed;
+            summary.results.push_back(std::move(tc));
+            continue;
+        }
+        auto& engine = *engine_res;
+
+        auto pub_res = engine->PublishModule(build_res->module_name, *wasm_bytes_res);
+        if (!pub_res) {
+            tc.passed = false;
+            tc.error = pub_res.error().Message();
+            ++summary.failed;
+            summary.results.push_back(std::move(tc));
+            continue;
+        }
+
         auto t0 = std::chrono::steady_clock::now();
-        auto call_res = engine->CallWhisk(build_res->module_name, fn, "{}");
+        auto call_res = engine->CallWhiskTest(build_res->module_name, fn, "{}");
         auto t1 = std::chrono::steady_clock::now();
         tc.exec_us = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());

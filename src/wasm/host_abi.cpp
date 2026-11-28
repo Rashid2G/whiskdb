@@ -4,8 +4,10 @@
 #include "sql/transaction_guard.hpp"
 #include "wasm/wasm_runtime.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <format>
@@ -230,6 +232,7 @@ wasm_trap_t* WhiskDbExecCallback(
     }
 
     if (res->is_mutation) {
+        ctx->last_insert_rowid = res->last_insert_rowid;
         ctx->mutating_statements.push_back(DecodedStatement{
             .sql = std::string(sql_sv),
             .params = std::move(params)
@@ -402,86 +405,167 @@ wasm_trap_t* WhiskLogCallback(
     return nullptr;
 }
 
+wasm_trap_t* WhiskNowMsCallback(
+    void* /*env*/,
+    wasmtime_caller_t* /*caller*/,
+    const wasmtime_val_t* /*args*/,
+    size_t /*nargs*/,
+    wasmtime_val_t* results,
+    size_t /*nresults*/
+) {
+    results[0].kind = WASMTIME_I64;
+    const auto now_ms = std::chrono::time_point_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now());
+    results[0].of.i64 = now_ms.time_since_epoch().count();
+    return nullptr;
+}
+
+wasm_trap_t* WhiskLastInsertRowIdCallback(
+    void* /*env*/,
+    wasmtime_caller_t* caller,
+    const wasmtime_val_t* /*args*/,
+    size_t /*nargs*/,
+    wasmtime_val_t* results,
+    size_t /*nresults*/
+) {
+    wasmtime_context_t* store_ctx = wasmtime_caller_context(caller);
+    auto* ctx = static_cast<WhiskCallContext*>(wasmtime_context_get_data(store_ctx));
+    results[0].kind = WASMTIME_I64;
+    results[0].of.i64 = (ctx != nullptr) ? ctx->last_insert_rowid : 0;
+    return nullptr;
+}
+
+wasm_trap_t* WhiskLastErrorCallback(
+    void* /*env*/,
+    wasmtime_caller_t* caller,
+    const wasmtime_val_t* args,
+    size_t /*nargs*/,
+    wasmtime_val_t* results,
+    size_t /*nresults*/
+) {
+    wasmtime_context_t* store_ctx = wasmtime_caller_context(caller);
+    auto* ctx = static_cast<WhiskCallContext*>(wasmtime_context_get_data(store_ctx));
+    results[0].kind = WASMTIME_I32;
+
+    if (ctx == nullptr) {
+        results[0].of.i32 = -static_cast<int32_t>(ErrorCode::Internal);
+        return nullptr;
+    }
+
+    auto mem_opt = GetCallerMemory(caller, store_ctx);
+    if (!mem_opt) {
+        results[0].of.i32 = -static_cast<int32_t>(ErrorCode::WasmMemoryOutOfBounds);
+        return nullptr;
+    }
+
+    const int32_t out_ptr = args[0].of.i32;
+    const int32_t out_cap = args[1].of.i32;
+    if (!CheckBounds(out_ptr, out_cap, mem_opt->size)) {
+        results[0].of.i32 = -static_cast<int32_t>(ErrorCode::WasmMemoryOutOfBounds);
+        return nullptr;
+    }
+
+    if (!ctx->last_error.has_value()) {
+        results[0].of.i32 = 0;
+        return nullptr;
+    }
+
+    const std::string& msg = ctx->last_error->Message();
+    const size_t n = std::min(msg.size(), static_cast<size_t>(out_cap));
+    if (n > 0) {
+        std::memcpy(mem_opt->data + out_ptr, msg.data(), n);
+    }
+    results[0].of.i32 = static_cast<int32_t>(n);
+    return nullptr;
+}
+
+Result<void> DefineHostFunc(wasmtime_linker_t* linker, std::string_view name,
+                            std::vector<wasm_valtype_t*> params,
+                            std::vector<wasm_valtype_t*> results,
+                            wasmtime_func_callback_t cb) {
+    wasm_valtype_vec_t p_vec{};
+    if (params.empty()) {
+        wasm_valtype_vec_new_empty(&p_vec);
+    } else {
+        wasm_valtype_vec_new(&p_vec, params.size(), params.data());
+    }
+
+    wasm_valtype_vec_t r_vec{};
+    if (results.empty()) {
+        wasm_valtype_vec_new_empty(&r_vec);
+    } else {
+        wasm_valtype_vec_new(&r_vec, results.size(), results.data());
+    }
+
+    wasm_functype_t* ty = wasm_functype_new(&p_vec, &r_vec);
+    wasmtime_error_t* err = wasmtime_linker_define_func(
+        linker, "whisk", 5, name.data(), name.size(), ty, cb, nullptr, nullptr);
+    wasm_functype_delete(ty);
+    if (err) {
+        return std::unexpected(WasmRuntime::TranslateError(err));
+    }
+    return {};
+}
+
 } // namespace
 
 Result<void> RegisterHostAbi(wasmtime_linker_t* linker) {
     // Linker pointer must not be null
     D_ASSERT(linker != nullptr);
 
-    // 1. whisk_db_exec(i32, i32, i32, i32) -> i64
-    {
-        wasm_valtype_t* params_exec[4] = {
-            wasm_valtype_new_i32(),
-            wasm_valtype_new_i32(),
-            wasm_valtype_new_i32(),
-            wasm_valtype_new_i32(),
-        };
-        wasm_valtype_vec_t p_vec_exec;
-        wasm_valtype_vec_new(&p_vec_exec, 4, params_exec);
-
-        wasm_valtype_t* results_exec[1] = {
-            wasm_valtype_new_i64(),
-        };
-        wasm_valtype_vec_t r_vec_exec;
-        wasm_valtype_vec_new(&r_vec_exec, 1, results_exec);
-
-        wasm_functype_t* ty_exec = wasm_functype_new(&p_vec_exec, &r_vec_exec);
-        wasmtime_error_t* err = wasmtime_linker_define_func(
-            linker, "whisk", 5, "whisk_db_exec", 13, ty_exec, WhiskDbExecCallback, nullptr, nullptr);
-        wasm_functype_delete(ty_exec);
-        if (err) {
-            return std::unexpected(WasmRuntime::TranslateError(err));
-        }
+    if (auto res = DefineHostFunc(
+            linker, "whisk_db_exec",
+            {wasm_valtype_new_i32(), wasm_valtype_new_i32(), wasm_valtype_new_i32(), wasm_valtype_new_i32()},
+            {wasm_valtype_new_i64()},
+            WhiskDbExecCallback);
+        !res) {
+        return res;
     }
 
-    // 2. whisk_db_query(i32, i32, i32, i32, i32, i32) -> i32
-    {
-        wasm_valtype_t* params_query[6] = {
-            wasm_valtype_new_i32(),
-            wasm_valtype_new_i32(),
-            wasm_valtype_new_i32(),
-            wasm_valtype_new_i32(),
-            wasm_valtype_new_i32(),
-            wasm_valtype_new_i32(),
-        };
-        wasm_valtype_vec_t p_vec_query;
-        wasm_valtype_vec_new(&p_vec_query, 6, params_query);
-
-        wasm_valtype_t* results_query[1] = {
-            wasm_valtype_new_i32(),
-        };
-        wasm_valtype_vec_t r_vec_query;
-        wasm_valtype_vec_new(&r_vec_query, 1, results_query);
-
-        wasm_functype_t* ty_query = wasm_functype_new(&p_vec_query, &r_vec_query);
-        wasmtime_error_t* err = wasmtime_linker_define_func(
-            linker, "whisk", 5, "whisk_db_query", 14, ty_query, WhiskDbQueryCallback, nullptr, nullptr);
-        wasm_functype_delete(ty_query);
-        if (err) {
-            return std::unexpected(WasmRuntime::TranslateError(err));
-        }
+    if (auto res = DefineHostFunc(
+            linker, "whisk_db_query",
+            {wasm_valtype_new_i32(), wasm_valtype_new_i32(), wasm_valtype_new_i32(),
+             wasm_valtype_new_i32(), wasm_valtype_new_i32(), wasm_valtype_new_i32()},
+            {wasm_valtype_new_i32()},
+            WhiskDbQueryCallback);
+        !res) {
+        return res;
     }
 
-    // 3. whisk_log(i32, i32, i32) -> void
-    {
-        wasm_valtype_t* params_log[3] = {
-            wasm_valtype_new_i32(),
-            wasm_valtype_new_i32(),
-            wasm_valtype_new_i32(),
-        };
-        wasm_valtype_vec_t p_vec_log;
-        wasm_valtype_vec_new(&p_vec_log, 3, params_log);
+    if (auto res = DefineHostFunc(
+            linker, "whisk_log",
+            {wasm_valtype_new_i32(), wasm_valtype_new_i32(), wasm_valtype_new_i32()},
+            {},
+            WhiskLogCallback);
+        !res) {
+        return res;
+    }
 
-        wasm_valtype_vec_t r_vec_log;
-        wasm_valtype_vec_new_empty(&r_vec_log);
+    if (auto res = DefineHostFunc(
+            linker, "whisk_now_ms",
+            {},
+            {wasm_valtype_new_i64()},
+            WhiskNowMsCallback);
+        !res) {
+        return res;
+    }
 
-        wasm_functype_t* ty_log = wasm_functype_new(&p_vec_log, &r_vec_log);
-        wasmtime_error_t* err = wasmtime_linker_define_func(
-            linker, "whisk", 5, "whisk_log", 9, ty_log, WhiskLogCallback, nullptr, nullptr);
-        wasm_functype_delete(ty_log);
-        if (err) {
-            return std::unexpected(WasmRuntime::TranslateError(err));
-        }
+    if (auto res = DefineHostFunc(
+            linker, "whisk_last_insert_rowid",
+            {},
+            {wasm_valtype_new_i64()},
+            WhiskLastInsertRowIdCallback);
+        !res) {
+        return res;
+    }
+
+    if (auto res = DefineHostFunc(
+            linker, "whisk_last_error",
+            {wasm_valtype_new_i32(), wasm_valtype_new_i32()},
+            {wasm_valtype_new_i32()},
+            WhiskLastErrorCallback);
+        !res) {
+        return res;
     }
 
     return {};

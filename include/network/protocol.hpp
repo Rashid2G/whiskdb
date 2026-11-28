@@ -20,12 +20,14 @@ enum class Opcode : uint8_t {
     WhiskCall    = 0x04,
     WhiskList    = 0x05,
     Logs         = 0x06,
-    Snapshot     = 0x07
+    Snapshot     = 0x07,
+    WhiskDelete  = 0x08,
+    Stats        = 0x09
 };
 
 constexpr bool IsValidOpcode(uint8_t raw_opcode) noexcept {
     return raw_opcode >= static_cast<uint8_t>(Opcode::Ping) &&
-           raw_opcode <= static_cast<uint8_t>(Opcode::Snapshot);
+           raw_opcode <= static_cast<uint8_t>(Opcode::Stats);
 }
 
 constexpr std::string_view ToString(Opcode opcode) noexcept {
@@ -37,6 +39,8 @@ constexpr std::string_view ToString(Opcode opcode) noexcept {
         case Opcode::WhiskList:    return "WhiskList";
         case Opcode::Logs:         return "Logs";
         case Opcode::Snapshot:     return "Snapshot";
+        case Opcode::WhiskDelete:  return "WhiskDelete";
+        case Opcode::Stats:        return "Stats";
     }
     return "Unknown";
 }
@@ -61,30 +65,44 @@ struct Protocol {
     /// Encodes request frame into `out` (appends: [u32 BE len][u8 opcode][payload])
     static void EncodeRequest(std::vector<uint8_t>& out, const Request& req);
 
-    /// Decodes request from frame (or body without 4B length prefix)
-    static Result<Request> DecodeRequest(std::span<const uint8_t> in);
+    /// Decodes a deframed request body ([u8 opcode][payload])
+    static Result<Request> DecodeRequestBody(std::span<const uint8_t> body);
+
+    /// Decodes a complete request frame ([u32 BE len][u8 opcode][payload])
+    static Result<Request> DecodeRequestFrame(std::span<const uint8_t> frame);
 
     /// Encodes response frame into `out` (appends: [u32 BE len][u16 BE ErrorCode][u64 BE exec_us][payload])
     static void EncodeResponse(std::vector<uint8_t>& out, const Response& resp);
 
-    /// Decodes response from frame (or body without 4B length prefix)
-    static Result<Response> DecodeResponse(std::span<const uint8_t> in);
+    /// Decodes a deframed response body ([u16 BE ErrorCode][u64 BE exec_us][payload])
+    static Result<Response> DecodeResponseBody(std::span<const uint8_t> body);
+
+    /// Decodes a complete response frame ([u32 BE len][u16 BE ErrorCode][u64 BE exec_us][payload])
+    static Result<Response> DecodeResponseFrame(std::span<const uint8_t> frame);
 };
 
 inline void EncodeRequest(std::vector<uint8_t>& out, const Request& req) {
     Protocol::EncodeRequest(out, req);
 }
 
-inline Result<Request> DecodeRequest(std::span<const uint8_t> in) {
-    return Protocol::DecodeRequest(in);
+inline Result<Request> DecodeRequestBody(std::span<const uint8_t> body) {
+    return Protocol::DecodeRequestBody(body);
+}
+
+inline Result<Request> DecodeRequestFrame(std::span<const uint8_t> frame) {
+    return Protocol::DecodeRequestFrame(frame);
 }
 
 inline void EncodeResponse(std::vector<uint8_t>& out, const Response& resp) {
     Protocol::EncodeResponse(out, resp);
 }
 
-inline Result<Response> DecodeResponse(std::span<const uint8_t> in) {
-    return Protocol::DecodeResponse(in);
+inline Result<Response> DecodeResponseBody(std::span<const uint8_t> body) {
+    return Protocol::DecodeResponseBody(body);
+}
+
+inline Result<Response> DecodeResponseFrame(std::span<const uint8_t> frame) {
+    return Protocol::DecodeResponseFrame(frame);
 }
 
 } // namespace database

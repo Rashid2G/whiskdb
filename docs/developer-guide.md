@@ -52,12 +52,13 @@ Naming and static checks are enforced via `.clang-tidy`.
    git checkout dev && git pull origin dev
    git checkout -b feat/<short-slug>
    ```
-2. **Build and run tests**:
+2. **Build and run tests (including Sanitizers)**:
    ```bash
-   ./scripts/macro.sh build-debug
-   ./scripts/macro.sh run-tests
+   cmake -S . -B build/debug -G Ninja -DCMAKE_BUILD_TYPE=Debug -DWHISKDB_SANITIZE=ON
+   cmake --build build/debug
+   ASAN_OPTIONS=handle_segv=0:allow_user_segv_handler=1:detect_leaks=1 ctest --test-dir build/debug --output-on-failure
    ```
-   Ensure zero compiler warnings (`-Wall -Wextra -Wpedantic`) and passing tests.
+   Ensure zero compiler warnings (`-Wall -Wextra -Wpedantic`), clean `clang-tidy`, and passing Debug/ASAN/UBSAN tests (`WhiskDB v0.1.0`).
 3. **Commit and open a Pull Request**:
    - Use conventional commit messages (`feat(<scope>): ...`, `fix(<scope>): ...`, `docs(<scope>): ...`).
    - Target the `dev` branch (`main`/`master` is reserved for releases).

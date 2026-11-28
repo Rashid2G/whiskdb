@@ -176,7 +176,7 @@ void test_pipelined_requests(uint16_t port) {
         }
 
         std::span<const uint8_t> frame(recv_buf.data(), total_frame_len);
-        auto resp_res = DecodeResponse(frame);
+        auto resp_res = DecodeResponseFrame(frame);
         assert(resp_res.has_value());
         assert(resp_res->status == ErrorCode::Ok);
         assert(resp_res->payload.size() == 4);
@@ -225,7 +225,7 @@ void test_partial_reads(uint16_t port) {
 
     std::vector<uint8_t> resp_payload(*len_res);
     asio::read(sock, asio::buffer(resp_payload));
-    auto resp = DecodeResponse(resp_payload);
+    auto resp = DecodeResponseBody(resp_payload);
     assert(resp.has_value());
     assert(resp->status == ErrorCode::Ok);
     std::string echo(reinterpret_cast<const char*>(resp->payload.data()), resp->payload.size());
@@ -257,7 +257,7 @@ void test_oversized_frame(uint16_t port) {
     asio::read(sock, asio::buffer(resp_payload), ec);
     assert(!ec);
 
-    auto resp = DecodeResponse(resp_payload);
+    auto resp = DecodeResponseBody(resp_payload);
     assert(resp.has_value());
     assert(resp->status == ErrorCode::PayloadTooLarge);
 
@@ -291,7 +291,7 @@ void test_invalid_opcode_connection_alive(uint16_t port) {
     assert(len_res.has_value());
     std::vector<uint8_t> resp_payload(*len_res);
     asio::read(sock, asio::buffer(resp_payload));
-    auto resp = DecodeResponse(resp_payload);
+    auto resp = DecodeResponseBody(resp_payload);
     assert(resp.has_value());
     assert(resp->status == ErrorCode::UnknownOpcode);
 
@@ -306,7 +306,7 @@ void test_invalid_opcode_connection_alive(uint16_t port) {
     assert(len_res.has_value());
     resp_payload.resize(*len_res);
     asio::read(sock, asio::buffer(resp_payload));
-    resp = DecodeResponse(resp_payload);
+    resp = DecodeResponseBody(resp_payload);
     assert(resp.has_value());
     assert(resp->status == ErrorCode::Ok);
     std::string pong(reinterpret_cast<const char*>(resp->payload.data()), resp->payload.size());

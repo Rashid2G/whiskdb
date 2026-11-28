@@ -1,8 +1,24 @@
 #include "wasm/wasm_runtime.hpp"
 
+#include <algorithm>
 #include <cstring>
 
 namespace database {
+
+namespace {
+
+#ifdef WASMTIME_FEATURE_POOLING_ALLOCATOR
+struct PoolingConfigDeleter {
+    void operator()(wasmtime_pooling_allocation_config_t* ptr) const noexcept {
+        if (ptr) {
+            wasmtime_pooling_allocation_config_delete(ptr);
+        }
+    }
+};
+using PoolingConfigPtr = std::unique_ptr<wasmtime_pooling_allocation_config_t, PoolingConfigDeleter>;
+#endif
+
+} // namespace
 
 uint64_t StoreHandle::ConsumedFuel() const noexcept {
     if (!store_) {
@@ -28,6 +44,32 @@ Result<std::unique_ptr<WasmRuntime>> WasmRuntime::Create(WasmConfig config) {
     }
     wasmtime_config_strategy_set(wasm_cfg.get(), WASMTIME_STRATEGY_CRANELIFT);
     wasmtime_config_consume_fuel_set(wasm_cfg.get(), true);
+
+    const size_t max_mem_bytes = std::max<size_t>(1, config.max_memory_mb) * 1024ULL * 1024ULL;
+    wasmtime_config_memory_reservation_set(wasm_cfg.get(), std::max<uint64_t>(max_mem_bytes, 64ULL * 1024ULL * 1024ULL));
+    wasmtime_config_memory_guard_size_set(wasm_cfg.get(), 64ULL * 1024ULL);
+
+#ifdef WASMTIME_FEATURE_POOLING_ALLOCATOR
+    PoolingConfigPtr pool(wasmtime_pooling_allocation_config_new());
+    if (!pool) {
+        return MAKE_ERROR(ErrorCode::OutOfMemory, "Failed to allocate wasmtime_pooling_allocation_config_t");
+    }
+    wasmtime_pooling_allocation_config_total_core_instances_set(pool.get(), 32);
+    wasmtime_pooling_allocation_config_total_memories_set(pool.get(), 32);
+    wasmtime_pooling_allocation_config_total_tables_set(pool.get(), 32);
+    wasmtime_pooling_allocation_config_total_component_instances_set(pool.get(), 1);
+    wasmtime_pooling_allocation_config_total_gc_heaps_set(pool.get(), 1);
+#ifdef WASMTIME_FEATURE_ASYNC
+    wasmtime_pooling_allocation_config_total_stacks_set(pool.get(), 1);
+#endif
+    wasmtime_pooling_allocation_config_max_memories_per_module_set(pool.get(), 1);
+    wasmtime_pooling_allocation_config_max_tables_per_module_set(pool.get(), 1);
+    wasmtime_pooling_allocation_config_max_memory_size_set(pool.get(), max_mem_bytes);
+    wasmtime_pooling_allocation_config_linear_memory_keep_resident_set(
+        pool.get(), std::min<size_t>(2ULL * 1024ULL * 1024ULL, max_mem_bytes));
+    wasmtime_pooling_allocation_config_max_unused_warm_slots_set(pool.get(), 16);
+    wasmtime_pooling_allocation_strategy_set(wasm_cfg.get(), pool.get());
+#endif
 
     // wasm_engine_new_with_config takes ownership of wasm_config_t*
     wasm_engine_t* engine = wasm_engine_new_with_config(wasm_cfg.release());

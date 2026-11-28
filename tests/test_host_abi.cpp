@@ -36,6 +36,9 @@ constexpr const char* kHostAbiWat = R"(
     (import "whisk" "whisk_db_exec" (func $whisk_db_exec (param i32 i32 i32 i32) (result i64)))
     (import "whisk" "whisk_db_query" (func $whisk_db_query (param i32 i32 i32 i32 i32 i32) (result i32)))
     (import "whisk" "whisk_log" (func $whisk_log (param i32 i32 i32)))
+    (import "whisk" "whisk_now_ms" (func $whisk_now_ms (result i64)))
+    (import "whisk" "whisk_last_insert_rowid" (func $whisk_last_insert_rowid (result i64)))
+    (import "whisk" "whisk_last_error" (func $whisk_last_error (param i32 i32) (result i32)))
     (memory (export "memory") 1)
 
     (func (export "call_exec") (param i32 i32 i32 i32) (result i64)
@@ -46,6 +49,15 @@ constexpr const char* kHostAbiWat = R"(
     )
     (func (export "call_log") (param i32 i32 i32)
         (call $whisk_log (local.get 0) (local.get 1) (local.get 2))
+    )
+    (func (export "call_now_ms") (result i64)
+        (call $whisk_now_ms)
+    )
+    (func (export "call_last_insert_rowid") (result i64)
+        (call $whisk_last_insert_rowid)
+    )
+    (func (export "call_last_error") (param i32 i32) (result i32)
+        (call $whisk_last_error (local.get 0) (local.get 1))
     )
 )
 )";
@@ -60,6 +72,9 @@ struct TestWasmHarness {
     wasmtime_func_t fn_exec{};
     wasmtime_func_t fn_query{};
     wasmtime_func_t fn_log{};
+    wasmtime_func_t fn_now_ms{};
+    wasmtime_func_t fn_last_insert_rowid{};
+    wasmtime_func_t fn_last_error{};
     uint8_t* mem_ptr = nullptr;
     size_t mem_size = 0;
 
@@ -108,6 +123,18 @@ struct TestWasmHarness {
         found = wasmtime_instance_export_get(h.store.Context(), &h.instance, "call_log", 8, &item);
         assert(found && item.kind == WASMTIME_EXTERN_FUNC);
         h.fn_log = item.of.func;
+
+        found = wasmtime_instance_export_get(h.store.Context(), &h.instance, "call_now_ms", 11, &item);
+        assert(found && item.kind == WASMTIME_EXTERN_FUNC);
+        h.fn_now_ms = item.of.func;
+
+        found = wasmtime_instance_export_get(h.store.Context(), &h.instance, "call_last_insert_rowid", 22, &item);
+        assert(found && item.kind == WASMTIME_EXTERN_FUNC);
+        h.fn_last_insert_rowid = item.of.func;
+
+        found = wasmtime_instance_export_get(h.store.Context(), &h.instance, "call_last_error", 15, &item);
+        assert(found && item.kind == WASMTIME_EXTERN_FUNC);
+        h.fn_last_error = item.of.func;
 
         found = wasmtime_instance_export_get(h.store.Context(), &h.instance, "memory", 6, &item);
         assert(found && item.kind == WASMTIME_EXTERN_MEMORY);
@@ -172,6 +199,40 @@ struct TestWasmHarness {
         wasmtime_error_t* err = wasmtime_func_call(store.Context(), &fn_log, args, 3, nullptr, 0, &trap);
         assert(err == nullptr);
         assert(trap == nullptr);
+    }
+
+    int64_t NowMs() {
+        wasmtime_val_t results[1];
+        wasm_trap_t* trap = nullptr;
+        wasmtime_error_t* err = wasmtime_func_call(store.Context(), &fn_now_ms, nullptr, 0, results, 1, &trap);
+        assert(err == nullptr);
+        assert(trap == nullptr);
+        assert(results[0].kind == WASMTIME_I64);
+        return results[0].of.i64;
+    }
+
+    int64_t LastInsertRowId() {
+        wasmtime_val_t results[1];
+        wasm_trap_t* trap = nullptr;
+        wasmtime_error_t* err =
+            wasmtime_func_call(store.Context(), &fn_last_insert_rowid, nullptr, 0, results, 1, &trap);
+        assert(err == nullptr);
+        assert(trap == nullptr);
+        assert(results[0].kind == WASMTIME_I64);
+        return results[0].of.i64;
+    }
+
+    int32_t LastError(int32_t out_ptr, int32_t out_cap) {
+        wasmtime_val_t args[2];
+        args[0].kind = WASMTIME_I32; args[0].of.i32 = out_ptr;
+        args[1].kind = WASMTIME_I32; args[1].of.i32 = out_cap;
+        wasmtime_val_t results[1];
+        wasm_trap_t* trap = nullptr;
+        wasmtime_error_t* err = wasmtime_func_call(store.Context(), &fn_last_error, args, 2, results, 1, &trap);
+        assert(err == nullptr);
+        assert(trap == nullptr);
+        assert(results[0].kind == WASMTIME_I32);
+        return results[0].of.i32;
     }
 };
 
@@ -408,6 +469,46 @@ void TestWhiskLog() {
     assert(h.ctx.last_error->Code() == ErrorCode::WasmMemoryOutOfBounds);
 }
 
+void TestHostAbiV2Utilities() {
+    auto h = TestWasmHarness::Create("v2_abi");
+
+    // 1. whisk_now_ms returns epoch ms (>= 2023-11-14)
+    const int64_t t0 = h.NowMs();
+    assert(t0 >= 1'700'000'000'000LL);
+
+    // 2. whisk_last_error initially empty
+    assert(h.LastError(1000, 512) == 0);
+
+    // 3. whisk_last_insert_rowid reflects inserted rowid
+    std::string create_sql = "CREATE TABLE auto_items (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT);";
+    h.WriteString(100, create_sql);
+    assert(h.Exec(100, static_cast<int32_t>(create_sql.size()), 0, 0) >= 0);
+
+    std::string ins1 = "INSERT INTO auto_items (name) VALUES ('first');";
+    h.WriteString(100, ins1);
+    assert(h.Exec(100, static_cast<int32_t>(ins1.size()), 0, 0) == 1);
+    assert(h.LastInsertRowId() == 1);
+
+    std::string ins2 = "INSERT INTO auto_items (name) VALUES ('second');";
+    h.WriteString(100, ins2);
+    assert(h.Exec(100, static_cast<int32_t>(ins2.size()), 0, 0) == 1);
+    assert(h.LastInsertRowId() == 2);
+
+    // 4. whisk_last_error populates after SQL error
+    std::string bad_sql = "SELECT * FROM table_that_does_not_exist_123;";
+    h.WriteString(100, bad_sql);
+    int32_t q_rc = h.Query(100, static_cast<int32_t>(bad_sql.size()), 0, 0, 1000, 1024);
+    assert(q_rc == -static_cast<int32_t>(ErrorCode::TableDoesNotExist));
+
+    int32_t err_len = h.LastError(2000, 512);
+    assert(err_len > 0);
+    std::string err_msg = h.ReadString(2000, err_len);
+    assert(err_msg.find("no such table") != std::string::npos);
+
+    // OOB whisk_last_error fails gracefully
+    assert(h.LastError(-1, 64) == -static_cast<int32_t>(ErrorCode::WasmMemoryOutOfBounds));
+}
+
 } // namespace
 
 int main() {
@@ -420,6 +521,7 @@ int main() {
     TestForbiddenTransactionControl();
     TestCatalogTampering();
     TestWhiskLog();
+    TestHostAbiV2Utilities();
 
     std::println("test_host_abi: ALL TESTS PASSED");
     return 0;

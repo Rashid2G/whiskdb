@@ -1,10 +1,17 @@
 #include "network/server.hpp"
 
 #include <chrono>
+#include <cstring>
 #include <deque>
-#include <iostream>
+#include <optional>
 
 namespace database {
+
+namespace {
+constexpr size_t kInitialReadBufferSize = 64 * 1024;
+constexpr size_t kShrinkReadBufferThreshold = 256 * 1024;
+constexpr size_t kMaxPendingRequests = 1024;
+} // namespace
 
 class TcpSession : public std::enable_shared_from_this<TcpSession> {
 public:
@@ -13,7 +20,7 @@ public:
           strand_(asio::make_strand(socket_.get_executor())),
           server_(server),
           handler_(handler) {
-        read_buffer_.resize(64 * 1024);
+        read_buffer_.resize(kInitialReadBufferSize);
     }
 
     ~TcpSession() {
@@ -26,11 +33,21 @@ public:
         DoRead();
     }
 
+    void PostClose() {
+        auto self = shared_from_this();
+        asio::post(strand_, [self]() {
+            self->Close();
+        });
+    }
+
     void Close() {
         bool expected = false;
         if (!is_closed_.compare_exchange_strong(expected, true)) {
             return;
         }
+
+        pending_requests_.clear();
+        write_queue_.clear();
 
         asio::error_code ec;
         socket_.shutdown(asio::ip::tcp::socket::shutdown_both, ec);
@@ -42,8 +59,14 @@ public:
     }
 
 private:
+    struct PendingItem {
+        std::optional<Request> req;
+        std::optional<Response> immediate_err;
+    };
+
     void DoRead() {
-        if (is_closed_ || should_close_after_write_) {
+        if (is_closed_ || stop_reading_ || read_in_flight_ ||
+            pending_requests_.size() >= kMaxPendingRequests) {
             return;
         }
 
@@ -60,16 +83,25 @@ private:
             }
         }
 
+        // Shrink oversized buffer once fully drained
+        if (read_offset_ == write_offset_ && read_buffer_.capacity() > kShrinkReadBufferThreshold) {
+            std::vector<uint8_t>(kInitialReadBufferSize).swap(read_buffer_);
+            read_offset_ = 0;
+            write_offset_ = 0;
+        }
+
         // Ensure sufficient capacity for reading
         if (read_buffer_.size() - write_offset_ < 4096) {
             read_buffer_.resize(read_buffer_.size() * 2);
         }
 
+        read_in_flight_ = true;
         auto self = shared_from_this();
         socket_.async_read_some(
             asio::buffer(read_buffer_.data() + write_offset_, read_buffer_.size() - write_offset_),
             asio::bind_executor(strand_, [this, self](const asio::error_code& ec, size_t bytes_transferred) {
-                if (ec) {
+                read_in_flight_ = false;
+                if (ec || is_closed_) {
                     Close();
                     return;
                 }
@@ -84,15 +116,17 @@ private:
             std::span<const uint8_t, 4> hdr(read_buffer_.data() + read_offset_, 4);
             auto len_res = Framing::DecodeHeader(hdr);
             if (!len_res) {
-                // Oversized frame error: respond PayloadTooLarge and close
+                // Oversized frame error: queue PayloadTooLarge, stop reading, close once drained
                 Response err_resp;
                 err_resp.status = ErrorCode::PayloadTooLarge;
                 std::string msg = "Payload length exceeds maximum allowed";
                 err_resp.payload.assign(msg.begin(), msg.end());
                 err_resp.exec_us = 0;
 
-                SendResponse(err_resp, /*close_after=*/true);
-                return;
+                stop_reading_ = true;
+                close_after_drain_ = true;
+                pending_requests_.push_back(PendingItem{std::nullopt, std::move(err_resp)});
+                break;
             }
 
             uint32_t payload_len = *len_res;
@@ -117,7 +151,7 @@ private:
             std::span<const uint8_t> frame_payload(read_buffer_.data() + read_offset_ + Framing::HEADER_SIZE, payload_len);
             read_offset_ += total_frame_len;
 
-            auto req_res = Protocol::DecodeRequest(frame_payload);
+            auto req_res = Protocol::DecodeRequestBody(frame_payload);
             if (!req_res) {
                 Response err_resp;
                 err_resp.status = req_res.error().Code();
@@ -125,26 +159,62 @@ private:
                 err_resp.payload.assign(msg.begin(), msg.end());
                 err_resp.exec_us = 0;
 
-                // Unknown opcode or protocol error: respond, but keep connection open
-                SendResponse(err_resp, /*close_after=*/false);
+                // Unknown opcode or protocol error: keep connection open, preserve FIFO order
+                pending_requests_.push_back(PendingItem{std::nullopt, std::move(err_resp)});
                 continue;
             }
 
-            const Request& req = *req_res;
-            Response resp;
-
-            auto start_time = std::chrono::steady_clock::now();
-            resp = handler_(req);
-            auto end_time = std::chrono::steady_clock::now();
-            if (resp.exec_us == 0) {
-                resp.exec_us = std::chrono::duration_cast<std::chrono::microseconds>(end_time - start_time).count();
-            }
-
-            SendResponse(resp, /*close_after=*/false);
+            pending_requests_.push_back(PendingItem{std::move(*req_res), std::nullopt});
         }
 
-        if (!should_close_after_write_) {
-            DoRead();
+        if (read_offset_ == write_offset_ && read_buffer_.capacity() > kShrinkReadBufferThreshold) {
+            std::vector<uint8_t>(kInitialReadBufferSize).swap(read_buffer_);
+            read_offset_ = 0;
+            write_offset_ = 0;
+        }
+
+        DispatchNext();
+        DoRead();
+    }
+
+    void DispatchNext() {
+        while (!is_dispatching_ && !pending_requests_.empty() && !is_closed_) {
+            PendingItem item = std::move(pending_requests_.front());
+            pending_requests_.pop_front();
+
+            if (item.immediate_err.has_value()) {
+                const bool close_now = close_after_drain_ && pending_requests_.empty();
+                SendResponse(*item.immediate_err, close_now);
+                continue;
+            }
+
+            is_dispatching_ = true;
+            auto self = shared_from_this();
+            Request req = std::move(*item.req);
+            asio::post(server_.WorkerExecutor(), [this, self, req = std::move(req)]() mutable {
+                if (is_closed_) {
+                    return;
+                }
+                auto start_time = std::chrono::steady_clock::now();
+                Response resp = handler_(req);
+                auto end_time = std::chrono::steady_clock::now();
+                if (resp.exec_us == 0) {
+                    resp.exec_us = static_cast<uint64_t>(
+                        std::chrono::duration_cast<std::chrono::microseconds>(end_time - start_time).count());
+                }
+
+                asio::post(strand_, [this, self, resp = std::move(resp)]() mutable {
+                    is_dispatching_ = false;
+                    if (is_closed_) {
+                        return;
+                    }
+                    const bool close_now = close_after_drain_ && pending_requests_.empty();
+                    SendResponse(resp, close_now);
+                    DispatchNext();
+                    DoRead();
+                });
+            });
+            break;
         }
     }
 
@@ -184,7 +254,7 @@ private:
             asio::buffer(write_buffer_),
             asio::bind_executor(strand_, [this, self](const asio::error_code& ec, size_t /*bytes_transferred*/) {
                 is_writing_ = false;
-                if (ec) {
+                if (ec || is_closed_) {
                     Close();
                     return;
                 }
@@ -206,6 +276,12 @@ private:
     std::vector<uint8_t> read_buffer_;
     size_t read_offset_{0};
     size_t write_offset_{0};
+    bool read_in_flight_{false};
+    bool stop_reading_{false};
+    bool close_after_drain_{false};
+
+    std::deque<PendingItem> pending_requests_;
+    bool is_dispatching_{false};
 
     std::vector<uint8_t> write_buffer_;
     std::deque<std::vector<uint8_t>> write_queue_;
@@ -214,11 +290,13 @@ private:
     std::atomic<bool> is_closed_{false};
 };
 
-Server::Server(std::string host, uint16_t port, RequestHandler handler, idx_t io_threads)
+Server::Server(std::string host, uint16_t port, RequestHandler handler, idx_t io_threads,
+               idx_t worker_threads)
     : host_(std::move(host)),
       port_(port),
       handler_(std::move(handler)),
-      io_threads_count_(io_threads > 0 ? io_threads : 1) {}
+      io_threads_count_(io_threads > 0 ? io_threads : 1),
+      request_pool_(worker_threads > 0 ? worker_threads : 16) {}
 
 Server::~Server() {
     Stop();
@@ -299,8 +377,12 @@ void Server::Stop() {
     }
 
     if (acceptor_) {
-        asio::error_code ec;
-        acceptor_->close(ec);
+        asio::post(io_context_, [this]() {
+            if (acceptor_) {
+                asio::error_code ec;
+                acceptor_->close(ec);
+            }
+        });
     }
 
     std::vector<std::shared_ptr<TcpSession>> sessions_to_close;
@@ -310,8 +392,11 @@ void Server::Stop() {
     }
 
     for (auto& session : sessions_to_close) {
-        session->Close();
+        session->PostClose();
     }
+
+    request_pool_.stop();
+    request_pool_.join();
 
     io_context_.stop();
 
@@ -321,6 +406,16 @@ void Server::Stop() {
         }
     }
     worker_threads_.clear();
+
+    // All I/O and worker threads have joined; synchronously release any sockets still open.
+    if (acceptor_) {
+        asio::error_code ec;
+        acceptor_->close(ec);
+        acceptor_.reset();
+    }
+    for (auto& session : sessions_to_close) {
+        session->Close();
+    }
 }
 
 uint16_t Server::Port() const {

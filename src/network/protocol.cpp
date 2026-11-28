@@ -13,31 +13,35 @@ void Protocol::EncodeRequest(std::vector<uint8_t>& out, const Request& req) {
     out.insert(out.end(), req.payload.begin(), req.payload.end());
 }
 
-Result<Request> Protocol::DecodeRequest(std::span<const uint8_t> in) {
-    if (in.size() >= 4) {
-        uint32_t len = (static_cast<uint32_t>(in[0]) << 24) |
-                       (static_cast<uint32_t>(in[1]) << 16) |
-                       (static_cast<uint32_t>(in[2]) << 8) |
-                       static_cast<uint32_t>(in[3]);
-        if (len == in.size() - 4) {
-            in = in.subspan(4);
-        }
-    }
-
-    if (in.empty()) {
+Result<Request> Protocol::DecodeRequestBody(std::span<const uint8_t> body) {
+    if (body.empty()) {
         return MakeError(ErrorCode::ProtocolError, "Request payload is empty");
     }
 
-    uint8_t raw_opcode = in[0];
+    uint8_t raw_opcode = body[0];
     if (!IsValidOpcode(raw_opcode)) {
         return MakeError(ErrorCode::UnknownOpcode, "Unknown opcode");
     }
 
     Request req;
     req.opcode = static_cast<Opcode>(raw_opcode);
-    auto payload_span = in.subspan(1);
+    auto payload_span = body.subspan(1);
     req.payload.assign(payload_span.begin(), payload_span.end());
     return req;
+}
+
+Result<Request> Protocol::DecodeRequestFrame(std::span<const uint8_t> frame) {
+    if (frame.size() < Framing::HEADER_SIZE) {
+        return MakeError(ErrorCode::ProtocolError, "Truncated request frame header");
+    }
+    auto len_res = Framing::DecodeHeader(std::span<const uint8_t, 4>(frame.data(), 4));
+    if (!len_res) {
+        return std::unexpected(len_res.error());
+    }
+    if (*len_res != frame.size() - Framing::HEADER_SIZE) {
+        return MakeError(ErrorCode::ProtocolError, "Request frame length does not match buffer size");
+    }
+    return DecodeRequestBody(frame.subspan(Framing::HEADER_SIZE));
 }
 
 void Protocol::EncodeResponse(std::vector<uint8_t>& out, const Response& resp) {
@@ -58,33 +62,37 @@ void Protocol::EncodeResponse(std::vector<uint8_t>& out, const Response& resp) {
     out.insert(out.end(), resp.payload.begin(), resp.payload.end());
 }
 
-Result<Response> Protocol::DecodeResponse(std::span<const uint8_t> in) {
-    if (in.size() >= 4) {
-        uint32_t len = (static_cast<uint32_t>(in[0]) << 24) |
-                       (static_cast<uint32_t>(in[1]) << 16) |
-                       (static_cast<uint32_t>(in[2]) << 8) |
-                       static_cast<uint32_t>(in[3]);
-        if (len == in.size() - 4) {
-            in = in.subspan(4);
-        }
-    }
-
-    if (in.size() < RESPONSE_HEADER_SIZE) {
+Result<Response> Protocol::DecodeResponseBody(std::span<const uint8_t> body) {
+    if (body.size() < RESPONSE_HEADER_SIZE) {
         return MakeError(ErrorCode::ProtocolError, "Response buffer smaller than response header size");
     }
 
-    uint16_t status_val = (static_cast<uint16_t>(in[0]) << 8) | static_cast<uint16_t>(in[1]);
+    uint16_t status_val = (static_cast<uint16_t>(body[0]) << 8) | static_cast<uint16_t>(body[1]);
     uint64_t exec_us = 0;
     for (int i = 0; i < 8; ++i) {
-        exec_us = (exec_us << 8) | static_cast<uint64_t>(in[2 + i]);
+        exec_us = (exec_us << 8) | static_cast<uint64_t>(body[2 + i]);
     }
 
     Response resp;
     resp.status = static_cast<ErrorCode>(status_val);
     resp.exec_us = exec_us;
-    auto payload_span = in.subspan(RESPONSE_HEADER_SIZE);
+    auto payload_span = body.subspan(RESPONSE_HEADER_SIZE);
     resp.payload.assign(payload_span.begin(), payload_span.end());
     return resp;
+}
+
+Result<Response> Protocol::DecodeResponseFrame(std::span<const uint8_t> frame) {
+    if (frame.size() < Framing::HEADER_SIZE) {
+        return MakeError(ErrorCode::ProtocolError, "Truncated response frame header");
+    }
+    auto len_res = Framing::DecodeHeader(std::span<const uint8_t, 4>(frame.data(), 4));
+    if (!len_res) {
+        return std::unexpected(len_res.error());
+    }
+    if (*len_res != frame.size() - Framing::HEADER_SIZE) {
+        return MakeError(ErrorCode::ProtocolError, "Response frame length does not match buffer size");
+    }
+    return DecodeResponseBody(frame.subspan(Framing::HEADER_SIZE));
 }
 
 } // namespace database

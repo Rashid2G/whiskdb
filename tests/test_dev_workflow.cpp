@@ -1,4 +1,5 @@
 #include "cli/dev_workflow.hpp"
+#include "engine.hpp"
 #include "errors.hpp"
 
 #include <chrono>
@@ -8,6 +9,7 @@
 #include <iostream>
 #include <string>
 #include <unistd.h>
+#include <vector>
 
 using namespace database;
 
@@ -143,6 +145,77 @@ int TestMissingManifestReturnsNotFound() {
     return 0;
 }
 
+int TestPathsWithSpacesEscapingAndTestIsolation() {
+    ScopedTempDir tmp("whisk_iso_spaces");
+    std::filesystem::path proj = tmp.path / "my whisk app";
+
+    auto init_res = InitProject(proj, false);
+    TEST_ASSERT(init_res.has_value());
+
+    // Build cleanly even with spaces in project path (no /bin/sh word splitting)
+    auto build_res = BuildProject(proj);
+    TEST_ASSERT(build_res.has_value());
+    TEST_ASSERT(std::filesystem::exists(build_res->output_path));
+
+    // Verify InitProject hello escapes quotes safely in JSON output
+    {
+        std::ifstream f(build_res->output_path, std::ios::binary | std::ios::ate);
+        TEST_ASSERT(f.is_open());
+        auto sz = f.tellg();
+        std::vector<uint8_t> wasm(static_cast<size_t>(sz));
+        f.seekg(0);
+        f.read(reinterpret_cast<char*>(wasm.data()), sz);
+
+        EngineOptions opts;
+        opts.data_dir = tmp.path / "eng_data";
+        opts.durability = DurabilityMode::MemoryOnly;
+        auto eng = Engine::Open(opts);
+        TEST_ASSERT(eng.has_value());
+        TEST_ASSERT((*eng)->PublishModule("demo", wasm).has_value());
+
+        auto hello_res = (*eng)->CallWhisk("demo", "hello", R"({"name":"\"quoted\""})");
+        TEST_ASSERT(hello_res.has_value());
+        TEST_ASSERT(hello_res->result_json.find(R"(\"quoted\")") != std::string::npos);
+    }
+
+    // Overwrite module with two tests: test_a mutates DB, test_b verifies clean state isolation
+    std::ofstream out(proj / "src" / "module.cpp", std::ios::trunc);
+    TEST_ASSERT(out.is_open());
+    out << R"cpp(#include "whisk_guest.hpp"
+
+WHISK_INIT() {
+    (void)whisk::Exec("CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT);");
+    return whisk::Ok("{}");
+}
+
+WHISK_TEST(a_mutates) {
+    if (whisk::Exec("INSERT INTO items (v) VALUES ('from_test_a');") != 1) {
+        return whisk::Error("insert failed");
+    }
+    return whisk::Ok("{}");
+}
+
+WHISK_TEST(b_sees_clean_db) {
+    whisk::StrView rows = whisk::Query("SELECT COUNT(*) FROM items;");
+    int64_t count = -1;
+    if (!whisk::QueryFirstInt(rows, count) || count != 0) {
+        return whisk::Error("test_b observed state leaked from test_a");
+    }
+    return whisk::Ok("{}");
+}
+)cpp";
+    out.close();
+
+    auto test_res = TestProject(proj);
+    TEST_ASSERT(test_res.has_value());
+    TEST_ASSERT(test_res->total == 2);
+    TEST_ASSERT(test_res->passed == 2);
+    TEST_ASSERT(test_res->failed == 0);
+
+    std::cout << "[PASS] TestPathsWithSpacesEscapingAndTestIsolation\n";
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -156,6 +229,9 @@ int main() {
         return 1;
     }
     if (TestMissingManifestReturnsNotFound() != 0) {
+        return 1;
+    }
+    if (TestPathsWithSpacesEscapingAndTestIsolation() != 0) {
         return 1;
     }
     return 0;

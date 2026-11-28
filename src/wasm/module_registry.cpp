@@ -30,16 +30,26 @@ bool IsValidModuleName(std::string_view name) noexcept {
 }
 
 bool IsInternalAbiFunction(std::string_view fn) noexcept {
-    if (fn == "whisk_alloc" ||
-        fn == "whisk_reset_heap" ||
-        fn == "whisk_result_ptr" ||
-        fn == "whisk_result_len") {
-        return true;
+    return fn.starts_with("whisk_") || fn.starts_with("__");
+}
+
+void PartitionExports(const std::vector<std::string>& raw_func_exports,
+                      std::vector<std::string>& user_funcs,
+                      std::vector<std::string>& test_funcs) {
+    user_funcs.clear();
+    test_funcs.clear();
+    for (const auto& fn : raw_func_exports) {
+        if (IsInternalAbiFunction(fn)) {
+            continue;
+        }
+        if (fn.starts_with("test_")) {
+            test_funcs.push_back(fn);
+        } else {
+            user_funcs.push_back(fn);
+        }
     }
-    if (fn.starts_with("__")) {
-        return true;
-    }
-    return false;
+    std::sort(user_funcs.begin(), user_funcs.end());
+    std::sort(test_funcs.begin(), test_funcs.end());
 }
 
 } // namespace
@@ -47,9 +57,8 @@ bool IsInternalAbiFunction(std::string_view fn) noexcept {
 ModuleRegistry::ModuleRegistry(const WasmRuntime& runtime) noexcept
     : runtime_(runtime) {}
 
-Result<PreparedPublish> ModuleRegistry::PreparePublish(
-    SqlEngine& sql, std::string_view name, std::span<const uint8_t> wasm_bytes) {
-    // Step 1: Validate name and wasm_bytes
+Result<PreCompiledModule> ModuleRegistry::CompileAndValidate(
+    std::string_view name, std::span<const uint8_t> wasm_bytes) const {
     if (!IsValidModuleName(name)) {
         return MAKE_ERROR(ErrorCode::InvalidArgument, "Invalid module name '{}'", name);
     }
@@ -57,16 +66,12 @@ Result<PreparedPublish> ModuleRegistry::PreparePublish(
         return MAKE_ERROR(ErrorCode::InvalidArgument, "WASM binary cannot be empty");
     }
 
-    // Step 2: Compile via runtime_.CompileModule
     auto compile_res = runtime_.CompileModule(wasm_bytes);
     if (!compile_res) {
         return std::unexpected(compile_res.error());
     }
     auto compiled_mod = std::move(compile_res.value());
 
-    // Step 3: Validate required Guest ABI exports BEFORE touching DB
-    // Module exports must include a WASM_EXTERN_MEMORY named "memory"
-    // and function exports must include whisk_alloc, whisk_result_ptr, whisk_result_len.
     wasm_exporttype_vec_t exports{};
     wasmtime_module_exports(compiled_mod.module.get(), &exports);
 
@@ -74,6 +79,8 @@ Result<PreparedPublish> ModuleRegistry::PreparePublish(
     bool has_whisk_alloc = false;
     bool has_whisk_result_ptr = false;
     bool has_whisk_result_len = false;
+    bool has_init_hook = false;
+    bool has_update_hook = false;
     std::vector<std::string> raw_func_exports;
 
     for (idx_t i = 0; i < exports.size; ++i) {
@@ -96,6 +103,10 @@ Result<PreparedPublish> ModuleRegistry::PreparePublish(
                 has_whisk_result_ptr = true;
             } else if (sym_name == "whisk_result_len") {
                 has_whisk_result_len = true;
+            } else if (sym_name == "__init__") {
+                has_init_hook = true;
+            } else if (sym_name == "__update__") {
+                has_update_hook = true;
             }
         }
     }
@@ -114,16 +125,10 @@ Result<PreparedPublish> ModuleRegistry::PreparePublish(
         return MAKE_ERROR(ErrorCode::WasmError, "Missing required Guest ABI export: 'whisk_result_len'");
     }
 
-    // Step 4: Filter exported_funcs into user-callable functions
     std::vector<std::string> user_funcs;
-    for (const auto& fn : raw_func_exports) {
-        if (!IsInternalAbiFunction(fn)) {
-            user_funcs.push_back(fn);
-        }
-    }
-    std::sort(user_funcs.begin(), user_funcs.end());
+    std::vector<std::string> test_funcs;
+    PartitionExports(raw_func_exports, user_funcs, test_funcs);
 
-    // Wrap raw module into SharedWasmModule
     wasmtime_module_t* raw_mod = compiled_mod.module.release();
     SharedWasmModule shared_mod(raw_mod, [](wasmtime_module_t* m) {
         if (m) {
@@ -131,35 +136,38 @@ Result<PreparedPublish> ModuleRegistry::PreparePublish(
         }
     });
 
-    // Step 5: Compute sha256 and updated_at
-    std::string sha256 = Sha256Hex(wasm_bytes);
+    return PreCompiledModule{
+        .name = std::string(name),
+        .sha256 = Sha256Hex(wasm_bytes),
+        .wasm_bytes = std::vector<uint8_t>(wasm_bytes.begin(), wasm_bytes.end()),
+        .exported_funcs = std::move(user_funcs),
+        .test_funcs = std::move(test_funcs),
+        .has_init_hook = has_init_hook,
+        .has_update_hook = has_update_hook,
+        .compiled = std::move(shared_mod)
+    };
+}
+
+Result<PreparedPublish> ModuleRegistry::PreparePublishCompiled(
+    SqlEngine& sql, PreCompiledModule precompiled) {
     int64_t updated_at = std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
 
-    // Step 6: Check SystemCatalog::GetModule
-    auto existing_res = SystemCatalog::GetModule(sql, name);
+    auto existing_res = SystemCatalog::GetModule(sql, precompiled.name);
     if (!existing_res) {
         return std::unexpected(existing_res.error());
     }
 
     int64_t version = 1;
     std::string_view hook_name = "__init__";
+    bool hook_exists = precompiled.has_init_hook;
     if (existing_res.value().has_value()) {
         version = existing_res.value()->version + 1;
         hook_name = "__update__";
+        hook_exists = precompiled.has_update_hook;
     }
 
-    // Step 7: Create WhiskCallContext
-    WhiskCallContext ctx{&sql, std::string(name), {}, std::nullopt};
-
-    // Check if hook_name exists in raw_func_exports
-    bool hook_exists = false;
-    for (const auto& fn : raw_func_exports) {
-        if (fn == hook_name) {
-            hook_exists = true;
-            break;
-        }
-    }
+    WhiskCallContext ctx{&sql, precompiled.name, {}, std::nullopt};
 
     if (hook_exists) {
         auto store_res = runtime_.CreateStore(&ctx);
@@ -171,7 +179,7 @@ Result<PreparedPublish> ModuleRegistry::PreparePublish(
         wasmtime_instance_t instance{};
         wasm_trap_t* trap = nullptr;
         wasmtime_error_t* err = wasmtime_linker_instantiate(
-            runtime_.Linker(), store.Context(), shared_mod.get(), &instance, &trap);
+            runtime_.Linker(), store.Context(), precompiled.compiled.get(), &instance, &trap);
         if (err) {
             return std::unexpected(WasmRuntime::TranslateError(err));
         }
@@ -195,7 +203,6 @@ Result<PreparedPublish> ModuleRegistry::PreparePublish(
             return std::unexpected(WasmRuntime::TranslateTrap(trap));
         }
 
-        // Return code must be i32 == 0
         int32_t rc = 0;
         if (res_vals[0].kind == WASMTIME_I32) {
             rc = res_vals[0].of.i32;
@@ -240,20 +247,18 @@ Result<PreparedPublish> ModuleRegistry::PreparePublish(
             return MAKE_ERROR(ErrorCode::WasmError, "Lifecycle hook '{}' failed (rc={}): {}", hook_name, rc, err_msg);
         }
 
-        // Record migration
-        auto mig_res = SystemCatalog::RecordMigration(sql, name, version, hook_name, &ctx.mutating_statements);
+        auto mig_res = SystemCatalog::RecordMigration(sql, precompiled.name, version, hook_name, &ctx.mutating_statements);
         if (!mig_res) {
             return std::unexpected(mig_res.error());
         }
     }
 
-    // Step 8: Persist module via SystemCatalog::UpsertModule
     ModuleMetadata meta{
-        .name = std::string(name),
+        .name = precompiled.name,
         .version = version,
-        .sha256 = sha256,
-        .wasm_bytes = std::vector<uint8_t>(wasm_bytes.begin(), wasm_bytes.end()),
-        .exported_funcs = user_funcs,
+        .sha256 = precompiled.sha256,
+        .wasm_bytes = std::move(precompiled.wasm_bytes),
+        .exported_funcs = precompiled.exported_funcs,
         .updated_at = updated_at
     };
 
@@ -262,20 +267,29 @@ Result<PreparedPublish> ModuleRegistry::PreparePublish(
         return std::unexpected(upsert_res.error());
     }
 
-    // Step 9: Return PreparedPublish
     CachedModule cached{
-        .name = std::string(name),
+        .name = std::move(precompiled.name),
         .version = version,
-        .sha256 = std::move(sha256),
-        .exported_funcs = std::move(user_funcs),
+        .sha256 = std::move(precompiled.sha256),
+        .exported_funcs = std::move(precompiled.exported_funcs),
+        .test_funcs = std::move(precompiled.test_funcs),
         .updated_at = updated_at,
-        .compiled = std::move(shared_mod)
+        .compiled = std::move(precompiled.compiled)
     };
 
     return PreparedPublish{
         .module = std::move(cached),
         .mutating_statements = std::move(ctx.mutating_statements)
     };
+}
+
+Result<PreparedPublish> ModuleRegistry::PreparePublish(
+    SqlEngine& sql, std::string_view name, std::span<const uint8_t> wasm_bytes) {
+    auto pre_res = CompileAndValidate(name, wasm_bytes);
+    if (!pre_res) {
+        return std::unexpected(pre_res.error());
+    }
+    return PreparePublishCompiled(sql, std::move(*pre_res));
 }
 
 void ModuleRegistry::CommitCachedModule(CachedModule module) {
@@ -322,6 +336,10 @@ Result<idx_t> ModuleRegistry::LoadFromCatalog(SqlEngine& sql) {
             return std::unexpected(compile_res.error());
         }
 
+        std::vector<std::string> user_funcs;
+        std::vector<std::string> test_funcs;
+        PartitionExports(compile_res.value().exported_funcs, user_funcs, test_funcs);
+
         wasmtime_module_t* raw = compile_res.value().module.release();
         SharedWasmModule shared(raw, [](wasmtime_module_t* m) {
             if (m) {
@@ -333,7 +351,8 @@ Result<idx_t> ModuleRegistry::LoadFromCatalog(SqlEngine& sql) {
             .name = meta.name,
             .version = meta.version,
             .sha256 = meta.sha256,
-            .exported_funcs = meta.exported_funcs,
+            .exported_funcs = std::move(user_funcs),
+            .test_funcs = std::move(test_funcs),
             .updated_at = meta.updated_at,
             .compiled = std::move(shared)
         };

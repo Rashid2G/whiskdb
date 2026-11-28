@@ -100,6 +100,7 @@ CMake uses system-installed libraries when available and falls back to `FetchCon
 
 ```text
 app/          Executables (whiskdb server, whisk CLI, whisk_bench)
+clients/      Zero-dependency Python & TypeScript TCP wire-protocol clients
 include/      Public headers (common, cli, client, network, sdk, sql, storage, wasm)
 src/          Core library implementation
 tests/        Unit, sandbox, and end-to-end test suites (CTest)
