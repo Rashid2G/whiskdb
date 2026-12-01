@@ -86,6 +86,23 @@ struct LogsRequest {
 };
 
 // ============================================================================
+// Opcode::WhiskDelete (0x08)
+// ============================================================================
+
+struct WhiskDeleteRequest {
+    std::string module_name;
+
+    bool operator==(const WhiskDeleteRequest&) const = default;
+};
+
+struct WhiskDeleteResponse {
+    std::string module_name;
+    bool deleted = false;
+
+    bool operator==(const WhiskDeleteResponse&) const = default;
+};
+
+// ============================================================================
 // Codec Functions
 // ============================================================================
 
@@ -106,6 +123,12 @@ Result<WhiskListResponse> DecodeWhiskListResponse(std::span<const uint8_t> in);
 
 void EncodeLogsRequest(std::vector<uint8_t>& out, const LogsRequest& req);
 Result<LogsRequest> DecodeLogsRequest(std::span<const uint8_t> in);
+
+Result<void> EncodeWhiskDeleteRequest(std::vector<uint8_t>& out, const WhiskDeleteRequest& req);
+Result<WhiskDeleteRequest> DecodeWhiskDeleteRequest(std::span<const uint8_t> in);
+
+void EncodeWhiskDeleteResponse(std::vector<uint8_t>& out, const WhiskDeleteResponse& resp);
+Result<WhiskDeleteResponse> DecodeWhiskDeleteResponse(std::span<const uint8_t> in);
 
 } // namespace database
 

@@ -53,6 +53,8 @@ public:
     Result<WhiskPublishResult> PublishModuleFromFile(std::string_view name, const std::filesystem::path& wasm_path);
     Result<WhiskCallResult> CallWhisk(std::string_view module_name, std::string_view func_name, std::string_view args_json = "{}");
     Result<WhiskListResult> ListModules();
+    Result<WhiskDeleteResponse> DeleteModule(std::string_view name);
+    Result<std::string> GetStats();
     Result<std::string> Snapshot();
     Result<std::string> GetLogs(idx_t limit = LogsRequest::DEFAULT_LIMIT);
     void Close();

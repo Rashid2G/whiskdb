@@ -32,6 +32,8 @@ bash scripts/demo.sh
 
 ## Guides
 
-- **[User Guide](user-guide.md)** — Starting `whiskdb`, `config.toml`, durability modes, `whisk` CLI & REPL, and writing Whisk modules.
+- **[User Guide](user-guide.md)** — Starting `whiskdb`, `config.toml`, durability modes, `whisk` CLI & REPL, Client SDKs, and writing Whisk modules.
+- **[Wire Protocol](wire-protocol.md)** — Binary TCP framing, opcodes (`0x01`–`0x09`), endianness rules, and error codes.
 - **[Development](development.md)** — Architecture overview, build & test commands, benchmarks, and repository layout.
 - **[Developer Guide](developer-guide.md)** — C++23 coding standards, error handling, and contributing workflow.
+- **[Engineering Audit](engineering-audit.md)** — Pre-demo engineering hardening audit, root-cause fixes, and measured Before/After benchmarks.

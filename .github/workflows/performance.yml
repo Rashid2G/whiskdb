@@ -2,13 +2,16 @@ name: Performance Benchmark & PR Impact
 
 on:
   pull_request:
-    branches: [master, main]
+    branches: [master, main, dev]
   workflow_dispatch:
     inputs:
       target_branch:
         description: "Target branch to benchmark against"
         required: false
-        default: "master"
+        default: "dev"
+
+env:
+  WASMTIME_VERSION: v50.0.1
 
 permissions:
   contents: read
@@ -26,18 +29,33 @@ jobs:
           fetch-depth: 0
           submodules: recursive
 
-      - name: Install Build Dependencies
+      - name: Install Build & WASM Toolchain Dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build g++-14 libsqlite3-dev
+          sudo apt-get install -y cmake ninja-build g++-14 libsqlite3-dev clang lld
+
+      - name: Cache Wasmtime C API
+        id: cache-wasmtime
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/wasmtime-${{ env.WASMTIME_VERSION }}
+          key: wasmtime-${{ env.WASMTIME_VERSION }}-x86_64-linux-c-api
+
+      - name: Download Wasmtime C API
+        if: steps.cache-wasmtime.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "${{ runner.temp }}/wasmtime-${{ env.WASMTIME_VERSION }}"
+          curl -fsSL "https://github.com/bytecodealliance/wasmtime/releases/download/${{ env.WASMTIME_VERSION }}/wasmtime-${{ env.WASMTIME_VERSION }}-x86_64-linux-c-api.tar.xz" \
+            | tar -xJ --strip-components=1 -C "${{ runner.temp }}/wasmtime-${{ env.WASMTIME_VERSION }}"
 
       - name: Run Cross-Branch Persistence Benchmark
         id: bench
         env:
           CC: gcc-14
           CXX: g++-14
+          WASMTIME_ROOT: ${{ runner.temp }}/wasmtime-${{ env.WASMTIME_VERSION }}
         run: |
-          TARGET="${{ github.base_ref || inputs.target_branch || 'master' }}"
+          TARGET="${{ github.base_ref || inputs.target_branch || 'dev' }}"
           echo "Comparing PR against baseline target: $TARGET"
 
           python3 scripts/benchmark_branch.py \

@@ -19,6 +19,8 @@ Closes #<N>
 ## Checklist
 - [ ] Code follows WhiskDB C++23 style and naming conventions (`clang-tidy`).
 - [ ] Code compiles warning-free (`-Wall -Wextra -Wpedantic`).
-- [ ] All tests pass cleanly via `./scripts/macro.sh run-tests`.
-- [ ] Documentation updated in `docs/` when behavior, config, or CLI changed.
-- [ ] PR targets `dev` and links the relevant issue.
+- [ ] All tests pass cleanly under Debug + ASAN/UBSAN via `ctest --test-dir build/debug --output-on-failure`.
+- [ ] Python E2E client test passes against `./build/release/whiskdb` (`python3 clients/python/test_whiskdb_client.py`).
+- [ ] Documentation updated in `docs/` (`mkdocs build --strict` passes) when behavior, protocol, config, or CLI changed.
+- [ ] Version remains accurately tracked (`v0.1.0` unless cutting a release).
+- [ ] PR targets `dev` and links the relevant issue(s).

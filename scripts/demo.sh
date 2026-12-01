@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# WhiskDB v1.0 End-to-End Interactive Demo
+# WhiskDB v0.1.0 End-to-End Interactive Demo
 # Usage: bash scripts/demo.sh [--interactive]
 
 set -euo pipefail
@@ -208,4 +208,4 @@ step 6 "Co-Location Benchmark (4-RTT SQL vs 1-RTT WHISK_CALL)"
 "$WHISK_BENCH" --colocation --iterations 100 --markdown
 
 echo ""
-echo "${GREEN}${BOLD}WhiskDB v1.0 end-to-end demo completed successfully!${RESET}"
+echo "${GREEN}${BOLD}WhiskDB v0.1.0 end-to-end demo completed successfully!${RESET}"

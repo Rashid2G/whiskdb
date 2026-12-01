@@ -9,7 +9,9 @@
 #include "network/tcp_client.hpp"
 #include "sql/value_codec.hpp"
 #include "storage/wal_manager.hpp"
+#include "wasm_test_helper.hpp"
 
+#include <algorithm>
 #include <cassert>
 #include <filesystem>
 #include <format>
@@ -421,6 +423,94 @@ void TestEngineRecoverSqlBatchAtomic() {
     std::filesystem::remove_all(temp_dir, ec);
 }
 
+void TestModuleDeleteStatsAndTestIsolation() {
+    std::println("--- Testing DeleteModule, Stats, Test Function Isolation & SQL Comments ---");
+    auto temp_dir = MakeTempDir("mod_ops");
+    auto data_dir = temp_dir / "data";
+
+    constexpr std::string_view kModSrc = R"cpp(#include "whisk_guest.hpp"
+WHISK_INIT() { return whisk::Ok("{\"init\":true}"); }
+WHISK_FUNC(ping_prod) { return whisk::Ok("{\"prod\":true}"); }
+WHISK_TEST(internal_check) { return whisk::Ok("{\"test\":true}"); }
+)cpp";
+
+    auto wasm_res = test_util::CompileWhiskSourceToWasm(kModSrc, temp_dir, "iso_mod");
+    assert(wasm_res.has_value());
+
+    // 1. Publish, verify test_* exclusion, delete, stats over TCP, comment-bypass protection
+    {
+        EngineOptions opts;
+        opts.data_dir = data_dir;
+        opts.durability = DurabilityMode::Strict;
+        opts.host = "127.0.0.1";
+        opts.port = 0;
+
+        auto eng_res = Engine::Open(opts);
+        assert(eng_res.has_value());
+        auto& engine = *eng_res.value();
+        assert(engine.StartServer().has_value());
+
+        // Comment-prefixed transaction control must be rejected; comment-prefixed SELECT works
+        auto bad_begin = engine.ExecuteSql("-- comment\nBEGIN;");
+        assert(!bad_begin.has_value());
+        assert(bad_begin.error().Code() == ErrorCode::InvalidArgument);
+
+        auto ok_select = engine.ExecuteSql("/* read */ SELECT 42;");
+        assert(ok_select.has_value() && std::get<int64_t>(ok_select->rows[0][0]) == 42);
+
+        auto pub = engine.PublishModule("iso_mod", *wasm_res);
+        assert(pub.has_value());
+        assert(std::find(pub->exported_funcs.begin(), pub->exported_funcs.end(), "ping_prod") !=
+               pub->exported_funcs.end());
+        assert(std::find(pub->exported_funcs.begin(), pub->exported_funcs.end(), "test_internal_check") ==
+               pub->exported_funcs.end());
+
+        // Production CallWhisk must NOT execute test_* functions
+        auto blocked_test = engine.CallWhisk("iso_mod", "test_internal_check", "{}");
+        assert(!blocked_test.has_value());
+        assert(blocked_test.error().Code() == ErrorCode::NotFound);
+
+        // CallWhiskTest & ListModuleTestFuncs DO allow test_* execution
+        auto test_funcs = engine.ListModuleTestFuncs("iso_mod");
+        assert(test_funcs.has_value() && test_funcs->size() == 1 && (*test_funcs)[0] == "test_internal_check");
+        auto ok_test = engine.CallWhiskTest("iso_mod", "test_internal_check", "{}");
+        assert(ok_test.has_value() && ok_test->result_json == R"({"test":true})");
+
+        // Stats over TCP
+        TcpClient tcp;
+        assert(tcp.Connect("127.0.0.1", engine.Port()).has_value());
+        auto stats_resp = tcp.Send(Request{.opcode = Opcode::Stats, .payload = {}});
+        assert(stats_resp.has_value() && stats_resp->status == ErrorCode::Ok);
+        std::string stats_json(stats_resp->payload.begin(), stats_resp->payload.end());
+        assert(stats_json.find("\"version\":\"0.1.0\"") != std::string::npos);
+        assert(stats_json.find("\"modules_loaded\":1") != std::string::npos);
+        assert(stats_json.find("\"sql_cache\"") != std::string::npos);
+        tcp.Close();
+
+        // DeleteModule & missing module check
+        auto del_ok = engine.DeleteModule("iso_mod");
+        assert(del_ok.has_value() && del_ok->deleted && del_ok->module_name == "iso_mod");
+        assert(engine.ListModules()->modules.empty());
+        auto del_again = engine.DeleteModule("iso_mod");
+        assert(!del_again.has_value() && del_again.error().Code() == ErrorCode::NotFound);
+
+        engine.StopServer();
+    }
+
+    // 2. Reopen from WAL and verify deletion persisted across restart
+    {
+        EngineOptions opts;
+        opts.data_dir = data_dir;
+        opts.durability = DurabilityMode::Strict;
+        auto eng_res = Engine::Open(opts);
+        assert(eng_res.has_value());
+        assert((*eng_res)->ListModules()->modules.empty());
+    }
+
+    std::error_code ec;
+    std::filesystem::remove_all(temp_dir, ec);
+}
+
 } // namespace
 
 int main() {
@@ -436,6 +526,7 @@ int main() {
     TestEngineOptionsFromConfig();
     TestServerForwardsWasmOpcodes();
     TestEngineRecoverSqlBatchAtomic();
+    TestModuleDeleteStatsAndTestIsolation();
 
     std::println("=========================================");
     std::println("ALL E2E MVP TESTS PASSED!");

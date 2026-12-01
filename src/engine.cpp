@@ -22,37 +22,57 @@ namespace {
 constexpr std::string_view WAL_FILE_NAME = "whiskdb.wal";
 constexpr std::string_view SNAPSHOT_FILE_NAME = "snapshot.whisk";
 
-/// Statements that change transaction state cannot be logged statement-by-statement:
-/// replaying a rolled-back transaction would resurrect its writes.
-bool IsTransactionControl(std::string_view sql) {
-    idx_t pos = 0;
-    while (pos < sql.size() && std::isspace(static_cast<unsigned char>(sql[pos]))) {
-        pos++;
+/// Advance past leading SQL whitespace as well as `--` and `/* ... */` comments.
+idx_t SkipSqlWhitespaceAndComments(std::string_view sql, idx_t pos = 0) {
+    while (pos < sql.size()) {
+        const char c = sql[pos];
+        if (std::isspace(static_cast<unsigned char>(c))) {
+            ++pos;
+            continue;
+        }
+        if (c == '-' && pos + 1 < sql.size() && sql[pos + 1] == '-') {
+            pos += 2;
+            while (pos < sql.size() && sql[pos] != '\n') {
+                ++pos;
+            }
+            continue;
+        }
+        if (c == '/' && pos + 1 < sql.size() && sql[pos + 1] == '*') {
+            pos += 2;
+            while (pos + 1 < sql.size() && !(sql[pos] == '*' && sql[pos + 1] == '/')) {
+                ++pos;
+            }
+            pos = (pos + 1 < sql.size()) ? (pos + 2) : sql.size();
+            continue;
+        }
+        break;
     }
+    return pos;
+}
+
+std::string ExtractLeadingSqlKeyword(std::string_view sql) {
+    const idx_t pos = SkipSqlWhitespaceAndComments(sql);
     idx_t end = pos;
     while (end < sql.size() && std::isalpha(static_cast<unsigned char>(sql[end]))) {
-        end++;
+        ++end;
     }
     std::string keyword(sql.substr(pos, end - pos));
     std::transform(keyword.begin(), keyword.end(), keyword.begin(),
                    [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+    return keyword;
+}
+
+/// Statements that change transaction state cannot be logged statement-by-statement:
+/// replaying a rolled-back transaction would resurrect its writes.
+bool IsTransactionControl(std::string_view sql) {
+    const std::string keyword = ExtractLeadingSqlKeyword(sql);
     return keyword == "BEGIN" || keyword == "COMMIT" || keyword == "END" || keyword == "ROLLBACK" ||
            keyword == "SAVEPOINT" || keyword == "RELEASE";
 }
 
 bool IsReadOnlyQuery(std::string_view sql) {
-    idx_t pos = 0;
-    while (pos < sql.size() && std::isspace(static_cast<unsigned char>(sql[pos]))) {
-        pos++;
-    }
-    idx_t end = pos;
-    while (end < sql.size() && std::isalpha(static_cast<unsigned char>(sql[end]))) {
-        end++;
-    }
-    std::string keyword(sql.substr(pos, end - pos));
-    std::transform(keyword.begin(), keyword.end(), keyword.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
-    return keyword == "SELECT" || keyword == "EXPLAIN" || keyword == "PRAGMA";
+    const std::string keyword = ExtractLeadingSqlKeyword(sql);
+    return keyword == "SELECT" || keyword == "EXPLAIN";
 }
 
 std::vector<uint8_t> ToBytes(std::string_view text) {
@@ -322,6 +342,12 @@ Result<WhiskPublishResponse> Engine::PublishModule(std::string_view name, std::s
     // Engine::Recover always initializes sql_, wal_, and registry_ before Engine::Open returns
     D_ASSERT(sql_ != nullptr && wal_ != nullptr && registry_ != nullptr);
 
+    // Compile and validate with Cranelift outside the write mutex so concurrent queries do not stall.
+    auto precompiled = registry_->CompileAndValidate(name, wasm_bytes);
+    if (!precompiled) {
+        return std::unexpected(precompiled.error());
+    }
+
     lsn_t lsn = 0;
     bool must_wait = false;
     WhiskPublishResponse resp;
@@ -333,45 +359,17 @@ Result<WhiskPublishResponse> Engine::PublishModule(std::string_view name, std::s
             return std::unexpected(tx.error());
         }
 
-        auto prepared = registry_->PreparePublish(*sql_, name, wasm_bytes);
+        auto prepared = registry_->PreparePublishCompiled(*sql_, std::move(*precompiled));
         if (!prepared) {
             return std::unexpected(prepared.error());
         }
 
-        const bool mutated = !prepared->mutating_statements.empty();
-        if (mutated) {
-            thread_local std::vector<uint8_t> payload;
-            payload.clear();
-            EncodeStatementBatch(payload, prepared->mutating_statements);
-
-            auto appended = wal_->AppendNoWait(WalRecordType::SqlBatch, payload);
-            if (!appended) {
-                LOG_ERROR("WAL append failed during PublishModule('{}'): {}", name, appended.error());
-                return std::unexpected(appended.error());
-            }
-            lsn = *appended;
-            must_wait = true;
+        auto batch = AppendSqlBatchLocked(*tx, prepared->mutating_statements);
+        if (!batch) {
+            return std::unexpected(batch.error());
         }
-
-        auto committed = tx->Commit();
-        if (!committed) {
-            return std::unexpected(committed.error());
-        }
-
-        if (mutated) {
-            records_since_checkpoint_++;
-            const bool auto_checkpoint = options_.durability != DurabilityMode::MemoryOnly &&
-                                         options_.checkpoint_wal_records > 0 &&
-                                         records_since_checkpoint_ >= options_.checkpoint_wal_records;
-            if (auto_checkpoint) {
-                auto checkpointed = CheckpointLocked();
-                if (!checkpointed) {
-                    LOG_WARN("Automatic checkpoint failed: {}", checkpointed.error());
-                } else {
-                    must_wait = false;
-                }
-            }
-        }
+        lsn = batch->first;
+        must_wait = batch->second;
 
         resp.module_name = prepared->module.name;
         resp.version = prepared->module.version;
@@ -391,6 +389,16 @@ Result<WhiskPublishResponse> Engine::PublishModule(std::string_view name, std::s
 
 Result<WhiskCallResponse> Engine::CallWhisk(std::string_view module_name, std::string_view func_name,
                                             std::string_view args_json) {
+    return CallWhiskInternal(module_name, func_name, args_json, /*allow_test_funcs=*/false);
+}
+
+Result<WhiskCallResponse> Engine::CallWhiskTest(std::string_view module_name, std::string_view func_name,
+                                                std::string_view args_json) {
+    return CallWhiskInternal(module_name, func_name, args_json, /*allow_test_funcs=*/true);
+}
+
+Result<WhiskCallResponse> Engine::CallWhiskInternal(std::string_view module_name, std::string_view func_name,
+                                                    std::string_view args_json, bool allow_test_funcs) {
     // Engine::Recover always initializes sql_, wal_, wasm_, and registry_ before Engine::Open returns
     D_ASSERT(sql_ != nullptr && wal_ != nullptr && wasm_ != nullptr && registry_ != nullptr);
 
@@ -399,8 +407,12 @@ Result<WhiskCallResponse> Engine::CallWhisk(std::string_view module_name, std::s
         return MAKE_ERROR(ErrorCode::NotFound, "Whisk module '{}' not found", module_name);
     }
 
-    if (std::find(cached->exported_funcs.begin(), cached->exported_funcs.end(), func_name) ==
-        cached->exported_funcs.end()) {
+    const bool in_prod = std::find(cached->exported_funcs.begin(), cached->exported_funcs.end(), func_name) !=
+                         cached->exported_funcs.end();
+    const bool in_test = allow_test_funcs &&
+                         std::find(cached->test_funcs.begin(), cached->test_funcs.end(), func_name) !=
+                             cached->test_funcs.end();
+    if (!in_prod && !in_test) {
         return MAKE_ERROR(ErrorCode::NotFound, "Function '{}' not found in Whisk module '{}'",
                           func_name, module_name);
     }
@@ -420,7 +432,7 @@ Result<WhiskCallResponse> Engine::CallWhisk(std::string_view module_name, std::s
             return std::unexpected(tx.error());
         }
 
-        WhiskCallContext ctx{sql_.get(), std::string(module_name), {}, std::nullopt};
+        WhiskCallContext ctx{sql_.get(), std::string(module_name), {}, std::nullopt, 0};
         auto store = wasm_->CreateStore(&ctx);
         if (!store) {
             return std::unexpected(store.error());
@@ -558,41 +570,12 @@ Result<WhiskCallResponse> Engine::CallWhisk(std::string_view module_name, std::s
                               module_name, func_name, rc, output_str);
         }
 
-        const bool mutated = !ctx.mutating_statements.empty();
-        if (mutated) {
-            thread_local std::vector<uint8_t> payload;
-            payload.clear();
-            EncodeStatementBatch(payload, ctx.mutating_statements);
-
-            auto appended = wal_->AppendNoWait(WalRecordType::SqlBatch, payload);
-            if (!appended) {
-                LOG_ERROR("WAL append failed during CallWhisk('{}.{}'): {}", module_name, func_name,
-                          appended.error());
-                return std::unexpected(appended.error());
-            }
-            lsn = *appended;
-            must_wait = true;
+        auto batch = AppendSqlBatchLocked(*tx, ctx.mutating_statements);
+        if (!batch) {
+            return std::unexpected(batch.error());
         }
-
-        auto committed = tx->Commit();
-        if (!committed) {
-            return std::unexpected(committed.error());
-        }
-
-        if (mutated) {
-            records_since_checkpoint_++;
-            const bool auto_checkpoint = options_.durability != DurabilityMode::MemoryOnly &&
-                                         options_.checkpoint_wal_records > 0 &&
-                                         records_since_checkpoint_ >= options_.checkpoint_wal_records;
-            if (auto_checkpoint) {
-                auto checkpointed = CheckpointLocked();
-                if (!checkpointed) {
-                    LOG_WARN("Automatic checkpoint failed: {}", checkpointed.error());
-                } else {
-                    must_wait = false;
-                }
-            }
-        }
+        lsn = batch->first;
+        must_wait = batch->second;
 
         resp.result_json = std::move(output_str);
         resp.fuel_used = fuel_used;
@@ -604,6 +587,53 @@ Result<WhiskCallResponse> Engine::CallWhisk(std::string_view module_name, std::s
             return std::unexpected(durable.error());
         }
     }
+    return resp;
+}
+
+Result<WhiskDeleteResponse> Engine::DeleteModule(std::string_view name) {
+    D_ASSERT(sql_ != nullptr && wal_ != nullptr && registry_ != nullptr);
+    if (name.empty()) {
+        return MAKE_ERROR(ErrorCode::InvalidArgument, "Module name cannot be empty");
+    }
+
+    lsn_t lsn = 0;
+    bool must_wait = false;
+    {
+        std::lock_guard<std::mutex> lock(write_mutex_);
+        if (!registry_->Get(name)) {
+            return MAKE_ERROR(ErrorCode::NotFound, "Whisk module '{}' not found", name);
+        }
+
+        auto tx = TransactionGuard::Begin(*sql_);
+        if (!tx) {
+            return std::unexpected(tx.error());
+        }
+
+        std::vector<DecodedStatement> wal_log;
+        auto removed = SystemCatalog::RemoveModule(*sql_, name, &wal_log);
+        if (!removed) {
+            return std::unexpected(removed.error());
+        }
+
+        auto batch = AppendSqlBatchLocked(*tx, wal_log);
+        if (!batch) {
+            return std::unexpected(batch.error());
+        }
+        lsn = batch->first;
+        must_wait = batch->second;
+        registry_->Remove(name);
+    }
+
+    if (must_wait) {
+        auto durable = wal_->WaitDurable(lsn);
+        if (!durable) {
+            return std::unexpected(durable.error());
+        }
+    }
+
+    WhiskDeleteResponse resp;
+    resp.module_name = std::string(name);
+    resp.deleted = true;
     return resp;
 }
 
@@ -625,13 +655,46 @@ Result<WhiskListResponse> Engine::ListModules() {
     return resp;
 }
 
+Result<std::vector<std::string>> Engine::ListModuleTestFuncs(std::string_view module_name) const {
+    D_ASSERT(registry_ != nullptr);
+    auto cached = registry_->Get(module_name);
+    if (!cached) {
+        return MAKE_ERROR(ErrorCode::NotFound, "Whisk module '{}' not found", module_name);
+    }
+    return cached->test_funcs;
+}
+
 SqlEngine::CacheStats Engine::GetSqlCacheStats() const {
     // Engine::Recover always initializes sql_ before Engine::Open returns
     D_ASSERT(sql_ != nullptr);
     return sql_->GetCacheStats();
 }
 
-Result<std::pair<lsn_t, bool>> Engine::AppendSqlBatchLocked(std::span<const DecodedStatement> statements) {
+std::string Engine::GetStatsJson() const {
+    D_ASSERT(sql_ != nullptr && wal_ != nullptr && registry_ != nullptr);
+    const auto cache = sql_->GetCacheStats();
+#ifndef WHISKDB_VERSION
+#define WHISKDB_VERSION "0.1.0"
+#endif
+    return std::format(
+        "{{\"version\":\"{}\",\"durability\":\"{}\",\"port\":{},\"modules_loaded\":{},"
+        "\"last_lsn\":{},\"records_since_checkpoint\":{},\"sql_cache\":{{\"hits\":{},\"misses\":{},"
+        "\"size\":{}}}}}",
+        WHISKDB_VERSION, ToString(options_.durability), Port(), registry_->Size(),
+        wal_->LastLsn(), records_since_checkpoint_.load(std::memory_order_relaxed),
+        cache.hits, cache.misses, cache.size);
+}
+
+Result<std::pair<lsn_t, bool>> Engine::AppendSqlBatchLocked(TransactionGuard& tx,
+                                                            std::span<const DecodedStatement> statements) {
+    if (statements.empty()) {
+        auto committed = tx.Commit();
+        if (!committed) {
+            return std::unexpected(committed.error());
+        }
+        return std::make_pair(lsn_t{0}, false);
+    }
+
     thread_local std::vector<uint8_t> payload;
     payload.clear();
     EncodeStatementBatch(payload, statements);
@@ -643,11 +706,17 @@ Result<std::pair<lsn_t, bool>> Engine::AppendSqlBatchLocked(std::span<const Deco
     }
     lsn_t lsn = *appended;
     bool must_wait = true;
-    records_since_checkpoint_++;
 
+    auto committed = tx.Commit();
+    if (!committed) {
+        return std::unexpected(committed.error());
+    }
+
+    records_since_checkpoint_.fetch_add(1, std::memory_order_relaxed);
     const bool auto_checkpoint = options_.durability != DurabilityMode::MemoryOnly &&
                                  options_.checkpoint_wal_records > 0 &&
-                                 records_since_checkpoint_ >= options_.checkpoint_wal_records;
+                                 records_since_checkpoint_.load(std::memory_order_relaxed) >=
+                                     options_.checkpoint_wal_records;
     if (auto_checkpoint) {
         auto checkpointed = CheckpointLocked();
         if (!checkpointed) {
@@ -772,6 +841,26 @@ Response Engine::Handle(const Request& request) {
             return ErrorResponse(lsn.error(), elapsed_us());
         }
         response.payload = ToBytes(std::format("snapshot saved at LSN {}", *lsn));
+        break;
+    }
+    case Opcode::WhiskDelete: {
+        auto req = DecodeWhiskDeleteRequest(request.payload);
+        if (!req) {
+            return ErrorResponse(req.error(), elapsed_us());
+        }
+        auto result = DeleteModule(req->module_name);
+        if (!result) {
+            return ErrorResponse(result.error(), elapsed_us());
+        }
+        EncodeWhiskDeleteResponse(response.payload, *result);
+        break;
+    }
+    case Opcode::Stats: {
+        if (!request.payload.empty()) {
+            return ErrorResponse(Error(ErrorCode::ProtocolError, "Stats request payload must be empty"),
+                                 elapsed_us());
+        }
+        response.payload = ToBytes(GetStatsJson());
         break;
     }
     default:

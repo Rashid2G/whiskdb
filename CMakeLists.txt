@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.21)
+cmake_minimum_required(VERSION 3.25)
 project(whiskdb VERSION 0.1.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 23)
@@ -120,6 +120,7 @@ target_include_directories(whiskdb_core PUBLIC ${CMAKE_SOURCE_DIR}/include)
 target_link_libraries(whiskdb_core PUBLIC asio_headers toml_headers SQLite::SQLite3 wasmtime_lib)
 target_compile_options(whiskdb_core PUBLIC -Wall -Wextra -Wpedantic)
 target_compile_definitions(whiskdb_core PRIVATE WHISKDB_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_compile_definitions(whiskdb_core PUBLIC WHISKDB_VERSION="${PROJECT_VERSION}")
 
 if(WHISKDB_SANITIZE)
   target_compile_options(whiskdb_core PUBLIC -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined)
@@ -181,6 +182,12 @@ foreach(test_src ${WHISKDB_TESTS})
   get_filename_component(test_name ${test_src} NAME_WE)
   add_whisk_test(${test_name} ${test_src})
 endforeach()
+
+# Installation rules for executables and Guest SDK header
+if(TARGET whiskdb AND TARGET whisk)
+  install(TARGETS whiskdb whisk RUNTIME DESTINATION bin)
+endif()
+install(FILES include/sdk/whisk_guest.hpp DESTINATION include/whiskdb)
 
 # Convenient custom target to execute tests: `cmake --build <dir> --target run-tests`
 add_custom_target(run-tests

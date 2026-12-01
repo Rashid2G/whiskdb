@@ -65,6 +65,8 @@ public:
     };
 
 public:
+    static constexpr idx_t kDefaultMaxSqlSteps = 5'000'000;
+
     static Result<std::unique_ptr<SqlEngine>> Open(idx_t cache_capacity = 128);
     explicit SqlEngine(PrivateTag, sqlite3* db, idx_t cache_capacity);
     ~SqlEngine();
@@ -85,24 +87,37 @@ public:
     // Run a multi-statement script (used for WAL replay / bootstrap). No result rows.
     Result<void> ExecuteScript(std::string_view sql);
 
+    // Run internal savepoint/transaction control without clearing the statement cache.
+    Result<void> ExecuteTransactionControl(std::string_view sql);
+
     // Whole-database snapshot via sqlite3_serialize / sqlite3_deserialize (replace contents; invalidate the statement cache first).
     Result<std::vector<uint8_t>> Serialize();
     Result<void> Deserialize(std::span<const uint8_t> bytes);
 
+    void SetMaxSqlSteps(idx_t max_steps) noexcept;
+    idx_t MaxSqlSteps() const noexcept;
+
     CacheStats GetCacheStats() const;
 
 private:
+    class ScopedAuthorizerSuspend;
+
     Error MakeSqliteError(int rc, std::string_view override_msg = {}) const;
+    void ConfigureLimitsAndGuards();
 
     static int AuthorizerCallback(void* user_data, int action_code, const char* arg1,
                                   const char* arg2, const char* db_name,
                                   const char* trigger_or_view);
+    static int ProgressHandlerCallback(void* user_data);
 
 private:
     mutable std::mutex mutex_;
     sqlite3* db_{nullptr};
     std::unique_ptr<StatementCache> statement_cache_;
     std::atomic<int> internal_catalog_depth_{0};
+    std::atomic<int> internal_tx_depth_{0};
+    idx_t max_sql_steps_{kDefaultMaxSqlSteps};
+    idx_t sql_step_count_{0};
 };
 
 } // namespace database

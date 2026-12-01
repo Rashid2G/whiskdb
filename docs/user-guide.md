@@ -9,16 +9,18 @@ This guide covers running the `whiskdb` server, configuring durability, using th
 Start the database server with defaults from `config.toml` or override settings via CLI flags:
 
 ```bash
-whiskdb [--config <file>] [--data-dir <dir>] [--host <ip>] [--port <n>] [--durability <mode>]
+whiskdb [--config <file>] [--data-dir <dir>] [--host <ip>] [--port <n>] [--durability <mode>] [--io-threads <n>] [-v|--version]
 ```
 
 | Flag | Default (`config.toml`) | Description |
 |---|---|---|
-| `--config <file>` | `config.toml` | Path to the TOML configuration file. |
+| `--config <file>` | `config.toml` | Path to the TOML configuration file (fails if explicit path is missing or invalid). |
 | `--data-dir <dir>` | `./data` | Directory for `whiskdb.wal` and `snapshot.whisk`. |
 | `--host <ip>` | `0.0.0.0` | Listen address. |
-| `--port <n>` | `8080` | TCP listen port. |
+| `--port <n>` | `8080` | TCP listen port (`0`–`65535`). |
 | `--durability <mode>` | `group_commit` | Durability mode (`strict`, `group_commit`, `relaxed`, `memory_only`). |
+| `--io-threads <n>` | `2` | Number of Asio I/O threads (`1`–`1024`). |
+| `-v`, `--version` | — | Print server version (`whiskdb 0.1.0`) and exit. |
 
 ### Configuration (`config.toml`)
 
@@ -27,7 +29,6 @@ whiskdb [--config <file>] [--data-dir <dir>] [--host <ip>] [--port <n>] [--durab
 host = "0.0.0.0"
 port = 8080
 data_dir = "./data"
-page_size = 4096
 
 # Durability mode: strict | group_commit | relaxed | memory_only
 durability_mode = "group_commit"
@@ -64,7 +65,8 @@ The `whisk` CLI connects to a running `whiskdb` server over TCP and also provide
 |---|---|---|
 | `--host <H>` | `127.0.0.1` | Server hostname or IPv4 address. |
 | `--port <P>` | `8080` | Server TCP port. |
-| `--json` | `false` | Emit machine-readable JSON output. |
+| `--json` | `false` | Emit machine-readable JSON output (supported by `init`, `build`, `test`, `sql`, `publish`, `call`, `list`, `delete`, `stats`, `logs`, `snapshot`). |
+| `-v`, `--version` | — | Print CLI version (`whisk 0.1.0`) and exit. |
 | `-h`, `--help` | — | Display usage information. |
 
 ### Commands
@@ -72,13 +74,15 @@ The `whisk` CLI connects to a running `whiskdb` server over TCP and also provide
 | Command | Usage Example | Description |
 |---|---|---|
 | `init` | `whisk init my_service` | Scaffold a new C++ Whisk module project (`whisk_guest.hpp` + build script). |
-| `build` | `whisk build [dir]` | Compile a local Whisk project into `.wasm` bytecode. |
-| `test` | `whisk test [dir]` | Run Whisk tests locally against an ephemeral in-memory engine. |
+| `build` | `whisk build [dir]` | Compile a local Whisk project into `.wasm` bytecode (`-std=c++23`). |
+| `test` | `whisk test [dir]` | Run each `WHISK_TEST` locally inside its own isolated ephemeral engine. |
 | `publish` | `whisk publish auth build/auth.wasm` | Deploy or hot-reload a `.wasm` module (runs `__init__` / `__update__` atomically). |
 | `call` | `whisk call auth login '{"user":"alice"}'` | Invoke an exported Whisk function transactionally with optional JSON args. |
-| `list` | `whisk list` | List published modules and their exported functions. |
+| `list` | `whisk list` | List published modules and their exported production functions. |
+| `delete` | `whisk delete auth` | Remove a published Whisk module from catalog, WAL, and registry. |
+| `stats` | `whisk stats` | Print server runtime JSON statistics (version, durability, modules, WAL, cache hits). |
 | `sql` | `whisk sql "SELECT id, name FROM users;"` | Execute a SQL statement and print the result table. |
-| `logs` | `whisk logs [-n N]` | Print the latest `N` server execution logs (default: 200). |
+| `logs` | `whisk logs [-n N]` | Print the latest `N` server execution logs (default: 200; JSON array with `--json`). |
 | `snapshot` | `whisk snapshot` | Trigger a manual snapshot checkpoint (`snapshot.whisk`). |
 | `ping` | `whisk ping` | Measure server round-trip latency (`PONG in <us>`). |
 | `repl` | `whisk` or `whisk repl` | Open the interactive SQL and admin shell (default when no command is given). |
@@ -127,6 +131,8 @@ Terminate SQL statements with `;` (multi-line statements continue with `...> `).
 | `.publish <name> <file.wasm>` | Upload and hot-reload a `.wasm` Whisk module. |
 | `.call <mod> <fn> [json]` | Invoke a published Whisk function transactionally. |
 | `.list` | List registered Whisk modules and exported functions. |
+| `.delete <name>` | Remove a published Whisk module from the server. |
+| `.stats` | Display server runtime statistics as JSON. |
 | `.tables` | List user-defined tables in the database. |
 | `.logs [N]` | Print the latest `N` server logs. |
 | `.snapshot` | Trigger a manual WAL checkpoint and snapshot. |
@@ -173,3 +179,20 @@ whisk call counter increment '{"id":1}'
 ```
 
 Complete reference modules are available in `examples/` (`counter_whisk.cpp`, `inventory_whisk.cpp`, and `ledger_whisk.cpp`).
+
+### Guest SDK v2 Highlights (`whisk_guest.hpp`)
+
+- **Host ABI utilities**: `whisk::NowMs()` (epoch milliseconds), `whisk::LastInsertRowId()`, and `whisk::LastError()`.
+- **256 KiB query & result buffers**: Plus `whisk::QueryInto(buf, cap, sql, params)` for zero-copy caller-owned buffers; `whisk::Ok()` fails safely instead of truncating oversized payloads.
+- **Depth-aware JSON parsing**: `JsonGetInt`, `JsonGetDouble`, `JsonGetBool`, `JsonGetStr`, `JsonUnescape`, and `JsonGetStrUnescaped` inspect top-level object fields safely without matching keys inside nested objects or escaped string values.
+- **`whisk::QueryCursor`**: Iterate and decode typed result cells (`RowCount()`, `Empty()`, `IsNull(r, c)`, `GetInt(r, c, out)`, `GetDouble(r, c, out)`, `GetStr(r, c, out)`, `GetStrUnescaped(r, c, scratch, cap, out)`).
+- **Test isolation**: Functions defined with `WHISK_TEST(name)` run cleanly in isolated ephemeral engines via `whisk test` and are excluded from production calls and listings.
+
+---
+
+## External Language Clients
+
+WhiskDB provides zero-dependency TCP client implementations alongside the [Wire Protocol](wire-protocol.md) specification:
+
+- **Python**: [`clients/python/whiskdb_client.py`](https://github.com/Rashid2G/whiskdb/blob/dev/clients/python/whiskdb_client.py) (plus E2E test suite `clients/python/test_whiskdb_client.py`)
+- **TypeScript (Node/Bun)**: [`clients/ts/whiskdb_client.ts`](https://github.com/Rashid2G/whiskdb/blob/dev/clients/ts/whiskdb_client.ts)

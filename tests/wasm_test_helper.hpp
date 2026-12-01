@@ -61,7 +61,7 @@ inline Result<std::vector<uint8_t>> CompileWhiskCppToWasm(
     }
 
     std::string cmd = std::format(
-        "\"{}\" --target=wasm32 -O3 -nostdlib -fno-exceptions -fno-rtti "
+        "\"{}\" --target=wasm32 -std=c++23 -O3 -nostdlib -fno-exceptions -fno-rtti "
         "-Wl,--no-entry -Wl,--export-dynamic -Wall -Wextra -Wpedantic "
         "-I\"{}\" \"{}\" -o \"{}\"",
         clangxx,

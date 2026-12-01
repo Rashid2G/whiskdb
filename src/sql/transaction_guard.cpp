@@ -48,7 +48,7 @@ Result<TransactionGuard> TransactionGuard::Begin(SqlEngine& engine) {
     uint64_t id = g_savepoint_counter.fetch_add(1, std::memory_order_relaxed);
     std::string name = std::format("whisk_sp_{}", id);
 
-    auto res = engine.ExecuteScript(std::format("SAVEPOINT {};", name));
+    auto res = engine.ExecuteTransactionControl(std::format("SAVEPOINT {};", name));
     if (!res.has_value()) {
         return MakeError(res.error().Code(), res.error().Message());
     }
@@ -62,7 +62,7 @@ Result<void> TransactionGuard::Commit() {
     }
 
     is_active_ = false;
-    auto res = engine_->ExecuteScript(std::format("RELEASE SAVEPOINT {};", name_));
+    auto res = engine_->ExecuteTransactionControl(std::format("RELEASE SAVEPOINT {};", name_));
     if (!res.has_value()) {
         return MakeError(res.error().Code(), res.error().Message());
     }
@@ -75,7 +75,7 @@ Result<void> TransactionGuard::Rollback() {
     }
 
     is_active_ = false;
-    auto res = engine_->ExecuteScript(std::format("ROLLBACK TO SAVEPOINT {}; RELEASE SAVEPOINT {};", name_, name_));
+    auto res = engine_->ExecuteTransactionControl(std::format("ROLLBACK TO SAVEPOINT {}; RELEASE SAVEPOINT {};", name_, name_));
     if (!res.has_value()) {
         return MakeError(res.error().Code(), res.error().Message());
     }

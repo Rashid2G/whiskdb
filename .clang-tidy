@@ -15,10 +15,21 @@ Checks: >
   -readability-magic-numbers,
   -cppcoreguidelines-avoid-magic-numbers,
   -cppcoreguidelines-pro-bounds-pointer-arithmetic,
-  -cppcoreguidelines-pro-type-reinterpret-cast
+  -cppcoreguidelines-pro-type-reinterpret-cast,
+  -cppcoreguidelines-pro-type-vararg,
+  -cppcoreguidelines-pro-bounds-constant-array-index,
+  -cppcoreguidelines-avoid-c-arrays,
+  -modernize-avoid-c-arrays,
+  -cppcoreguidelines-owning-memory,
+  -bugprone-easily-swappable-parameters,
+  -readability-function-cognitive-complexity,
+  -readability-identifier-length,
+  -readability-implicit-bool-conversion,
+  -cppcoreguidelines-avoid-do-while,
+  -cppcoreguidelines-pro-bounds-array-to-pointer-decay
 
 WarningsAsErrors: ''
-HeaderFilterRegex: '(src|include|app|tests)/.*'
+HeaderFilterRegex: '(src|include|app)/.*'
 
 CheckOptions:
   # C++23 Modernization Options
@@ -26,7 +37,7 @@ CheckOptions:
 
   # Namespaces: core engine code resides in namespace database
   readability-identifier-naming.NamespaceCase: lower_case
-  readability-identifier-naming.NamespaceIgnoredRegexp: 'database|std|boost|asio'
+  readability-identifier-naming.NamespaceIgnoredRegexp: '^(database|Database|std|boost|asio|detail|test_util)$'
 
   # Types (Classes, Structs, Enums, Aliases) -> PascalCase (CamelCase in clang-tidy)
   readability-identifier-naming.ClassCase: CamelCase
@@ -52,7 +63,10 @@ CheckOptions:
 
   # Constants and Preprocessor
   readability-identifier-naming.ConstexprVariableCase: CamelCase
+  readability-identifier-naming.ConstexprVariableIgnoredRegexp: '^(k[A-Z][A-Za-z0-9]*|[A-Z0-9_]+)$'
   readability-identifier-naming.ConstantCase: UPPER_CASE
+  readability-identifier-naming.ConstantIgnoredRegexp: '^(k[A-Z][A-Za-z0-9]*|[A-Z0-9_]+)$'
   readability-identifier-naming.ConstantMemberCase: UPPER_CASE
+  readability-identifier-naming.ConstantMemberIgnoredRegexp: '^(k[A-Z][A-Za-z0-9]*|[A-Z0-9_]+)$'
   readability-identifier-naming.MacroDefinitionCase: UPPER_CASE
 ...

@@ -23,9 +23,11 @@ struct WhiskCallContext {
     std::string module_name;
     std::vector<DecodedStatement> mutating_statements;
     std::optional<Error> last_error;
+    int64_t last_insert_rowid = 0;
 };
 
-/// Registers `"whisk"` host imports (`whisk_db_exec`, `whisk_db_query`, `whisk_log`) on the linker.
+/// Registers `"whisk"` host imports (`whisk_db_exec`, `whisk_db_query`, `whisk_log`,
+/// `whisk_now_ms`, `whisk_last_insert_rowid`, `whisk_last_error`) on the linker.
 Result<void> RegisterHostAbi(wasmtime_linker_t* linker);
 
 /// Parses a JSON array of SQL parameters into typed Values (empty or "[]" -> empty vector).

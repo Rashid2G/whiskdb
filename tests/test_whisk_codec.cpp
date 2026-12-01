@@ -678,6 +678,46 @@ void test_logs_request() {
     }
 }
 
+void test_whisk_delete_codec() {
+    std::println("Running test_whisk_delete_codec...");
+
+    // Request round-trip
+    {
+        WhiskDeleteRequest req{.module_name = "my_service"};
+        std::vector<uint8_t> buf;
+        auto enc = EncodeWhiskDeleteRequest(buf, req);
+        assert(enc.has_value());
+        auto dec = DecodeWhiskDeleteRequest(buf);
+        assert(dec.has_value());
+        assert(dec->module_name == "my_service");
+    }
+
+    // Empty module_name rejected
+    {
+        std::vector<uint8_t> empty_name = {0x00, 0x00, 0x00, 0x00};
+        auto dec = DecodeWhiskDeleteRequest(empty_name);
+        assert(!dec.has_value());
+        assert(dec.error().Code() == ErrorCode::ProtocolError);
+    }
+
+    // Response round-trip (deleted=true / false)
+    for (bool flag : {true, false}) {
+        WhiskDeleteResponse resp{.module_name = "my_service", .deleted = flag};
+        std::vector<uint8_t> buf;
+        EncodeWhiskDeleteResponse(buf, resp);
+        auto dec = DecodeWhiskDeleteResponse(buf);
+        assert(dec.has_value());
+        assert(dec->module_name == "my_service");
+        assert(dec->deleted == flag);
+
+        // Trailing extra byte rejected
+        buf.push_back(0x99);
+        auto bad = DecodeWhiskDeleteResponse(buf);
+        assert(!bad.has_value());
+        assert(bad.error().Code() == ErrorCode::ProtocolError);
+    }
+}
+
 int main() {
     std::println("=== Running Whisk Codec Tests ===");
     test_whisk_publish_request();
@@ -686,6 +726,7 @@ int main() {
     test_whisk_call_response();
     test_whisk_list_response();
     test_logs_request();
+    test_whisk_delete_codec();
     std::println("=== All Whisk Codec Tests Passed! ===");
     return 0;
 }

@@ -160,7 +160,7 @@ Result<std::vector<uint8_t>> CompileLedgerWhisk(const std::filesystem::path& tem
 
     const std::string clangxx = FindWasmClangxx();
     const std::string cmd = std::format(
-        "\"{}\" --target=wasm32 -O3 -nostdlib -fno-exceptions -fno-rtti "
+        "\"{}\" --target=wasm32 -std=c++23 -O3 -nostdlib -fno-exceptions -fno-rtti "
         "-Wl,--no-entry -Wl,--export-dynamic -Wall -Wextra -Wpedantic "
         "-I\"{}\" \"{}\" -o \"{}\"",
         clangxx, sdk_inc.string(), cpp_path.string(), out_wasm_path.string());
@@ -885,8 +885,11 @@ void WriteJson(const std::vector<BenchmarkMetric>& metrics, const std::string& p
         return;
     }
 
+#ifndef WHISKDB_VERSION
+#define WHISKDB_VERSION "0.1.0"
+#endif
     out << "{\n";
-    out << "  \"version\": \"1.0.0\",\n";
+    out << "  \"version\": \"" << WHISKDB_VERSION << "\",\n";
     out << "  \"metrics\": [\n";
     for (idx_t i = 0; i < metrics.size(); i++) {
         const auto& m = metrics[i];

@@ -330,6 +330,34 @@ void TestRestartDurability(const std::vector<uint8_t>& counter_wasm, DurabilityM
     std::cout << "[PASS] TestRestartDurability (" << tag << ")\n";
 }
 
+void TestStatementCacheAcrossWhiskCalls(const std::vector<uint8_t>& counter_wasm) {
+    auto dir = MakeTempDir("cache_hit");
+    EngineOptions opts;
+    opts.data_dir = dir;
+    opts.durability = DurabilityMode::MemoryOnly;
+
+    auto eng_res = Engine::Open(opts);
+    assert(eng_res.has_value());
+    auto& engine = *eng_res.value();
+
+    assert(engine.PublishModule("counter", counter_wasm).has_value());
+
+    const auto start_stats = engine.GetSqlCacheStats();
+    for (int i = 0; i < 25; ++i) {
+        auto res = engine.CallWhisk("counter", "increment", R"({"name":"k","delta":1})");
+        assert(res.has_value());
+    }
+    const auto end_stats = engine.GetSqlCacheStats();
+    const idx_t delta_hits = end_stats.hits - start_stats.hits;
+    const idx_t delta_misses = end_stats.misses - start_stats.misses;
+    assert(delta_hits + delta_misses > 0);
+    assert(delta_hits > delta_misses);
+
+    std::filesystem::remove_all(dir);
+    std::cout << "[PASS] TestStatementCacheAcrossWhiskCalls (hits=" << delta_hits
+              << ", misses=" << delta_misses << ")\n";
+}
+
 } // namespace
 
 int main() {
@@ -344,6 +372,7 @@ int main() {
     TestNotFoundAndForbiddenAbiCalls(counter_wasm);
     TestRestartDurability(counter_wasm, DurabilityMode::Strict, "strict");
     TestRestartDurability(counter_wasm, DurabilityMode::GroupCommit, "group_commit");
+    TestStatementCacheAcrossWhiskCalls(counter_wasm);
 
     std::filesystem::remove_all(work_dir);
     std::cout << "All test_whisk_transactions tests passed!\n";

@@ -174,7 +174,26 @@ void TestWhiskClientEndToEnd() {
     assert(err_guest.error().Code() == ErrorCode::WasmError);
     assert(err_guest.error().Message().find("counter not found") != std::string::npos);
 
-    // 7f. Disconnect() / IsConnected() == false
+    // 7f. GetStats() & DeleteModule() round-trips over TCP
+    auto stats_res = client.GetStats();
+    assert(stats_res.has_value());
+    assert(stats_res->find("\"version\":\"0.1.0\"") != std::string::npos);
+    assert(stats_res->find("\"modules_loaded\":1") != std::string::npos);
+
+    auto del_res = client.DeleteModule("counter");
+    assert(del_res.has_value());
+    assert(del_res->module_name == "counter");
+    assert(del_res->deleted);
+
+    auto list_after_del = client.ListModules();
+    assert(list_after_del.has_value());
+    assert(list_after_del->modules.empty());
+
+    auto del_missing = client.DeleteModule("counter");
+    assert(!del_missing.has_value());
+    assert(del_missing.error().Code() == ErrorCode::NotFound);
+
+    // 7g. Disconnect() / IsConnected() == false
     client.Disconnect();
     assert(!client.IsConnected());
 

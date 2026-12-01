@@ -101,7 +101,7 @@ Result<Response> TcpClient::Send(const Request& req) {
         return MakeError(ErrorCode::ConnectionClosed, "Receive payload failed: " + ec.message());
     }
 
-    auto resp_res = Protocol::DecodeResponse(recv_buffer_);
+    auto resp_res = Protocol::DecodeResponseBody(recv_buffer_);
     if (!resp_res) {
         return MakeError(resp_res.error().Code(), resp_res.error().Message());
     }

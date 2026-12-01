@@ -14,6 +14,7 @@
 #include "wasm/module_registry.hpp"
 #include "wasm/wasm_runtime.hpp"
 
+#include <atomic>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -72,11 +73,24 @@ public:
     Result<WhiskCallResponse> CallWhisk(std::string_view module_name, std::string_view func_name,
                                         std::string_view args_json = "{}");
 
+    /// Invoke a production or `test_*` Whisk function (used by `whisk test`).
+    Result<WhiskCallResponse> CallWhiskTest(std::string_view module_name, std::string_view func_name,
+                                            std::string_view args_json = "{}");
+
+    /// Remove a published Whisk module from the catalog, WAL, and registry cache.
+    Result<WhiskDeleteResponse> DeleteModule(std::string_view name);
+
     /// List all published Whisk modules currently loaded in the registry.
     Result<WhiskListResponse> ListModules();
 
+    /// Return `test_*` exported function names for a published module (used by `whisk test`).
+    Result<std::vector<std::string>> ListModuleTestFuncs(std::string_view module_name) const;
+
     /// Return prepared-statement cache statistics from the underlying SQL engine.
     SqlEngine::CacheStats GetSqlCacheStats() const;
+
+    /// Return structured JSON runtime statistics (version, durability, modules, WAL, cache).
+    std::string GetStatsJson() const;
 
     /// Serialize the database to a snapshot and reset the WAL. Returns the snapshot LSN.
     Result<lsn_t> Checkpoint();
@@ -96,7 +110,10 @@ private:
 
     Result<void> Recover();
     Result<lsn_t> CheckpointLocked();
-    Result<std::pair<lsn_t, bool>> AppendSqlBatchLocked(std::span<const DecodedStatement> statements);
+    Result<WhiskCallResponse> CallWhiskInternal(std::string_view module_name, std::string_view func_name,
+                                                std::string_view args_json, bool allow_test_funcs);
+    Result<std::pair<lsn_t, bool>> AppendSqlBatchLocked(class TransactionGuard& tx,
+                                                        std::span<const DecodedStatement> statements);
     std::filesystem::path WalPath() const;
     std::filesystem::path SnapshotPath() const;
 
@@ -109,7 +126,7 @@ private:
     std::unique_ptr<ModuleRegistry> registry_;
     std::unique_ptr<Server> server_;
     std::mutex write_mutex_;                 ///< Orders execute + WAL append for all statements
-    idx_t records_since_checkpoint_ = 0;
+    std::atomic<idx_t> records_since_checkpoint_{0};
 };
 
 } // namespace database

@@ -64,6 +64,15 @@ extern "C" {
 
     [[clang::import_module("whisk"), clang::import_name("whisk_log")]]
     void whisk_log(int32_t level, int32_t msg_ptr, int32_t msg_len);
+
+    [[clang::import_module("whisk"), clang::import_name("whisk_now_ms")]]
+    int64_t whisk_now_ms();
+
+    [[clang::import_module("whisk"), clang::import_name("whisk_last_insert_rowid")]]
+    int64_t whisk_last_insert_rowid();
+
+    [[clang::import_module("whisk"), clang::import_name("whisk_last_error")]]
+    int32_t whisk_last_error(int32_t out_ptr, int32_t out_cap);
 }
 
 // -----------------------------------------------------------------------------
@@ -72,7 +81,7 @@ extern "C" {
 alignas(8) static uint8_t g_whisk_heap[1024 * 1024];
 static int32_t g_whisk_heap_offset = 8; // initial offset 8 so valid pointers are non-zero
 
-alignas(8) static uint8_t g_whisk_result_buf[64 * 1024];
+alignas(8) static uint8_t g_whisk_result_buf[256 * 1024];
 static int32_t g_whisk_result_len = 0;
 
 extern "C" {
@@ -244,17 +253,13 @@ public:
     }
 
     void append_double(double d) noexcept {
-        if (d != d) {
+        if (d != d || d >= 1e18 || d <= -1e18) {
             append("null");
             return;
         }
         if (d < 0) {
             append_char('-');
             d = -d;
-        }
-        if (d >= 1e18) {
-            append("null");
-            return;
         }
         auto int_part = static_cast<uint64_t>(d);
         append_int(static_cast<int64_t>(int_part));
@@ -332,55 +337,350 @@ private:
     bool overflow_{false};
 };
 
-inline bool JsonGetInt(StrView json, StrView key, int64_t& out) {
-    if (json.empty() || key.empty()) {
+namespace detail {
+
+constexpr bool IsWs(char c) noexcept {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+}
+
+inline size_t SkipWs(StrView s, size_t p) noexcept {
+    while (p < s.size() && IsWs(s[p])) {
+        ++p;
+    }
+    return p;
+}
+
+inline size_t SkipString(StrView s, size_t p) noexcept {
+    if (p >= s.size() || s[p] != '"') {
+        return ~size_t{0};
+    }
+    ++p;
+    while (p < s.size()) {
+        if (s[p] == '\\') {
+            if (p + 1 >= s.size()) {
+                return ~size_t{0};
+            }
+            p += 2;
+            continue;
+        }
+        if (s[p] == '"') {
+            return p + 1;
+        }
+        ++p;
+    }
+    return ~size_t{0};
+}
+
+inline size_t SkipValue(StrView s, size_t p) noexcept {
+    p = SkipWs(s, p);
+    if (p >= s.size()) {
+        return ~size_t{0};
+    }
+    if (s[p] == '"') {
+        return SkipString(s, p);
+    }
+    if (s[p] == '{' || s[p] == '[') {
+        size_t depth = 0;
+        while (p < s.size()) {
+            char c = s[p];
+            if (c == '"') {
+                p = SkipString(s, p);
+                if (p == ~size_t{0}) {
+                    return ~size_t{0};
+                }
+                continue;
+            }
+            if (c == '{' || c == '[') {
+                ++depth;
+            } else if (c == '}' || c == ']') {
+                if (depth == 0) {
+                    return ~size_t{0};
+                }
+                --depth;
+                if (depth == 0) {
+                    return p + 1;
+                }
+            }
+            ++p;
+        }
+        return ~size_t{0};
+    }
+    size_t start = p;
+    while (p < s.size() && !IsWs(s[p]) && s[p] != ',' && s[p] != '}' && s[p] != ']') {
+        ++p;
+    }
+    return (p > start) ? p : ~size_t{0};
+}
+
+inline int32_t HexVal(char c) noexcept {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+inline bool ParseHex4(StrView s, size_t pos, uint32_t& out) noexcept {
+    if (pos + 4 > s.size()) {
         return false;
     }
-    Buf<128> needle_buf;
-    needle_buf.append_char('"');
-    needle_buf.append(key);
-    needle_buf.append_char('"');
-    StrView needle = needle_buf.view();
-
-    size_t pos = 0;
-    while (pos < json.size()) {
-        size_t found = json.find(needle, pos);
-        if (found == ~size_t{0}) {
+    uint32_t val = 0;
+    for (size_t i = 0; i < 4; ++i) {
+        int32_t d = HexVal(s[pos + i]);
+        if (d < 0) {
             return false;
         }
-        size_t p = found + needle.size();
-        while (p < json.size() && (json[p] == ' ' || json[p] == '\t' || json[p] == '\n' || json[p] == '\r')) {
-            ++p;
-        }
-        if (p < json.size() && json[p] == ':') {
-            ++p;
-            while (p < json.size() && (json[p] == ' ' || json[p] == '\t' || json[p] == '\n' || json[p] == '\r')) {
-                ++p;
-            }
-            if (p < json.size() && (json[p] == '-' || (json[p] >= '0' && json[p] <= '9'))) {
-                bool neg = false;
-                if (json[p] == '-') {
-                    neg = true;
-                    ++p;
-                }
-                if (p < json.size() && json[p] >= '0' && json[p] <= '9') {
-                    uint64_t val = 0;
-                    while (p < json.size() && json[p] >= '0' && json[p] <= '9') {
-                        val = val * 10 + static_cast<uint64_t>(json[p] - '0');
-                        ++p;
-                    }
-                    if (neg) {
-                        out = -static_cast<int64_t>(val);
-                    } else {
-                        out = static_cast<int64_t>(val);
-                    }
-                    return true;
-                }
-            }
-        }
-        pos = found + 1;
+        val = (val << 4) | static_cast<uint32_t>(d);
     }
-    return false;
+    out = val;
+    return true;
+}
+
+inline size_t EncodeUtf8(uint32_t cp, char* dst, size_t cap, size_t written) noexcept {
+    if (cp <= 0x7F) {
+        if (written + 1 > cap) return ~size_t{0};
+        dst[written] = static_cast<char>(cp);
+        return written + 1;
+    }
+    if (cp <= 0x7FF) {
+        if (written + 2 > cap) return ~size_t{0};
+        dst[written] = static_cast<char>(0xC0 | (cp >> 6));
+        dst[written + 1] = static_cast<char>(0x80 | (cp & 0x3F));
+        return written + 2;
+    }
+    if (cp <= 0xFFFF) {
+        if (written + 3 > cap) return ~size_t{0};
+        dst[written] = static_cast<char>(0xE0 | (cp >> 12));
+        dst[written + 1] = static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+        dst[written + 2] = static_cast<char>(0x80 | (cp & 0x3F));
+        return written + 3;
+    }
+    if (written + 4 > cap) return ~size_t{0};
+    dst[written] = static_cast<char>(0xF0 | (cp >> 18));
+    dst[written + 1] = static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
+    dst[written + 2] = static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+    dst[written + 3] = static_cast<char>(0x80 | (cp & 0x3F));
+    return written + 4;
+}
+
+inline size_t FindTopLevelField(StrView json, StrView key) noexcept {
+    if (json.empty() || key.empty()) {
+        return ~size_t{0};
+    }
+    size_t p = SkipWs(json, 0);
+    if (p >= json.size() || json[p] != '{') {
+        return ~size_t{0};
+    }
+    ++p;
+    while (p < json.size()) {
+        p = SkipWs(json, p);
+        if (p >= json.size() || json[p] == '}') {
+            return ~size_t{0};
+        }
+        if (json[p] == ',') {
+            p = SkipWs(json, p + 1);
+            if (p >= json.size() || json[p] == '}') {
+                return ~size_t{0};
+            }
+        }
+        if (json[p] != '"') {
+            return ~size_t{0};
+        }
+        size_t end_q = SkipString(json, p);
+        if (end_q == ~size_t{0}) {
+            return ~size_t{0};
+        }
+        StrView raw_key(json.data() + p + 1, end_q - p - 2);
+        p = SkipWs(json, end_q);
+        if (p >= json.size() || json[p] != ':') {
+            return ~size_t{0};
+        }
+        p = SkipWs(json, p + 1);
+        if (raw_key == key) {
+            return p;
+        }
+        p = SkipValue(json, p);
+        if (p == ~size_t{0}) {
+            return ~size_t{0};
+        }
+    }
+    return ~size_t{0};
+}
+
+inline bool ParseIntToken(StrView tok, int64_t& out) noexcept {
+    if (tok.empty()) {
+        return false;
+    }
+    size_t p = 0;
+    bool neg = false;
+    if (tok[p] == '-') {
+        neg = true;
+        ++p;
+    }
+    if (p >= tok.size() || tok[p] < '0' || tok[p] > '9') {
+        return false;
+    }
+    uint64_t val = 0;
+    const uint64_t limit = neg ? (uint64_t{1} << 63) : (uint64_t{0x7FFFFFFFFFFFFFFFULL});
+    while (p < tok.size() && tok[p] >= '0' && tok[p] <= '9') {
+        uint64_t digit = static_cast<uint64_t>(tok[p] - '0');
+        if (val > (limit - digit) / 10ULL) {
+            return false;
+        }
+        val = val * 10ULL + digit;
+        ++p;
+    }
+    if (p != tok.size()) {
+        return false;
+    }
+    if (neg) {
+        out = (val == (uint64_t{1} << 63)) ? static_cast<int64_t>(-9223372036854775807LL - 1LL)
+                                          : -static_cast<int64_t>(val);
+    } else {
+        out = static_cast<int64_t>(val);
+    }
+    return true;
+}
+
+inline bool ParseDoubleToken(StrView tok, double& out) noexcept {
+    if (tok.empty()) {
+        return false;
+    }
+    size_t p = 0;
+    bool neg = false;
+    if (tok[p] == '-') {
+        neg = true;
+        ++p;
+    }
+    if (p >= tok.size() || tok[p] < '0' || tok[p] > '9') {
+        return false;
+    }
+    double val = 0.0;
+    while (p < tok.size() && tok[p] >= '0' && tok[p] <= '9') {
+        val = val * 10.0 + static_cast<double>(tok[p] - '0');
+        ++p;
+    }
+    if (p < tok.size() && tok[p] == '.') {
+        ++p;
+        if (p >= tok.size() || tok[p] < '0' || tok[p] > '9') {
+            return false;
+        }
+        double scale = 0.1;
+        while (p < tok.size() && tok[p] >= '0' && tok[p] <= '9') {
+            val += static_cast<double>(tok[p] - '0') * scale;
+            scale *= 0.1;
+            ++p;
+        }
+    }
+    if (p < tok.size() && (tok[p] == 'e' || tok[p] == 'E')) {
+        ++p;
+        bool exp_neg = false;
+        if (p < tok.size() && (tok[p] == '+' || tok[p] == '-')) {
+            exp_neg = (tok[p] == '-');
+            ++p;
+        }
+        if (p >= tok.size() || tok[p] < '0' || tok[p] > '9') {
+            return false;
+        }
+        int exp = 0;
+        while (p < tok.size() && tok[p] >= '0' && tok[p] <= '9') {
+            if (exp < 1000) {
+                exp = exp * 10 + (tok[p] - '0');
+            }
+            ++p;
+        }
+        double factor = 1.0;
+        double base = exp_neg ? 0.1 : 10.0;
+        while (exp > 0) {
+            if (exp & 1) factor *= base;
+            base *= base;
+            exp >>= 1;
+        }
+        val *= factor;
+    }
+    if (p != tok.size()) {
+        return false;
+    }
+    out = neg ? -val : val;
+    return true;
+}
+
+inline StrView TrimWs(StrView s) noexcept {
+    size_t b = 0;
+    while (b < s.size() && IsWs(s[b])) ++b;
+    size_t e = s.size();
+    while (e > b && IsWs(s[e - 1])) --e;
+    return s.substr(b, e - b);
+}
+
+} // namespace detail
+
+inline int32_t JsonUnescape(StrView escaped, char* out_buf, size_t out_cap) noexcept {
+    if (out_buf == nullptr && out_cap > 0) {
+        return -1;
+    }
+    size_t written = 0;
+    for (size_t i = 0; i < escaped.size(); ++i) {
+        char c = escaped[i];
+        if (c != '\\') {
+            if (written + 1 > out_cap) return -1;
+            out_buf[written++] = c;
+            continue;
+        }
+        ++i;
+        if (i >= escaped.size()) {
+            return -1;
+        }
+        char esc = escaped[i];
+        char decoded = 0;
+        switch (esc) {
+            case '"': decoded = '"'; break;
+            case '\\': decoded = '\\'; break;
+            case '/': decoded = '/'; break;
+            case 'b': decoded = '\b'; break;
+            case 'f': decoded = '\f'; break;
+            case 'n': decoded = '\n'; break;
+            case 'r': decoded = '\r'; break;
+            case 't': decoded = '\t'; break;
+            case 'u': {
+                uint32_t cp = 0;
+                if (!detail::ParseHex4(escaped, i + 1, cp)) {
+                    return -1;
+                }
+                i += 4;
+                if (cp >= 0xD800 && cp <= 0xDBFF && i + 2 < escaped.size() &&
+                    escaped[i + 1] == '\\' && escaped[i + 2] == 'u') {
+                    uint32_t low = 0;
+                    if (detail::ParseHex4(escaped, i + 3, low) && low >= 0xDC00 && low <= 0xDFFF) {
+                        cp = 0x10000U + (((cp - 0xD800U) << 10) | (low - 0xDC00U));
+                        i += 6;
+                    }
+                }
+                size_t next_written = detail::EncodeUtf8(cp, out_buf, out_cap, written);
+                if (next_written == ~size_t{0}) {
+                    return -1;
+                }
+                written = next_written;
+                continue;
+            }
+            default:
+                return -1;
+        }
+        if (written + 1 > out_cap) return -1;
+        out_buf[written++] = decoded;
+    }
+    return static_cast<int32_t>(written);
+}
+
+inline bool JsonGetInt(StrView json, StrView key, int64_t& out) {
+    size_t p = detail::FindTopLevelField(json, key);
+    if (p == ~size_t{0}) {
+        return false;
+    }
+    size_t end = detail::SkipValue(json, p);
+    if (end == ~size_t{0} || json[p] == '"' || json[p] == '{' || json[p] == '[') {
+        return false;
+    }
+    return detail::ParseIntToken(detail::TrimWs(json.substr(p, end - p)), out);
 }
 
 inline int64_t JsonGetIntOr(StrView json, StrView key, int64_t fallback = 0) {
@@ -391,140 +691,220 @@ inline int64_t JsonGetIntOr(StrView json, StrView key, int64_t fallback = 0) {
     return fallback;
 }
 
-inline bool JsonGetStr(StrView json, StrView key, StrView& out) {
-    if (json.empty() || key.empty()) {
+inline bool JsonGetDouble(StrView json, StrView key, double& out) {
+    size_t p = detail::FindTopLevelField(json, key);
+    if (p == ~size_t{0}) {
         return false;
     }
-    Buf<128> needle_buf;
-    needle_buf.append_char('"');
-    needle_buf.append(key);
-    needle_buf.append_char('"');
-    StrView needle = needle_buf.view();
+    size_t end = detail::SkipValue(json, p);
+    if (end == ~size_t{0} || json[p] == '"' || json[p] == '{' || json[p] == '[') {
+        return false;
+    }
+    return detail::ParseDoubleToken(detail::TrimWs(json.substr(p, end - p)), out);
+}
 
-    size_t pos = 0;
-    while (pos < json.size()) {
-        size_t found = json.find(needle, pos);
-        if (found == ~size_t{0}) {
-            return false;
-        }
-        size_t p = found + needle.size();
-        while (p < json.size() && (json[p] == ' ' || json[p] == '\t' || json[p] == '\n' || json[p] == '\r')) {
-            ++p;
-        }
-        if (p < json.size() && json[p] == ':') {
-            ++p;
-            while (p < json.size() && (json[p] == ' ' || json[p] == '\t' || json[p] == '\n' || json[p] == '\r')) {
-                ++p;
-            }
-            if (p < json.size() && json[p] == '"') {
-                ++p;
-                size_t start = p;
-                while (p < json.size()) {
-                    if (json[p] == '\\') {
-                        p += 2;
-                        continue;
-                    }
-                    if (json[p] == '"') {
-                        out = StrView(json.data() + start, p - start);
-                        return true;
-                    }
-                    ++p;
-                }
-            }
-        }
-        pos = found + 1;
+inline bool JsonGetBool(StrView json, StrView key, bool& out) {
+    size_t p = detail::FindTopLevelField(json, key);
+    if (p == ~size_t{0}) {
+        return false;
+    }
+    size_t end = detail::SkipValue(json, p);
+    if (end == ~size_t{0}) {
+        return false;
+    }
+    StrView tok = detail::TrimWs(json.substr(p, end - p));
+    if (tok == StrView("true", 4)) {
+        out = true;
+        return true;
+    }
+    if (tok == StrView("false", 5)) {
+        out = false;
+        return true;
     }
     return false;
 }
 
-inline bool QueryHasRows(StrView query_json) {
-    size_t pos = query_json.find("\"rows\":[[");
-    if (pos != ~size_t{0}) {
+inline bool JsonGetStr(StrView json, StrView key, StrView& out) {
+    size_t p = detail::FindTopLevelField(json, key);
+    if (p == ~size_t{0} || p >= json.size() || json[p] != '"') {
+        return false;
+    }
+    size_t end_q = detail::SkipString(json, p);
+    if (end_q == ~size_t{0}) {
+        return false;
+    }
+    out = StrView(json.data() + p + 1, end_q - p - 2);
+    return true;
+}
+
+inline bool JsonGetStrUnescaped(StrView json, StrView key, char* scratch, size_t cap, StrView& out) {
+    StrView raw;
+    if (!JsonGetStr(json, key, raw)) {
+        return false;
+    }
+    int32_t decoded = JsonUnescape(raw, scratch, cap);
+    if (decoded < 0) {
+        return false;
+    }
+    out = StrView(scratch, static_cast<size_t>(decoded));
+    return true;
+}
+
+class QueryCursor {
+public:
+    explicit QueryCursor(StrView query_json) noexcept {
+        size_t rows_p = detail::FindTopLevelField(query_json, StrView("rows", 4));
+        if (rows_p == ~size_t{0} || rows_p >= query_json.size() || query_json[rows_p] != '[') {
+            return;
+        }
+        size_t rows_end = detail::SkipValue(query_json, rows_p);
+        if (rows_end == ~size_t{0} || rows_end < rows_p + 2) {
+            return;
+        }
+        rows_inner_ = query_json.substr(rows_p + 1, rows_end - rows_p - 2);
+        valid_ = true;
+
+        size_t p = detail::SkipWs(rows_inner_, 0);
+        while (p < rows_inner_.size()) {
+            if (rows_inner_[p] != '[') {
+                valid_ = false;
+                row_count_ = 0;
+                return;
+            }
+            size_t next = detail::SkipValue(rows_inner_, p);
+            if (next == ~size_t{0}) {
+                valid_ = false;
+                row_count_ = 0;
+                return;
+            }
+            ++row_count_;
+            p = detail::SkipWs(rows_inner_, next);
+            if (p < rows_inner_.size()) {
+                if (rows_inner_[p] != ',') {
+                    valid_ = false;
+                    row_count_ = 0;
+                    return;
+                }
+                p = detail::SkipWs(rows_inner_, p + 1);
+                if (p >= rows_inner_.size()) {
+                    valid_ = false;
+                    row_count_ = 0;
+                    return;
+                }
+            }
+        }
+    }
+
+    bool Valid() const noexcept { return valid_; }
+    size_t RowCount() const noexcept { return row_count_; }
+    bool Empty() const noexcept { return row_count_ == 0; }
+
+    bool IsNull(size_t row_idx, size_t col_idx) const noexcept {
+        return CellToken(row_idx, col_idx) == StrView("null", 4);
+    }
+
+    bool GetInt(size_t row_idx, size_t col_idx, int64_t& out) const noexcept {
+        StrView tok = CellToken(row_idx, col_idx);
+        if (tok.empty() || tok[0] == '"') {
+            return false;
+        }
+        return detail::ParseIntToken(tok, out);
+    }
+
+    bool GetDouble(size_t row_idx, size_t col_idx, double& out) const noexcept {
+        StrView tok = CellToken(row_idx, col_idx);
+        if (tok.empty() || tok[0] == '"') {
+            return false;
+        }
+        return detail::ParseDoubleToken(tok, out);
+    }
+
+    bool GetStr(size_t row_idx, size_t col_idx, StrView& out) const noexcept {
+        StrView tok = CellToken(row_idx, col_idx);
+        if (tok.size() < 2 || tok[0] != '"' || tok[tok.size() - 1] != '"') {
+            return false;
+        }
+        out = tok.substr(1, tok.size() - 2);
         return true;
     }
-    size_t rows_pos = query_json.find("\"rows\"");
-    if (rows_pos == ~size_t{0}) {
-        return false;
+
+    bool GetStrUnescaped(size_t row_idx, size_t col_idx, char* scratch, size_t cap,
+                         StrView& out) const noexcept {
+        StrView raw;
+        if (!GetStr(row_idx, col_idx, raw)) {
+            return false;
+        }
+        int32_t decoded = JsonUnescape(raw, scratch, cap);
+        if (decoded < 0) {
+            return false;
+        }
+        out = StrView(scratch, static_cast<size_t>(decoded));
+        return true;
     }
-    size_t p = rows_pos + 6;
-    while (p < query_json.size() && (query_json[p] == ' ' || query_json[p] == '\t' || query_json[p] == '\n' || query_json[p] == '\r')) {
-        ++p;
+
+private:
+    StrView RowSlice(size_t row_idx) const noexcept {
+        if (!valid_ || row_idx >= row_count_) {
+            return StrView();
+        }
+        size_t idx = 0;
+        size_t p = detail::SkipWs(rows_inner_, 0);
+        if (row_idx >= last_row_idx_) {
+            idx = last_row_idx_;
+            p = last_row_pos_;
+        }
+        while (idx < row_idx) {
+            p = detail::SkipValue(rows_inner_, p);
+            if (p == ~size_t{0}) return StrView();
+            p = detail::SkipWs(rows_inner_, p);
+            if (p >= rows_inner_.size() || rows_inner_[p] != ',') return StrView();
+            p = detail::SkipWs(rows_inner_, p + 1);
+            ++idx;
+        }
+        last_row_idx_ = idx;
+        last_row_pos_ = p;
+        size_t end = detail::SkipValue(rows_inner_, p);
+        if (end == ~size_t{0} || end < p + 2) {
+            return StrView();
+        }
+        return rows_inner_.substr(p + 1, end - p - 2);
     }
-    if (p >= query_json.size() || query_json[p] != ':') {
-        return false;
+
+    StrView CellToken(size_t row_idx, size_t col_idx) const noexcept {
+        StrView row = RowSlice(row_idx);
+        if (row.empty()) {
+            return StrView();
+        }
+        size_t p = detail::SkipWs(row, 0);
+        for (size_t c = 0; c < col_idx; ++c) {
+            if (p >= row.size()) return StrView();
+            size_t next = detail::SkipValue(row, p);
+            if (next == ~size_t{0}) return StrView();
+            p = detail::SkipWs(row, next);
+            if (p >= row.size() || row[p] != ',') return StrView();
+            p = detail::SkipWs(row, p + 1);
+        }
+        if (p >= row.size()) return StrView();
+        size_t end = detail::SkipValue(row, p);
+        if (end == ~size_t{0}) return StrView();
+        return detail::TrimWs(row.substr(p, end - p));
     }
-    ++p;
-    while (p < query_json.size() && (query_json[p] == ' ' || query_json[p] == '\t' || query_json[p] == '\n' || query_json[p] == '\r')) {
-        ++p;
-    }
-    if (p >= query_json.size() || query_json[p] != '[') {
-        return false;
-    }
-    ++p;
-    while (p < query_json.size() && (query_json[p] == ' ' || query_json[p] == '\t' || query_json[p] == '\n' || query_json[p] == '\r')) {
-        ++p;
-    }
-    return (p < query_json.size() && query_json[p] == '[');
+
+    StrView rows_inner_;
+    size_t row_count_{0};
+    bool valid_{false};
+    mutable size_t last_row_idx_{~size_t{0}};
+    mutable size_t last_row_pos_{0};
+};
+
+inline bool QueryHasRows(StrView query_json) {
+    QueryCursor cursor(query_json);
+    return !cursor.Empty();
 }
 
 inline bool QueryRowInt(StrView query_json, size_t col_idx, int64_t& out) {
-    size_t rows_pos = query_json.find("\"rows\"");
-    if (rows_pos == ~size_t{0}) return false;
-    size_t p = rows_pos + 6;
-    while (p < query_json.size() && query_json[p] != ':') ++p;
-    if (p >= query_json.size()) return false;
-    ++p; // skip ':'
-    while (p < query_json.size() && query_json[p] != '[') ++p;
-    if (p >= query_json.size()) return false;
-    ++p; // skip outer '['
-    while (p < query_json.size() && query_json[p] != '[') {
-        if (query_json[p] == ']') return false; // empty rows: []
-        ++p;
-    }
-    if (p >= query_json.size()) return false;
-    ++p; // skip row's '['
-
-    for (size_t c = 0; c < col_idx; ++c) {
-        while (p < query_json.size() && (query_json[p] == ' ' || query_json[p] == '\t' || query_json[p] == '\n' || query_json[p] == '\r')) ++p;
-        if (p >= query_json.size()) return false;
-        if (query_json[p] == '"') {
-            ++p;
-            while (p < query_json.size()) {
-                if (query_json[p] == '\\') { p += 2; continue; }
-                if (query_json[p] == '"') { ++p; break; }
-                ++p;
-            }
-        } else {
-            while (p < query_json.size() && query_json[p] != ',' && query_json[p] != ']') {
-                ++p;
-            }
-        }
-        while (p < query_json.size() && (query_json[p] == ' ' || query_json[p] == '\t' || query_json[p] == '\n' || query_json[p] == '\r')) ++p;
-        if (p >= query_json.size() || query_json[p] != ',') return false;
-        ++p; // skip ','
-    }
-
-    while (p < query_json.size() && (query_json[p] == ' ' || query_json[p] == '\t' || query_json[p] == '\n' || query_json[p] == '\r')) ++p;
-    if (p >= query_json.size()) return false;
-    bool neg = false;
-    if (query_json[p] == '-') {
-        neg = true;
-        ++p;
-    }
-    if (p >= query_json.size() || query_json[p] < '0' || query_json[p] > '9') {
-        return false;
-    }
-    uint64_t val = 0;
-    while (p < query_json.size() && query_json[p] >= '0' && query_json[p] <= '9') {
-        val = val * 10 + static_cast<uint64_t>(query_json[p] - '0');
-        ++p;
-    }
-    if (neg) {
-        out = -static_cast<int64_t>(val);
-    } else {
-        out = static_cast<int64_t>(val);
-    }
-    return true;
+    QueryCursor cursor(query_json);
+    return cursor.GetInt(0, col_idx, out);
 }
 
 inline bool QueryFirstInt(StrView query_json, int64_t& out) {
@@ -542,27 +922,55 @@ inline int64_t Exec(StrView sql, StrView params_json = StrView("[]", 2)) {
     return whisk_db_exec(sql_ptr, sql_len, p_ptr, p_len);
 }
 
-alignas(8) static char g_whisk_query_buf[64 * 1024];
+alignas(8) static char g_whisk_query_buf[256 * 1024];
+alignas(8) static char g_whisk_error_buf[4 * 1024];
 static int32_t g_last_query_status = 0;
 
-inline StrView Query(StrView sql, StrView params_json = StrView("[]", 2)) {
+inline StrView QueryInto(char* out_buf, size_t out_cap, StrView sql,
+                         StrView params_json = StrView("[]", 2)) {
+    if (out_buf == nullptr || out_cap == 0) {
+        g_last_query_status = -1;
+        return StrView();
+    }
     int32_t sql_ptr = static_cast<int32_t>(reinterpret_cast<uintptr_t>(sql.data()));
     int32_t sql_len = static_cast<int32_t>(sql.size());
     int32_t p_ptr = static_cast<int32_t>(reinterpret_cast<uintptr_t>(params_json.data()));
     int32_t p_len = static_cast<int32_t>(params_json.size());
-    int32_t out_ptr = static_cast<int32_t>(reinterpret_cast<uintptr_t>(g_whisk_query_buf));
-    int32_t out_cap = static_cast<int32_t>(sizeof(g_whisk_query_buf));
+    int32_t out_ptr = static_cast<int32_t>(reinterpret_cast<uintptr_t>(out_buf));
+    int32_t cap_i32 = static_cast<int32_t>(out_cap);
 
-    int32_t rc = whisk_db_query(sql_ptr, sql_len, p_ptr, p_len, out_ptr, out_cap);
+    int32_t rc = whisk_db_query(sql_ptr, sql_len, p_ptr, p_len, out_ptr, cap_i32);
     g_last_query_status = rc;
     if (rc < 0) {
         return StrView();
     }
-    return StrView(g_whisk_query_buf, static_cast<size_t>(rc));
+    return StrView(out_buf, static_cast<size_t>(rc));
+}
+
+inline StrView Query(StrView sql, StrView params_json = StrView("[]", 2)) {
+    return QueryInto(g_whisk_query_buf, sizeof(g_whisk_query_buf), sql, params_json);
 }
 
 inline int32_t LastQueryStatus() {
     return g_last_query_status;
+}
+
+inline int64_t NowMs() {
+    return whisk_now_ms();
+}
+
+inline int64_t LastInsertRowId() {
+    return whisk_last_insert_rowid();
+}
+
+inline StrView LastError() {
+    int32_t out_ptr = static_cast<int32_t>(reinterpret_cast<uintptr_t>(g_whisk_error_buf));
+    int32_t out_cap = static_cast<int32_t>(sizeof(g_whisk_error_buf));
+    int32_t rc = whisk_last_error(out_ptr, out_cap);
+    if (rc <= 0) {
+        return StrView();
+    }
+    return StrView(g_whisk_error_buf, static_cast<size_t>(rc));
 }
 
 inline void LogTrace(StrView msg) {
@@ -586,14 +994,19 @@ inline void LogError(StrView msg) {
 }
 
 inline int32_t Ok(StrView json_response) {
-    size_t to_copy = json_response.size();
-    if (to_copy > sizeof(g_whisk_result_buf)) {
-        to_copy = sizeof(g_whisk_result_buf);
+    if (json_response.size() > sizeof(g_whisk_result_buf)) {
+        constexpr char kTooLarge[] = "{\"error\":\"response exceeds 256 KiB result buffer\"}";
+        constexpr size_t kLen = sizeof(kTooLarge) - 1;
+        for (size_t i = 0; i < kLen; ++i) {
+            g_whisk_result_buf[i] = static_cast<uint8_t>(kTooLarge[i]);
+        }
+        g_whisk_result_len = static_cast<int32_t>(kLen);
+        return 1;
     }
-    for (size_t i = 0; i < to_copy; ++i) {
+    for (size_t i = 0; i < json_response.size(); ++i) {
         g_whisk_result_buf[i] = static_cast<uint8_t>(json_response[i]);
     }
-    g_whisk_result_len = static_cast<int32_t>(to_copy);
+    g_whisk_result_len = static_cast<int32_t>(json_response.size());
     return 0;
 }
 

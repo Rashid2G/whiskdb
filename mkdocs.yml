@@ -19,5 +19,7 @@ markdown_extensions:
 nav:
   - Home: index.md
   - User Guide: user-guide.md
+  - Wire Protocol: wire-protocol.md
   - Development: development.md
   - Developer Guide: developer-guide.md
+  - Engineering Audit: engineering-audit.md
