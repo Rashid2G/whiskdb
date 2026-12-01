@@ -1,0 +1,31 @@
+services:
+  whiskdb:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    platform: linux/amd64
+    container_name: whiskdb
+    restart: unless-stopped
+    ports:
+      - "${WHISKDB_PORT:-8080}:8080"
+    volumes:
+      - whiskdb_data:/var/lib/whiskdb/data
+      - ./config.toml:/etc/whiskdb/config.toml:ro
+    command:
+      - "--config"
+      - "/etc/whiskdb/config.toml"
+      - "--host"
+      - "0.0.0.0"
+      - "--port"
+      - "8080"
+      - "--data-dir"
+      - "/var/lib/whiskdb/data"
+    healthcheck:
+      test: ["CMD", "whisk", "--host", "127.0.0.1", "--port", "8080", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
+volumes:
+  whiskdb_data:
