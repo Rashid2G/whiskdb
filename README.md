@@ -32,6 +32,13 @@ Or run the server and CLI manually:
 
 See [`examples/`](examples/) for sample Whisk modules.
 
+### Docker
+
+```bash
+docker compose up -d --build
+docker compose exec whiskdb whisk ping
+```
+
 ## Documentation
 
 Full documentation is in [`docs/`](docs/) (serve locally with `mkdocs serve`):
