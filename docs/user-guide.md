@@ -53,6 +53,27 @@ wasm_max_memory_mb = 64
 | `relaxed` | `async` | Writes WAL records to the OS page cache without blocking on `fdatasync`. | Low-latency writes that survive process crashes. |
 | `memory_only` | `ephemeral` | Purely in-memory; WAL disabled. | Local tests (`whisk test`) and compute benchmarks. |
 
+### Running with Docker Compose
+
+You can build and run `whiskdb` in a container using `docker-compose.yml` and `Dockerfile`:
+
+```bash
+# Build and start the server in the background
+docker compose up -d --build
+
+# Run CLI commands against the running container
+docker compose exec whiskdb whisk ping
+docker compose exec whiskdb whisk sql "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT);"
+
+# View logs or stop the container
+docker compose logs -f whiskdb
+docker compose down
+```
+
+- **Port**: Exposes `8080` by default (override with `WHISKDB_PORT=9090 docker compose up -d`).
+- **Persistence**: Stores `whiskdb.wal` and `snapshot.whisk` in the `whiskdb_data` Docker volume (`/var/lib/whiskdb/data`).
+- **Configuration**: Mounts `config.toml` read-only at `/etc/whiskdb/config.toml`.
+
 ---
 
 ## Command-Line Interface (`whisk`)
