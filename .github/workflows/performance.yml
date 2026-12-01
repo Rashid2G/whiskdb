@@ -3,12 +3,22 @@ name: Performance Benchmark & PR Impact
 on:
   pull_request:
     branches: [master, main, dev]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'mkdocs.yml'
+      - 'LICENSE'
+      - '.gitignore'
   workflow_dispatch:
     inputs:
       target_branch:
         description: "Target branch to benchmark against"
         required: false
         default: "dev"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   WASMTIME_VERSION: v50.0.1
@@ -27,12 +37,11 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          submodules: recursive
 
       - name: Install Build & WASM Toolchain Dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build g++-14 libsqlite3-dev clang lld
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++-14 libsqlite3-dev clang lld ccache
 
       - name: Cache Wasmtime C API
         id: cache-wasmtime
@@ -47,6 +56,23 @@ jobs:
           mkdir -p "${{ runner.temp }}/wasmtime-${{ env.WASMTIME_VERSION }}"
           curl -fsSL "https://github.com/bytecodealliance/wasmtime/releases/download/${{ env.WASMTIME_VERSION }}/wasmtime-${{ env.WASMTIME_VERSION }}-x86_64-linux-c-api.tar.xz" \
             | tar -xJ --strip-components=1 -C "${{ runner.temp }}/wasmtime-${{ env.WASMTIME_VERSION }}"
+
+      - name: Cache CMake FetchContent Deps
+        uses: actions/cache@v4
+        with:
+          path: build/_deps
+          key: cmake-deps-${{ runner.os }}-${{ hashFiles('CMakeLists.txt') }}
+
+      - name: Ensure FetchContent Deps Directory Exists
+        run: mkdir -p build/_deps
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-${{ runner.os }}-perf-${{ hashFiles('CMakeLists.txt', 'src/**', 'include/**', 'app/**') }}
+          restore-keys: |
+            ccache-${{ runner.os }}-perf-
 
       - name: Run Cross-Branch Persistence Benchmark
         id: bench

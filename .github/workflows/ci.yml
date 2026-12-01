@@ -6,6 +6,10 @@ on:
   pull_request:
     branches: [main, master, dev]
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   WASMTIME_VERSION: v50.0.1
 
@@ -13,20 +17,56 @@ permissions:
   contents: read
 
 jobs:
-  test:
-    name: Build & Test (Ubuntu 24.04 + WASM + ASAN/UBSAN)
+  changes:
+    name: Detect Changed Paths
+    runs-on: ubuntu-24.04
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+      docs: ${{ steps.filter.outputs.docs }}
+    steps:
+      - name: Checkout (for push events)
+        if: github.event_name == 'push'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Filter Changed Paths
+        uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            code:
+              - 'src/**'
+              - 'include/**'
+              - 'app/**'
+              - 'tests/**'
+              - 'clients/**'
+              - 'examples/**'
+              - 'scripts/**'
+              - 'CMakeLists.txt'
+              - 'CMakePresets.json'
+              - '.clang-tidy'
+              - 'config.toml'
+              - '.github/workflows/ci.yml'
+            docs:
+              - 'docs/**'
+              - 'mkdocs.yml'
+              - '.github/workflows/ci.yml'
+
+  test-debug:
+    name: Build & Test (Debug + ASAN/UBSAN)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
 
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
-        with:
-          submodules: recursive
 
       - name: Install Build & WASM Toolchain Dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build g++-14 libsqlite3-dev clang lld clang-19 clang-tidy-19 python3
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++-14 libsqlite3-dev clang lld ccache
 
       - name: Cache Wasmtime C API
         id: cache-wasmtime
@@ -42,10 +82,22 @@ jobs:
           curl -fsSL "https://github.com/bytecodealliance/wasmtime/releases/download/${{ env.WASMTIME_VERSION }}/wasmtime-${{ env.WASMTIME_VERSION }}-x86_64-linux-c-api.tar.xz" \
             | tar -xJ --strip-components=1 -C "${{ runner.temp }}/wasmtime-${{ env.WASMTIME_VERSION }}"
 
-      - name: Verify Clang-Tidy & WASM Toolchain
+      - name: Cache CMake FetchContent Deps
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/cmake-deps
+          key: cmake-deps-${{ runner.os }}-${{ hashFiles('CMakeLists.txt') }}
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-${{ runner.os }}-debug-${{ hashFiles('CMakeLists.txt', 'src/**', 'include/**', 'app/**', 'tests/**') }}
+          restore-keys: |
+            ccache-${{ runner.os }}-debug-
+
+      - name: Verify WASM Toolchain
         run: |
-          clang-19 --version
-          clang-tidy-19 --version
           clang++ --target=wasm32 --version
           echo 'extern "C" int add(int a, int b) { return a + b; }' \
             | clang++ --target=wasm32 -std=c++23 -O2 -nostdlib -Wl,--no-entry -Wl,--export-all -x c++ - -o /tmp/ci_smoke.wasm
@@ -62,6 +114,9 @@ jobs:
             -DWHISKDB_SANITIZE=ON \
             -DCMAKE_C_COMPILER=gcc-14 \
             -DCMAKE_CXX_COMPILER=g++-14 \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DFETCHCONTENT_BASE_DIR="${{ runner.temp }}/cmake-deps" \
             -DWASMTIME_ROOT="${{ runner.temp }}/wasmtime-${{ env.WASMTIME_VERSION }}"
 
       - name: Build Debug Targets
@@ -72,7 +127,50 @@ jobs:
         env:
           ASAN_OPTIONS: handle_segv=0:allow_user_segv_handler=1:detect_leaks=1
         run: |
-          ctest --test-dir build/debug --output-on-failure --timeout 180
+          ctest --test-dir build/debug --output-on-failure --timeout 180 -j$(nproc)
+
+  build-release:
+    name: Build & Smoke Test (Release)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Install Build & WASM Toolchain Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++-14 libsqlite3-dev clang lld ccache
+
+      - name: Cache Wasmtime C API
+        id: cache-wasmtime
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/wasmtime-${{ env.WASMTIME_VERSION }}
+          key: wasmtime-${{ env.WASMTIME_VERSION }}-x86_64-linux-c-api
+
+      - name: Download Wasmtime C API
+        if: steps.cache-wasmtime.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "${{ runner.temp }}/wasmtime-${{ env.WASMTIME_VERSION }}"
+          curl -fsSL "https://github.com/bytecodealliance/wasmtime/releases/download/${{ env.WASMTIME_VERSION }}/wasmtime-${{ env.WASMTIME_VERSION }}-x86_64-linux-c-api.tar.xz" \
+            | tar -xJ --strip-components=1 -C "${{ runner.temp }}/wasmtime-${{ env.WASMTIME_VERSION }}"
+
+      - name: Cache CMake FetchContent Deps
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/cmake-deps
+          key: cmake-deps-${{ runner.os }}-${{ hashFiles('CMakeLists.txt') }}
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-${{ runner.os }}-release-${{ hashFiles('CMakeLists.txt', 'src/**', 'include/**', 'app/**') }}
+          restore-keys: |
+            ccache-${{ runner.os }}-release-
 
       - name: Configure Release Build
         env:
@@ -83,11 +181,14 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_COMPILER=gcc-14 \
             -DCMAKE_CXX_COMPILER=g++-14 \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DFETCHCONTENT_BASE_DIR="${{ runner.temp }}/cmake-deps" \
             -DWASMTIME_ROOT="${{ runner.temp }}/wasmtime-${{ env.WASMTIME_VERSION }}"
 
-      - name: Build Release Targets
+      - name: Build Release Executables
         run: |
-          cmake --build build/release -j$(nproc)
+          cmake --build build/release --target whisk whiskdb whisk_bench -j$(nproc)
 
       - name: Verify Executables, Python Client E2E & Benchmark Smoke Tests
         run: |
@@ -99,19 +200,59 @@ jobs:
           ./build/release/whisk_bench --quick --mode memory_only
           ./build/release/whisk_bench --colocation --iterations 100
 
+  clang-tidy:
+    name: Static Analysis (Clang-Tidy)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Install Clang-Tidy Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build libsqlite3-dev clang-19 clang-tidy-19
+
+      - name: Cache Wasmtime C API
+        id: cache-wasmtime
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/wasmtime-${{ env.WASMTIME_VERSION }}
+          key: wasmtime-${{ env.WASMTIME_VERSION }}-x86_64-linux-c-api
+
+      - name: Download Wasmtime C API
+        if: steps.cache-wasmtime.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "${{ runner.temp }}/wasmtime-${{ env.WASMTIME_VERSION }}"
+          curl -fsSL "https://github.com/bytecodealliance/wasmtime/releases/download/${{ env.WASMTIME_VERSION }}/wasmtime-${{ env.WASMTIME_VERSION }}-x86_64-linux-c-api.tar.xz" \
+            | tar -xJ --strip-components=1 -C "${{ runner.temp }}/wasmtime-${{ env.WASMTIME_VERSION }}"
+
+      - name: Cache CMake FetchContent Deps
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/cmake-deps
+          key: cmake-deps-${{ runner.os }}-${{ hashFiles('CMakeLists.txt') }}
+
       - name: Configure & Run Clang-Tidy Static Analysis
         run: |
+          clang-19 --version
+          clang-tidy-19 --version
           cmake -S . -B build/tidy -G Ninja \
             -DCMAKE_BUILD_TYPE=Debug \
             -DCMAKE_C_COMPILER=clang-19 \
             -DCMAKE_CXX_COMPILER=clang++-19 \
             -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+            -DFETCHCONTENT_BASE_DIR="${{ runner.temp }}/cmake-deps" \
             -DWASMTIME_ROOT="${{ runner.temp }}/wasmtime-${{ env.WASMTIME_VERSION }}"
-          find src app -name '*.cpp' | sort | xargs clang-tidy-19 -p build/tidy \
+          find src app -name '*.cpp' | sort | xargs -P "$(nproc)" -n 1 clang-tidy-19 -p build/tidy \
             --warnings-as-errors='bugprone-use-after-move,bugprone-dangling-handle,bugprone-infinite-loop,clang-analyzer-core.*'
 
   docs:
     name: Docs Build (MkDocs Strict)
+    needs: changes
+    if: needs.changes.outputs.docs == 'true' || (github.event_name == 'push' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main'))
     runs-on: ubuntu-24.04
 
     steps:
@@ -125,7 +266,7 @@ jobs:
 
       - name: Install MkDocs
         run: |
-          pip install mkdocs mkdocs-material
+          pip install --quiet mkdocs mkdocs-material
 
       - name: Build Docs (Strict)
         run: |
@@ -133,8 +274,8 @@ jobs:
 
   deploy-docs:
     name: Deploy Docs to GitHub Pages
-    needs: [test, docs]
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main')
+    needs: [test-debug, build-release, clang-tidy, docs]
+    if: ${{ !failure() && !cancelled() && github.event_name == 'push' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main') }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -150,7 +291,7 @@ jobs:
 
       - name: Install MkDocs
         run: |
-          pip install mkdocs mkdocs-material
+          pip install --quiet mkdocs mkdocs-material
 
       - name: Deploy Docs to gh-pages
         run: |

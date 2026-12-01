@@ -82,6 +82,7 @@ def build_bench_executable(source_dir: str, build_dir: str, repo_root: str) -> s
     env = get_toolchain_env()
     tool_args = get_cmake_tool_args(env)
     ninja_path = shutil.which("ninja", path=env.get("PATH"))
+    ccache_path = shutil.which("ccache", path=env.get("PATH"))
     deps_dir = os.path.join(repo_root, "build", "_deps")
 
     cmake_args = [
@@ -90,6 +91,11 @@ def build_bench_executable(source_dir: str, build_dir: str, repo_root: str) -> s
         "-B", build_dir,
         "-DCMAKE_BUILD_TYPE=Release",
     ]
+    if ccache_path:
+        cmake_args.extend([
+            f"-DCMAKE_C_COMPILER_LAUNCHER={ccache_path}",
+            f"-DCMAKE_CXX_COMPILER_LAUNCHER={ccache_path}",
+        ])
     if os.path.isdir(deps_dir):
         cmake_args.append(f"-DFETCHCONTENT_BASE_DIR={deps_dir}")
     if ninja_path:
