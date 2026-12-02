@@ -1,0 +1,23 @@
+#cloud-config
+hostname: ${hostname}
+manage_etc_hosts: true
+users:
+  - name: bench
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    groups: users, sudo
+    shell: /bin/bash
+    lock_passwd: true
+    ssh_authorized_keys:
+      - ${ssh_pubkey}
+ssh_pwauth: false
+package_update: false
+growpart:
+  mode: auto
+  devices: ['/']
+resize_rootfs: true
+runcmd:
+  - [ sh, -c, "swapoff -a || true" ]
+  - [ sh, -c, "systemctl mask --now swap.target 2>/dev/null || true" ]
+  - [ sh, -c, "sysctl -w net.core.somaxconn=4096 net.ipv4.tcp_tw_reuse=1 net.ipv4.ip_local_port_range='1024 65535' >/dev/null 2>&1 || true" ]
+  - [ sh, -c, "ping -c 3 -W 1 192.168.1.15 >/dev/null 2>&1 || true" ]
+  - [ sh, -c, "echo 'CLOUD_INIT_DONE' > /tmp/cloud-init-done" ]

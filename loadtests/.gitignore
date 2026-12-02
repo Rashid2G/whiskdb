@@ -1,0 +1,13 @@
+# Local compiled binaries and Terraform state
+k6-builder/k6-custom
+workloads/whiskdb/build/
+workloads/pgsql/pg-server
+workloads/spacetimedb/*/target/
+workloads/spacetimedb/target/
+workloads/whiskdb/*.wasm
+workloads/spacetimedb/*.wasm
+*.perf.data
+terraform/.terraform/
+terraform/*.tfstate
+terraform/*.tfstate.*
+terraform/crash.log
