@@ -66,7 +66,7 @@ jobs:
       - name: Install Build & WASM Toolchain Dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake ninja-build g++-14 libsqlite3-dev clang lld ccache
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++-14 clang lld ccache
 
       - name: Cache Wasmtime C API
         id: cache-wasmtime
@@ -142,7 +142,7 @@ jobs:
       - name: Install Build & WASM Toolchain Dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake ninja-build g++-14 libsqlite3-dev clang lld ccache
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++-14 clang lld ccache
 
       - name: Cache Wasmtime C API
         id: cache-wasmtime
@@ -190,15 +190,22 @@ jobs:
         run: |
           cmake --build build/release --target whisk whiskdb whisk_bench -j$(nproc)
 
-      - name: Verify Executables, Python Client E2E & Benchmark Smoke Tests
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Verify Executables, Examples, TS Client E2E & Benchmark Smoke Tests
         run: |
           ./build/release/whisk --version
           ./build/release/whiskdb --version
           ./build/release/whisk --help
           ./build/release/whiskdb --help
-          python3 clients/python/test_whiskdb_client.py --whiskdb-bin ./build/release/whiskdb
-          ./build/release/whisk_bench --quick --mode memory_only
-          ./build/release/whisk_bench --colocation --iterations 100
+          for f in examples/*.cpp; do
+            ./build/release/whisk build "$f"
+          done
+          node clients/ts/test_whiskdb_client.ts --whiskdb-bin ./build/release/whiskdb
+          ./build/release/whisk_bench --quick
 
   clang-tidy:
     name: Static Analysis (Clang-Tidy)
@@ -213,7 +220,7 @@ jobs:
       - name: Install Clang-Tidy Dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake ninja-build libsqlite3-dev clang-19 clang-tidy-19
+          sudo apt-get install -y --no-install-recommends cmake ninja-build clang-19 clang-tidy-19
 
       - name: Cache Wasmtime C API
         id: cache-wasmtime

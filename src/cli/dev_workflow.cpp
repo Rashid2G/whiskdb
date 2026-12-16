@@ -2,6 +2,7 @@
 
 #include "engine.hpp"
 #include "storage/durability.hpp"
+#include "wasm/module_registry.hpp"
 #include "wasm/wasm_runtime.hpp"
 
 #include <toml++/toml.hpp>
@@ -10,7 +11,6 @@
 #include <array>
 #include <cerrno>
 #include <chrono>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <format>
@@ -33,28 +33,9 @@ struct Manifest {
     std::string output;
 };
 
-struct TempDirGuard {
-    std::filesystem::path path;
-    ~TempDirGuard() {
-        if (!path.empty()) {
-            std::error_code ec;
-            std::filesystem::remove_all(path, ec);
-        }
-    }
-};
-
-std::string DeriveModuleName(const std::filesystem::path& project_dir) {
-    std::error_code ec;
-    std::filesystem::path normalized = std::filesystem::absolute(project_dir, ec).lexically_normal();
-    if (ec) {
-        normalized = project_dir.lexically_normal();
-    }
-    std::string name = normalized.filename().string();
+std::string SanitizeModuleName(std::string name) {
     if (name.empty() || name == "." || name == "..") {
-        name = normalized.parent_path().filename().string();
-    }
-    if (name.empty() || name == "." || name == "..") {
-        name = "whisk_module";
+        return "whisk_module";
     }
     for (char& c : name) {
         const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
@@ -66,8 +47,22 @@ std::string DeriveModuleName(const std::filesystem::path& project_dir) {
     return name;
 }
 
+std::string DeriveModuleName(const std::filesystem::path& project_dir) {
+    std::error_code ec;
+    std::filesystem::path normalized = std::filesystem::absolute(project_dir, ec).lexically_normal();
+    if (ec) {
+        normalized = project_dir.lexically_normal();
+    }
+    std::string name = normalized.filename().string();
+    if (name.empty() || name == "." || name == "..") {
+        name = normalized.parent_path().filename().string();
+    }
+    return SanitizeModuleName(std::move(name));
+}
+
 Result<Manifest> ParseManifest(const std::filesystem::path& manifest_path) {
-    if (!std::filesystem::exists(manifest_path)) {
+    std::error_code ec;
+    if (!std::filesystem::exists(manifest_path, ec)) {
         return MAKE_ERROR(ErrorCode::NotFound, "Manifest not found: {}", manifest_path.string());
     }
 
@@ -128,11 +123,11 @@ bool HasGuestHeader(const std::filesystem::path& dir) {
 
 std::optional<std::filesystem::path> CurrentExecutableDir() {
     std::array<char, 4096> buf{};
-    ssize_t len = ::readlink("/proc/self/exe", buf.data(), buf.size() - 1);
+    const ssize_t len = ::readlink("/proc/self/exe", buf.data(), buf.size() - 1);
     if (len <= 0) {
         return std::nullopt;
     }
-    buf[static_cast<idx_t>(len)] = '\0';
+    buf[static_cast<size_t>(len)] = '\0';
     return std::filesystem::path(buf.data()).parent_path();
 }
 
@@ -170,9 +165,10 @@ Result<std::filesystem::path> DiscoverSdkIncludeDir(
 
     // 4. Relative to current executable and working directory
     if (auto exe_dir = CurrentExecutableDir(); exe_dir.has_value()) {
-        const std::array<std::filesystem::path, 3> exe_candidates = {
+        const std::array<std::filesystem::path, 4> exe_candidates = {
             *exe_dir / ".." / "include" / "sdk",
             *exe_dir / ".." / ".." / "include" / "sdk",
+            *exe_dir / ".." / "include" / "whiskdb",
             *exe_dir / "include" / "sdk",
         };
         for (const auto& candidate : exe_candidates) {
@@ -189,14 +185,21 @@ Result<std::filesystem::path> DiscoverSdkIncludeDir(
     };
     for (const auto& candidate : cwd_candidates) {
         if (HasGuestHeader(candidate)) {
-            return std::filesystem::absolute(candidate).lexically_normal();
+            std::error_code ec;
+            auto abs_path = std::filesystem::absolute(candidate, ec);
+            return ec ? candidate.lexically_normal() : abs_path.lexically_normal();
         }
     }
 
-    // 5. System install location
-    std::filesystem::path sys_sdk("/usr/local/include/whiskdb");
-    if (HasGuestHeader(sys_sdk)) {
-        return sys_sdk;
+    // 5. System install locations
+    const std::array<std::filesystem::path, 2> sys_candidates = {
+        std::filesystem::path("/usr/local/include/whiskdb"),
+        std::filesystem::path("/usr/include/whiskdb"),
+    };
+    for (const auto& sys_sdk : sys_candidates) {
+        if (HasGuestHeader(sys_sdk)) {
+            return sys_sdk;
+        }
     }
 
     return MAKE_ERROR(ErrorCode::NotFound,
@@ -204,11 +207,19 @@ Result<std::filesystem::path> DiscoverSdkIncludeDir(
                       kGuestHeaderFilename);
 }
 
-std::string LocateClangxx() {
+std::string LocateWasmClangxx() {
+    std::error_code ec;
+#ifdef WHISKDB_WASM_CLANGXX
+    {
+        const std::string_view defined_clang(WHISKDB_WASM_CLANGXX);
+        if (!defined_clang.empty() && std::filesystem::exists(defined_clang, ec)) {
+            return std::string(defined_clang);
+        }
+    }
+#endif
     if (const char* home = std::getenv("HOME"); home != nullptr && home[0] != '\0') {
         std::filesystem::path tools_clang =
             std::filesystem::path(home) / ".whisk-tools" / "bin" / "clang++";
-        std::error_code ec;
         if (std::filesystem::exists(tools_clang, ec)) {
             return tools_clang.string();
         }
@@ -221,11 +232,11 @@ Result<std::vector<uint8_t>> ReadBinaryFile(const std::filesystem::path& path) {
     if (!file.is_open()) {
         return MAKE_ERROR(ErrorCode::IoError, "Failed to open file: {}", path.string());
     }
-    auto sz = file.tellg();
+    const auto sz = file.tellg();
     if (sz < 0) {
         return MAKE_ERROR(ErrorCode::IoError, "Failed to determine file size: {}", path.string());
     }
-    std::vector<uint8_t> bytes(static_cast<idx_t>(sz));
+    std::vector<uint8_t> bytes(static_cast<size_t>(sz));
     file.seekg(0, std::ios::beg);
     if (sz > 0 && !file.read(reinterpret_cast<char*>(bytes.data()), sz)) {
         return MAKE_ERROR(ErrorCode::IoError, "Failed to read file bytes: {}", path.string());
@@ -233,6 +244,19 @@ Result<std::vector<uint8_t>> ReadBinaryFile(const std::filesystem::path& path) {
     return bytes;
 }
 
+Result<void> WriteTextFile(const std::filesystem::path& path, std::string_view content) {
+    std::ofstream out(path, std::ios::trunc);
+    if (!out.is_open()) {
+        return MAKE_ERROR(ErrorCode::IoError, "Failed to write {}", path.string());
+    }
+    out << content;
+    if (!out.good()) {
+        return MAKE_ERROR(ErrorCode::IoError, "Failed to flush {}", path.string());
+    }
+    return {};
+}
+
+/// Safe POSIX subprocess runner using pipe() + fork() + execvp() + waitpid() (never invokes /bin/sh).
 Result<std::string> RunCommandCapture(const std::vector<std::string>& args) {
     if (args.empty()) {
         return MAKE_ERROR(ErrorCode::InvalidArgument, "Command arguments cannot be empty");
@@ -244,14 +268,15 @@ Result<std::string> RunCommandCapture(const std::vector<std::string>& args) {
                           std::strerror(errno));
     }
 
+    std::vector<std::string> mutable_args = args;
     std::vector<char*> argv_ptrs;
-    argv_ptrs.reserve(args.size() + 1);
-    for (const auto& arg : args) {
-        argv_ptrs.push_back(const_cast<char*>(arg.c_str()));
+    argv_ptrs.reserve(mutable_args.size() + 1);
+    for (auto& arg : mutable_args) {
+        argv_ptrs.push_back(arg.data());
     }
     argv_ptrs.push_back(nullptr);
 
-    pid_t pid = ::fork();
+    const pid_t pid = ::fork();
     if (pid < 0) {
         ::close(pipe_fds[0]);
         ::close(pipe_fds[1]);
@@ -289,31 +314,479 @@ Result<std::string> RunCommandCapture(const std::vector<std::string>& args) {
     while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
     }
 
-    int exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    const int exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    if (exit_code == 127) {
+        return MAKE_ERROR(ErrorCode::NotFound,
+                          "WASM compiler '{}' not found (install clang++/lld or run scripts/setup_wasm_toolchain.sh)",
+                          args[0]);
+    }
     if (exit_code != 0) {
         return MAKE_ERROR(ErrorCode::Internal,
-                          "clang++ failed (exit code {}):\n{}",
+                          "WASM compilation failed (exit code {}):\n{}",
                           exit_code,
                           output);
     }
     return output;
 }
 
-std::filesystem::path MakeUniqueTempDir() {
-    auto now_ns = std::chrono::steady_clock::now().time_since_epoch().count();
-    auto pid = static_cast<uint64_t>(::getpid());
-    return std::filesystem::temp_directory_path() /
-           std::format("whisk_test_{}_{}", pid, static_cast<uint64_t>(now_ns));
+bool IsCppSourcePath(const std::filesystem::path& p) {
+    const std::string ext = p.extension().string();
+    return ext == ".cpp" || ext == ".cc" || ext == ".cxx";
+}
+
+constexpr std::string_view kTemplateCounter = R"cpp(#include "whisk_guest.hpp"
+
+struct Counter {
+    whisk::Str name;
+    int64_t value;
+};
+
+WHISK_TABLE(g_counters, "counters", Counter,
+            WHISK_PK(Counter, name),
+            WHISK_COL(Counter, value));
+
+WHISK_INIT() {
+    if (g_counters.ensure_exists() < 0) {
+        return whisk::err("failed to create counters table");
+    }
+    return whisk::ok();
+}
+
+WHISK_FUNC(increment) {
+    whisk::Reader args(_args_ptr, _args_len);
+    whisk::Str name("default");
+    int64_t delta = 1;
+    if (!args.Eof()) {
+        if (!args.Read(name)) return whisk::err("expected string 'name'");
+        if (!args.Eof() && !args.Read(delta)) return whisk::err("expected i64 'delta'");
+    }
+    if (name.empty()) {
+        name = whisk::Str("default");
+    }
+
+    if (auto existing = g_counters.find(name)) {
+        Counter row = *existing;
+        row.value += delta;
+        if (g_counters.update(row) < 0) {
+            return whisk::err("failed to update counter");
+        }
+        return whisk::ok(row.value);
+    }
+
+    Counter row{name, delta};
+    if (g_counters.insert(row) < 0) {
+        return whisk::err("failed to insert counter");
+    }
+    return whisk::ok(row.value);
+}
+
+WHISK_FUNC(get) {
+    whisk::Reader args(_args_ptr, _args_len);
+    whisk::Str name("default");
+    if (!args.Eof() && !args.Read(name)) {
+        return whisk::err("expected string 'name'");
+    }
+    if (name.empty()) {
+        name = whisk::Str("default");
+    }
+
+    auto row = g_counters.find(name);
+    if (!row) {
+        return whisk::err("counter not found");
+    }
+    return whisk::ok(row->value);
+}
+
+WHISK_FUNC(reset) {
+    whisk::Reader args(_args_ptr, _args_len);
+    whisk::Str name("default");
+    if (!args.Eof() && !args.Read(name)) {
+        return whisk::err("expected string 'name'");
+    }
+    if (name.empty()) {
+        name = whisk::Str("default");
+    }
+
+    if (g_counters.erase(name) < 0) {
+        return whisk::err("failed to delete counter");
+    }
+    return whisk::ok();
+}
+
+WHISK_EXPORT_META(
+    whisk::fn_meta<int64_t>("increment", whisk::args(
+        whisk::arg<whisk::Str>("name"),
+        whisk::arg<int64_t>("delta"))),
+    whisk::fn_meta<int64_t>("get", whisk::args(
+        whisk::arg<whisk::Str>("name"))),
+    whisk::fn_meta<void>("reset", whisk::args(
+        whisk::arg<whisk::Str>("name")))
+)
+
+WHISK_TEST(increment_and_get) {
+    Counter row{whisk::Str("clicks"), 10};
+    WHISK_ASSERT_EQ(g_counters.insert(row), 0);
+
+    auto found = g_counters.find("clicks");
+    WHISK_ASSERT(found.has_value());
+    WHISK_ASSERT_EQ(found->value, int64_t{10});
+
+    found->value += 5;
+    WHISK_ASSERT_EQ(g_counters.update(*found), 1);
+
+    auto after = g_counters.find("clicks");
+    WHISK_ASSERT(after.has_value());
+    WHISK_ASSERT_EQ(after->value, int64_t{15});
+    WHISK_ASSERT_EQ(g_counters.count(), int64_t{1});
+    return whisk::ok();
+}
+
+WHISK_TEST(erase_counter) {
+    Counter row{whisk::Str("temp"), 42};
+    WHISK_ASSERT_EQ(g_counters.insert(row), 0);
+    WHISK_ASSERT_EQ(g_counters.erase("temp"), 1);
+    WHISK_ASSERT(!g_counters.find("temp").has_value());
+    return whisk::ok();
+}
+)cpp";
+
+constexpr std::string_view kTemplateDrones = R"cpp(#include "whisk_guest.hpp"
+
+#pragma pack(push, 1)
+struct Drone {
+    uint64_t id;
+    double x;
+    double y;
+    float battery;
+};
+#pragma pack(pop)
+
+WHISK_TABLE(g_drones, "drones", Drone,
+            WHISK_PK(Drone, id),
+            WHISK_COL(Drone, x),
+            WHISK_COL(Drone, y),
+            WHISK_COL(Drone, battery));
+
+WHISK_INIT() {
+    if (g_drones.ensure_exists() < 0) {
+        return whisk::err("failed to create drones table");
+    }
+    return whisk::ok();
+}
+
+WHISK_FUNC(spawn) {
+    whisk::Reader args(_args_ptr, _args_len);
+    uint64_t id = 0;
+    double x = 0.0;
+    double y = 0.0;
+    float battery = 100.0f;
+    if (!args.ReadAll(id, x, y)) {
+        return whisk::err("expected (u64 id, f64 x, f64 y[, f32 battery])");
+    }
+    if (!args.Eof() && !args.Read(battery)) {
+        return whisk::err("expected f32 'battery'");
+    }
+
+    Drone d{id, x, y, battery};
+    if (g_drones.insert(d) < 0) {
+        return whisk::err("failed to insert drone");
+    }
+    return whisk::ok(id);
+}
+
+WHISK_FUNC(move) {
+    whisk::Reader args(_args_ptr, _args_len);
+    uint64_t id = 0;
+    double dx = 0.0;
+    double dy = 0.0;
+    if (!args.ReadAll(id, dx, dy)) {
+        return whisk::err("expected (u64 id, f64 dx, f64 dy)");
+    }
+
+    auto found = g_drones.find(id);
+    if (!found) {
+        return whisk::err("drone not found");
+    }
+    Drone d = *found;
+    d.x += dx;
+    d.y += dy;
+    d.battery = (d.battery > 0.5f) ? (d.battery - 0.5f) : 0.0f;
+    if (g_drones.update(d) < 0) {
+        return whisk::err("failed to update drone");
+    }
+    return whisk::ok(d.battery);
+}
+
+WHISK_FUNC(tick) {
+    whisk::Reader args(_args_ptr, _args_len);
+    double dt = 1.0;
+    if (!args.Eof() && !args.Read(dt)) {
+        return whisk::err("expected f64 'dt'");
+    }
+
+    auto batch = g_drones.load_all<256>();
+    if (!batch.ok()) {
+        return whisk::err("failed to scan drones");
+    }
+    for (auto& d : batch) {
+        d.x += dt;
+        d.y -= 0.25 * dt;
+        d.battery = (d.battery > 0.1f) ? (d.battery - 0.1f) : 0.0f;
+    }
+    if (batch.commit() < 0) {
+        return whisk::err("failed to commit drone batch");
+    }
+    return whisk::ok(static_cast<uint32_t>(batch.size()));
+}
+
+WHISK_EXPORT_META(
+    whisk::fn_meta<uint64_t>("spawn", whisk::args(
+        whisk::arg<uint64_t>("id"),
+        whisk::arg<double>("x"),
+        whisk::arg<double>("y"),
+        whisk::arg<float>("battery"))),
+    whisk::fn_meta<float>("move", whisk::args(
+        whisk::arg<uint64_t>("id"),
+        whisk::arg<double>("dx"),
+        whisk::arg<double>("dy"))),
+    whisk::fn_meta<uint32_t>("tick", whisk::args(
+        whisk::arg<double>("dt")))
+)
+
+WHISK_TEST(spawn_and_tick) {
+    for (uint64_t i = 1; i <= 3; ++i) {
+        Drone d{i, static_cast<double>(i) * 10.0, 0.0, 100.0f};
+        WHISK_ASSERT_EQ(g_drones.insert(d), 0);
+    }
+    WHISK_ASSERT_EQ(g_drones.count(), int64_t{3});
+
+    auto batch = g_drones.load_all<16>();
+    WHISK_ASSERT(batch.ok());
+    WHISK_ASSERT_EQ(batch.size(), size_t{3});
+    for (auto& d : batch) {
+        d.x += 2.0;
+        d.battery -= 1.0f;
+    }
+    WHISK_ASSERT_EQ(batch.commit(), 3);
+
+    auto d2 = g_drones.find(uint64_t{2});
+    WHISK_ASSERT(d2.has_value());
+    WHISK_ASSERT(d2->x > 21.9 && d2->x < 22.1);
+    WHISK_ASSERT(d2->battery > 98.9f && d2->battery < 99.1f);
+    return whisk::ok();
+}
+
+WHISK_TEST(move_single) {
+    Drone d{7, 1.0, 2.0, 50.0f};
+    WHISK_ASSERT_EQ(g_drones.insert(d), 0);
+    auto found = g_drones.find(uint64_t{7});
+    WHISK_ASSERT(found.has_value());
+    found->x += 4.5;
+    found->y -= 1.5;
+    WHISK_ASSERT_EQ(g_drones.update(*found), 1);
+
+    auto after = g_drones.find(uint64_t{7});
+    WHISK_ASSERT(after.has_value());
+    WHISK_ASSERT(after->x > 5.4 && after->x < 5.6);
+    WHISK_ASSERT(after->y > 0.4 && after->y < 0.6);
+    return whisk::ok();
+}
+)cpp";
+
+constexpr std::string_view kTemplatePhysics = R"cpp(#include "whisk_guest.hpp"
+
+#pragma pack(push, 1)
+struct Body {
+    uint64_t id;
+    double x;
+    double y;
+    double vx;
+    double vy;
+    double mass;
+};
+#pragma pack(pop)
+
+WHISK_TABLE(g_bodies, "bodies", Body,
+            WHISK_PK_AUTO(Body, id),
+            WHISK_COL(Body, x),
+            WHISK_COL(Body, y),
+            WHISK_COL(Body, vx),
+            WHISK_COL(Body, vy),
+            WHISK_COL(Body, mass));
+
+WHISK_INIT() {
+    if (g_bodies.ensure_exists() < 0) {
+        return whisk::err("failed to create bodies table");
+    }
+    return whisk::ok();
+}
+
+WHISK_FUNC(add_body) {
+    whisk::Reader args(_args_ptr, _args_len);
+    double x = 0.0;
+    double y = 0.0;
+    double vx = 0.0;
+    double vy = 0.0;
+    double mass = 1.0;
+    if (!args.ReadAll(x, y, vx, vy, mass)) {
+        return whisk::err("expected (f64 x, f64 y, f64 vx, f64 vy, f64 mass)");
+    }
+
+    Body b{0, x, y, vx, vy, (mass > 0.0) ? mass : 1.0};
+    if (g_bodies.insert(b) < 0) {
+        return whisk::err("failed to insert body");
+    }
+    return whisk::ok(b.id);
+}
+
+WHISK_FUNC(step) {
+    whisk::Reader args(_args_ptr, _args_len);
+    double dt = 0.016;
+    double gravity = -9.81;
+    if (!args.Eof()) {
+        if (!args.Read(dt)) return whisk::err("expected f64 'dt'");
+        if (!args.Eof() && !args.Read(gravity)) return whisk::err("expected f64 'gravity'");
+    }
+
+    auto batch = g_bodies.load_all<256>();
+    if (!batch.ok()) {
+        return whisk::err("failed to scan bodies");
+    }
+    for (auto& b : batch) {
+        b.vy += gravity * dt;
+        b.x += b.vx * dt;
+        b.y += b.vy * dt;
+        if (b.y < 0.0) {
+            b.y = 0.0;
+            b.vy = -b.vy * 0.8;
+        }
+    }
+    if (batch.commit() < 0) {
+        return whisk::err("failed to commit bodies batch");
+    }
+    return whisk::ok(static_cast<uint32_t>(batch.size()));
+}
+
+WHISK_FUNC(apply_impulse) {
+    whisk::Reader args(_args_ptr, _args_len);
+    uint64_t id = 0;
+    double ix = 0.0;
+    double iy = 0.0;
+    if (!args.ReadAll(id, ix, iy)) {
+        return whisk::err("expected (u64 id, f64 ix, f64 iy)");
+    }
+
+    auto found = g_bodies.find(id);
+    if (!found) {
+        return whisk::err("body not found");
+    }
+    Body b = *found;
+    const double inv_mass = (b.mass > 0.0) ? (1.0 / b.mass) : 1.0;
+    b.vx += ix * inv_mass;
+    b.vy += iy * inv_mass;
+    if (g_bodies.update(b) < 0) {
+        return whisk::err("failed to update body");
+    }
+    return whisk::ok(b.vy);
+}
+
+WHISK_EXPORT_META(
+    whisk::fn_meta<uint64_t>("add_body", whisk::args(
+        whisk::arg<double>("x"),
+        whisk::arg<double>("y"),
+        whisk::arg<double>("vx"),
+        whisk::arg<double>("vy"),
+        whisk::arg<double>("mass"))),
+    whisk::fn_meta<uint32_t>("step", whisk::args(
+        whisk::arg<double>("dt"),
+        whisk::arg<double>("gravity"))),
+    whisk::fn_meta<double>("apply_impulse", whisk::args(
+        whisk::arg<uint64_t>("id"),
+        whisk::arg<double>("ix"),
+        whisk::arg<double>("iy")))
+)
+
+WHISK_TEST(auto_inc_and_step) {
+    Body b{0, 0.0, 10.0, 2.0, 0.0, 1.0};
+    WHISK_ASSERT_EQ(g_bodies.insert(b), 0);
+    WHISK_ASSERT(b.id >= uint64_t{1});
+
+    auto batch = g_bodies.load_all<16>();
+    WHISK_ASSERT(batch.ok());
+    WHISK_ASSERT_EQ(batch.size(), size_t{1});
+    const double dt = 0.5;
+    batch[0].vy += -10.0 * dt;
+    batch[0].x += batch[0].vx * dt;
+    batch[0].y += batch[0].vy * dt;
+    WHISK_ASSERT_EQ(batch.commit(), 1);
+
+    auto after = g_bodies.find(b.id);
+    WHISK_ASSERT(after.has_value());
+    WHISK_ASSERT(after->x > 0.9 && after->x < 1.1);
+    WHISK_ASSERT(after->y > 7.4 && after->y < 7.6);
+    WHISK_ASSERT(after->vy < -4.9 && after->vy > -5.1);
+    return whisk::ok();
+}
+
+WHISK_TEST(ground_bounce) {
+    Body b{0, 0.0, 0.01, 0.0, -5.0, 1.0};
+    WHISK_ASSERT_EQ(g_bodies.insert(b), 0);
+
+    auto batch = g_bodies.load_all<16>();
+    WHISK_ASSERT(batch.ok());
+    WHISK_ASSERT_EQ(batch.size(), size_t{1});
+    batch[0].y += batch[0].vy * 0.1;
+    if (batch[0].y < 0.0) {
+        batch[0].y = 0.0;
+        batch[0].vy = -batch[0].vy * 0.8;
+    }
+    WHISK_ASSERT_EQ(batch.commit(), 1);
+
+    auto after = g_bodies.find(b.id);
+    WHISK_ASSERT(after.has_value());
+    WHISK_ASSERT_EQ(after->y, 0.0);
+    WHISK_ASSERT(after->vy > 3.9 && after->vy < 4.1);
+    return whisk::ok();
+}
+)cpp";
+
+constexpr std::string_view kGitignoreContent =
+    "build/\n"
+    "*.wasm\n"
+    "*.cwasm\n"
+    "data/\n";
+
+Result<std::string_view> ResolveTemplateSource(std::string_view template_name) {
+    if (template_name.empty() || template_name == "counter") {
+        return kTemplateCounter;
+    }
+    if (template_name == "drones") {
+        return kTemplateDrones;
+    }
+    if (template_name == "physics") {
+        return kTemplatePhysics;
+    }
+    return MAKE_ERROR(ErrorCode::InvalidArgument,
+                      "Unknown template '{}' (expected: counter, drones, physics)",
+                      template_name);
 }
 
 } // namespace
 
-Result<InitResult> InitProject(const std::filesystem::path& project_dir, bool force) {
+Result<InitResult> InitProject(const std::filesystem::path& project_dir,
+                               std::string_view template_name,
+                               bool force) {
     if (project_dir.empty()) {
         return MAKE_ERROR(ErrorCode::InvalidArgument, "Project directory must not be empty");
     }
 
-    std::filesystem::path manifest_path = project_dir / kManifestFilename;
+    auto tmpl_src = ResolveTemplateSource(template_name);
+    if (!tmpl_src) {
+        return std::unexpected(tmpl_src.error());
+    }
+    const std::string resolved_tmpl = template_name.empty() ? "counter" : std::string(template_name);
+
+    const std::filesystem::path manifest_path = project_dir / kManifestFilename;
     std::error_code ec;
     if (std::filesystem::exists(manifest_path, ec) && !force) {
         return MAKE_ERROR(ErrorCode::AlreadyExists,
@@ -322,7 +795,7 @@ Result<InitResult> InitProject(const std::filesystem::path& project_dir, bool fo
                           project_dir.string());
     }
 
-    std::filesystem::path src_dir = project_dir / "src";
+    const std::filesystem::path src_dir = project_dir / "src";
     std::filesystem::create_directories(src_dir, ec);
     if (ec) {
         return MAKE_ERROR(ErrorCode::IoError,
@@ -332,9 +805,10 @@ Result<InitResult> InitProject(const std::filesystem::path& project_dir, bool fo
     }
 
     std::string module_name = DeriveModuleName(project_dir);
-    std::filesystem::path entry_path = src_dir / "module.cpp";
+    const std::filesystem::path entry_path = src_dir / "module.cpp";
+    const std::filesystem::path gitignore_path = project_dir / ".gitignore";
 
-    std::string manifest_content = std::format(
+    const std::string manifest_content = std::format(
         "[module]\n"
         "name = \"{}\"\n"
         "entry = \"src/module.cpp\"\n"
@@ -342,108 +816,69 @@ Result<InitResult> InitProject(const std::filesystem::path& project_dir, bool fo
         module_name,
         module_name);
 
-    {
-        std::ofstream manifest_out(manifest_path, std::ios::trunc);
-        if (!manifest_out.is_open()) {
-            return MAKE_ERROR(ErrorCode::IoError,
-                              "Failed to write {}",
-                              manifest_path.string());
-        }
-        manifest_out << manifest_content;
-        if (!manifest_out.good()) {
-            return MAKE_ERROR(ErrorCode::IoError,
-                              "Failed to flush {}",
-                              manifest_path.string());
-        }
+    if (auto r = WriteTextFile(manifest_path, manifest_content); !r) {
+        return std::unexpected(r.error());
     }
-
-    constexpr std::string_view kTemplateModule = R"cpp(#include "whisk_guest.hpp"
-
-WHISK_INIT() {
-    int64_t rc = whisk::Exec(
-        "CREATE TABLE IF NOT EXISTS greetings ("
-        "id INTEGER PRIMARY KEY AUTOINCREMENT, "
-        "message TEXT NOT NULL)");
-    if (rc < 0) {
-        return whisk::Error("failed to initialize greetings table");
+    if (auto r = WriteTextFile(entry_path, *tmpl_src); !r) {
+        return std::unexpected(r.error());
     }
-    return whisk::Ok("{\"status\":\"initialized\"}");
-}
-
-WHISK_FUNC(hello) {
-    whisk::StrView args = WHISK_ARGS();
-    char name_buf[160];
-    whisk::StrView name("world");
-    whisk::StrView parsed_name;
-    if (whisk::JsonGetStrUnescaped(args, "name", name_buf, sizeof(name_buf), parsed_name) &&
-        !parsed_name.empty()) {
-        name = parsed_name;
-    }
-
-    whisk::Buf<256> out;
-    out.append("{\"greeting\":");
-    whisk::Buf<192> greeting_msg;
-    greeting_msg.append("hello, ");
-    greeting_msg.append(name);
-    out.append_json_str(greeting_msg.view());
-    out.append("}");
-    return whisk::Ok(out.view());
-}
-
-WHISK_TEST(smoke) {
-    int64_t rc = whisk::Exec("INSERT INTO greetings (message) VALUES ('hello whisk')");
-    if (rc < 0) {
-        return whisk::Error("failed to insert greeting row");
-    }
-
-    whisk::StrView rows = whisk::Query("SELECT COUNT(*) FROM greetings");
-    int64_t count = 0;
-    if (!whisk::QueryFirstInt(rows, count) || count < 1) {
-        return whisk::Error("expected at least one greeting row");
-    }
-
-    return whisk::Ok("{\"smoke\":\"passed\"}");
-}
-)cpp";
-
-    {
-        std::ofstream entry_out(entry_path, std::ios::trunc);
-        if (!entry_out.is_open()) {
-            return MAKE_ERROR(ErrorCode::IoError,
-                              "Failed to write {}",
-                              entry_path.string());
-        }
-        entry_out << kTemplateModule;
-        if (!entry_out.good()) {
-            return MAKE_ERROR(ErrorCode::IoError,
-                              "Failed to flush {}",
-                              entry_path.string());
-        }
+    if (auto r = WriteTextFile(gitignore_path, kGitignoreContent); !r) {
+        return std::unexpected(r.error());
     }
 
     InitResult result;
     result.project_dir = project_dir;
     result.module_name = std::move(module_name);
-    result.manifest_path = std::move(manifest_path);
-    result.entry_path = std::move(entry_path);
+    result.template_name = resolved_tmpl;
+    result.manifest_path = manifest_path;
+    result.entry_path = entry_path;
+    result.gitignore_path = gitignore_path;
     return result;
 }
 
 Result<BuildResult> BuildProject(
     const std::filesystem::path& project_dir,
-    const std::optional<std::filesystem::path>& sdk_include_override) {
-    std::filesystem::path manifest_path = project_dir / kManifestFilename;
-    auto manifest_res = ParseManifest(manifest_path);
-    if (!manifest_res) {
-        return std::unexpected(manifest_res.error());
-    }
-    const Manifest& manifest = *manifest_res;
+    const std::optional<std::filesystem::path>& sdk_include_override,
+    bool debug) {
+    std::string module_name;
+    std::filesystem::path entry_path;
+    std::filesystem::path output_path;
 
-    std::filesystem::path entry_path = project_dir / manifest.entry;
-    if (!std::filesystem::exists(entry_path)) {
-        return MAKE_ERROR(ErrorCode::NotFound,
-                          "Entry source file not found: {}",
-                          entry_path.string());
+    std::error_code ec;
+    std::filesystem::path resolved_target = project_dir;
+    if (resolved_target.filename() == kManifestFilename) {
+        resolved_target = resolved_target.has_parent_path() ? resolved_target.parent_path() : std::filesystem::path(".");
+    }
+
+    const bool is_single_cpp =
+        IsCppSourcePath(resolved_target) ||
+        (std::filesystem::is_regular_file(resolved_target, ec) &&
+         !std::filesystem::is_directory(resolved_target, ec));
+
+    if (is_single_cpp) {
+        if (!std::filesystem::exists(resolved_target, ec)) {
+            return MAKE_ERROR(ErrorCode::NotFound, "Source file not found: {}", resolved_target.string());
+        }
+        entry_path = resolved_target;
+        module_name = SanitizeModuleName(entry_path.stem().string());
+        output_path = entry_path;
+        output_path.replace_extension(".wasm");
+    } else {
+        const std::filesystem::path manifest_path = resolved_target / kManifestFilename;
+        auto manifest_res = ParseManifest(manifest_path);
+        if (!manifest_res) {
+            return std::unexpected(manifest_res.error());
+        }
+        const Manifest& manifest = *manifest_res;
+        module_name = manifest.name;
+        entry_path = resolved_target / manifest.entry;
+        output_path = resolved_target / manifest.output;
+
+        if (!std::filesystem::exists(entry_path, ec)) {
+            return MAKE_ERROR(ErrorCode::NotFound,
+                              "Entry source file not found: {}",
+                              entry_path.string());
+        }
     }
 
     auto sdk_res = DiscoverSdkIncludeDir(sdk_include_override);
@@ -451,9 +886,7 @@ Result<BuildResult> BuildProject(
         return std::unexpected(sdk_res.error());
     }
 
-    std::filesystem::path output_path = project_dir / manifest.output;
     if (output_path.has_parent_path()) {
-        std::error_code ec;
         std::filesystem::create_directories(output_path.parent_path(), ec);
         if (ec) {
             return MAKE_ERROR(ErrorCode::IoError,
@@ -463,24 +896,33 @@ Result<BuildResult> BuildProject(
         }
     }
 
-    std::string clangxx = LocateClangxx();
+    const std::string clangxx = LocateWasmClangxx();
     std::vector<std::string> argv = {
         clangxx,
         "--target=wasm32",
         "-std=c++23",
-        "-O3",
-        "-nostdlib",
-        "-fno-exceptions",
-        "-fno-rtti",
-        "-Wl,--no-entry",
-        "-Wl,--export-dynamic",
-        "-I" + sdk_res->string(),
-        entry_path.string(),
-        "-o",
-        output_path.string(),
     };
+    if (debug) {
+        argv.push_back("-O1");
+        argv.push_back("-g");
+    } else {
+        argv.push_back("-O3");
+    }
+    argv.push_back("-mbulk-memory");
+    argv.push_back("-msimd128");
+    argv.push_back("-nostdlib");
+    argv.push_back("-fno-exceptions");
+    argv.push_back("-fno-rtti");
+    argv.push_back("-Wl,--no-entry");
+    argv.push_back("-Wl,--export-dynamic");
+    argv.push_back("-I" + sdk_res->string());
+    argv.push_back(entry_path.string());
+    argv.push_back("-o");
+    argv.push_back(output_path.string());
 
+    const auto t0 = std::chrono::steady_clock::now();
     auto compile_res = RunCommandCapture(argv);
+    const auto t1 = std::chrono::steady_clock::now();
     if (!compile_res) {
         return std::unexpected(compile_res.error());
     }
@@ -491,46 +933,54 @@ Result<BuildResult> BuildProject(
     }
     const std::vector<uint8_t>& wasm_bytes = *wasm_bytes_res;
 
-    auto runtime_res = WasmRuntime::Create();
+    WasmConfig validate_cfg{};
+    validate_cfg.max_exec_ms = 2000;
+    auto runtime_res = WasmRuntime::Create(validate_cfg);
     if (!runtime_res) {
         return std::unexpected(runtime_res.error());
     }
 
-    auto compiled_res = (*runtime_res)->CompileModule(wasm_bytes);
-    if (!compiled_res) {
+    ModuleRegistry validator(**runtime_res);
+    auto restore_res = validator.RestoreModule(module_name, 1, "", wasm_bytes, 0);
+    if (!restore_res) {
         return MAKE_ERROR(ErrorCode::WasmError,
                           "Produced WASM binary failed validation: {}",
-                          compiled_res.error().Message());
+                          restore_res.error().Message());
     }
 
-    const auto& exports = compiled_res->exported_funcs;
-    const std::array<std::string_view, 3> required_exports = {
-        "whisk_alloc",
-        "whisk_result_ptr",
-        "whisk_result_len",
-    };
-    for (std::string_view req : required_exports) {
-        bool found = std::find(exports.begin(), exports.end(), req) != exports.end();
-        if (!found) {
-            return MAKE_ERROR(ErrorCode::WasmError,
-                              "Compiled module is missing required Whisk export '{}'",
-                              req);
-        }
+    const PersistentModule* mod = validator.Find(module_name);
+    if (mod == nullptr) {
+        return MAKE_ERROR(ErrorCode::Internal, "Validated module missing from registry");
+    }
+
+    const bool has_valid_abi =
+        mod->has_direct_abi_ptrs ||
+        (mod->alloc_fn.has_value() && mod->result_ptr_fn.has_value() && mod->result_len_fn.has_value());
+    if (!has_valid_abi) {
+        return MAKE_ERROR(
+            ErrorCode::WasmError,
+            "Compiled module is missing WhiskDB ABI exports (whisk_abi_layout or whisk_alloc/whisk_result_ptr/whisk_result_len)");
     }
 
     BuildResult result;
-    result.module_name = manifest.name;
+    result.module_name = std::move(module_name);
     result.entry_path = std::move(entry_path);
     result.output_path = std::move(output_path);
     result.binary_size = static_cast<idx_t>(wasm_bytes.size());
-    result.exported_funcs = compiled_res->exported_funcs;
+    result.compile_ms = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count());
+    result.exported_funcs = mod->exported_funcs;
+    result.test_funcs = mod->test_funcs;
+    result.func_metas = mod->func_metas;
+    std::sort(result.exported_funcs.begin(), result.exported_funcs.end());
+    std::sort(result.test_funcs.begin(), result.test_funcs.end());
     return result;
 }
 
 Result<TestSummary> TestProject(
     const std::filesystem::path& project_dir,
     const std::optional<std::filesystem::path>& sdk_include_override) {
-    auto build_res = BuildProject(project_dir, sdk_include_override);
+    auto build_res = BuildProject(project_dir, sdk_include_override, false);
     if (!build_res) {
         return std::unexpected(build_res.error());
     }
@@ -539,27 +989,21 @@ Result<TestSummary> TestProject(
     if (!wasm_bytes_res) {
         return std::unexpected(wasm_bytes_res.error());
     }
+    const std::vector<uint8_t>& wasm_bytes = *wasm_bytes_res;
 
+    // Discover test_* exports and verify __init__ on a fresh ephemeral engine
     std::vector<std::string> test_funcs;
     {
-        TempDirGuard probe_dir{MakeUniqueTempDir()};
-        EngineOptions probe_opts;
-        probe_opts.data_dir = probe_dir.path;
-        probe_opts.durability = DurabilityMode::MemoryOnly;
-
-        auto probe_res = Engine::Open(std::move(probe_opts));
+        auto probe_res = Engine::Open(EngineOptions{.durability = DurabilityMode::Ephemeral});
         if (!probe_res) {
             return std::unexpected(probe_res.error());
         }
-        auto pub_res = (*probe_res)->PublishModule(build_res->module_name, *wasm_bytes_res);
+        auto pub_res = (*probe_res)->PublishModule(build_res->module_name, wasm_bytes);
         if (!pub_res) {
             return std::unexpected(pub_res.error());
         }
-        auto tf_res = (*probe_res)->ListModuleTestFuncs(build_res->module_name);
-        if (!tf_res) {
-            return std::unexpected(tf_res.error());
-        }
-        test_funcs = std::move(*tf_res);
+        test_funcs = (*probe_res)->ListModuleTestFuncs(build_res->module_name);
+        std::sort(test_funcs.begin(), test_funcs.end());
     }
 
     TestSummary summary;
@@ -571,12 +1015,7 @@ Result<TestSummary> TestProject(
         TestCaseResult tc;
         tc.name = fn;
 
-        TempDirGuard test_dir{MakeUniqueTempDir()};
-        EngineOptions opts;
-        opts.data_dir = test_dir.path;
-        opts.durability = DurabilityMode::MemoryOnly;
-
-        auto engine_res = Engine::Open(std::move(opts));
+        auto engine_res = Engine::Open(EngineOptions{.durability = DurabilityMode::Ephemeral});
         if (!engine_res) {
             tc.passed = false;
             tc.error = engine_res.error().Message();
@@ -586,7 +1025,7 @@ Result<TestSummary> TestProject(
         }
         auto& engine = *engine_res;
 
-        auto pub_res = engine->PublishModule(build_res->module_name, *wasm_bytes_res);
+        auto pub_res = engine->PublishModule(build_res->module_name, wasm_bytes);
         if (!pub_res) {
             tc.passed = false;
             tc.error = pub_res.error().Message();
@@ -595,17 +1034,16 @@ Result<TestSummary> TestProject(
             continue;
         }
 
-        auto t0 = std::chrono::steady_clock::now();
-        auto call_res = engine->CallWhiskTest(build_res->module_name, fn, "{}");
-        auto t1 = std::chrono::steady_clock::now();
+        const auto t0 = std::chrono::steady_clock::now();
+        auto call_res = engine->CallWhiskTest(build_res->module_name, fn);
+        const auto t1 = std::chrono::steady_clock::now();
         tc.exec_us = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
         summary.total_exec_us += tc.exec_us;
 
         if (call_res) {
             tc.passed = true;
-            tc.fuel_used = call_res->fuel_used;
-            tc.output = call_res->result_json;
+            tc.output_bytes = std::move(*call_res);
             ++summary.passed;
         } else {
             tc.passed = false;

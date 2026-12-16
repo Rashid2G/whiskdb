@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """WhiskDB Persistence Benchmark Branch Runner & Comparison Tool.
 
-Runs the standard WhiskDB persistence benchmark against a specified branch
+Runs the standard WhiskDB benchmark suite against a specified branch
 (e.g., master, main, or dev) and compares throughput and latency across all
-durability modes (Strict, GroupCommit, Relaxed, MemoryOnly).
+sections and durability modes (ephemeral, relaxed, strict).
 
 Generates terminal tables, structured JSON metrics, and PR-ready GitHub Markdown
 reports to help maintainers merge or reject pull requests based on performance impact.
@@ -189,27 +189,31 @@ def generate_markdown_report(
         lines.append(f"> Baseline branch `{target_name}` does not have the database engine or benchmark binary.")
         lines.append(f"> Initial performance baseline established for PR branch `{base_name}`.")
         lines.append("")
-        lines.append("### Baseline Metrics Across Persistence Modes")
+        lines.append("### Baseline Metrics Across Benchmark Sections")
         lines.append("")
-        lines.append("| Mode | Workload | Ops | Throughput (ops/sec) | Avg Latency (µs) | p50 Latency (µs) | p99 Latency (µs) |")
-        lines.append("| :--- | :--- | :---: | :---: | :---: | :---: | :---: |")
+        lines.append("| Section | Mode | Workload | Ops | Throughput (ops/sec) | Avg Latency (µs) | p50 Latency (µs) | p99 Latency (µs) |")
+        lines.append("| :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: |")
         for m in base_metrics:
+            sec = m.get("section", "bench")
             lines.append(
-                f"| `{m['mode']}` | `{m['workload']}` | {m['total_ops']} | "
+                f"| `{sec}` | `{m['mode']}` | `{m['workload']}` | {m['total_ops']} | "
                 f"**{m['ops_per_sec']:,.1f}** | {m['avg_lat_us']:,.1f} | "
                 f"{m['p50_lat_us']:,.1f} | {m['p99_lat_us']:,.1f} |"
             )
         lines.append("")
         lines.append("### 🏁 Maintainer Verdict")
-        lines.append("🟢 **APPROVED — Initial Engine Baseline Established.** All persistence modes verified.")
+        lines.append("🟢 **APPROVED — Initial Engine Baseline Established.** All benchmark sections verified.")
         return "\n".join(lines), False
 
-    # Map target metrics by (mode, workload)
-    target_map = {(m["mode"], m["workload"]): m for m in target_data.get("metrics", [])}
+    # Map target metrics by (section, mode, workload)
+    target_map = {
+        (m.get("section", ""), m["mode"], m["workload"]): m
+        for m in target_data.get("metrics", [])
+    }
 
     rows = []
     for b in base_metrics:
-        key = (b["mode"], b["workload"])
+        key = (b.get("section", ""), b["mode"], b["workload"])
         t = target_map.get(key)
         if not t:
             continue
@@ -243,6 +247,7 @@ def generate_markdown_report(
             status_icon = "🟢"
 
         rows.append({
+            "section": b.get("section", "bench"),
             "mode": b["mode"],
             "workload": b["workload"],
             "icon": status_icon,
@@ -257,13 +262,13 @@ def generate_markdown_report(
             "delta_p99": p99_delta_str,
         })
 
-    lines.append("### 📈 Persistence Modes Throughput & Latency Comparison")
+    lines.append("### 📈 Benchmark Suite Throughput & Latency Comparison")
     lines.append("")
-    lines.append("| Status | Mode | Workload | Base Throughput | PR Throughput | Throughput Δ | Base p50 (µs) | PR p50 (µs) | p50 Δ | PR p99 (µs) |")
-    lines.append("| :---: | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
+    lines.append("| Status | Section | Mode | Workload | Base Throughput | PR Throughput | Throughput Δ | Base p50 (µs) | PR p50 (µs) | p50 Δ | PR p99 (µs) |")
+    lines.append("| :---: | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
     for r in rows:
         lines.append(
-            f"| {r['icon']} | `{r['mode']}` | `{r['workload']}` | "
+            f"| {r['icon']} | `{r['section']}` | `{r['mode']}` | `{r['workload']}` | "
             f"{r['target_ops']:,.1f} | {r['base_ops']:,.1f} | **{r['delta_ops']}** | "
             f"{r['target_p50']:,.1f} | {r['base_p50']:,.1f} | {r['delta_p50']} | "
             f"{r['base_p99']:,.1f} |"
@@ -291,10 +296,11 @@ def main() -> int:
     parser.add_argument("--base", default="HEAD", help="PR / Candidate git-ref (default: HEAD)")
     parser.add_argument("--quick", action="store_true", default=True, help="Run quick benchmark profile (default: True)")
     parser.add_argument("--full", action="store_true", help="Run full benchmark profile (more ops)")
-    parser.add_argument("--mode", default="all", help="Persistence mode: strict|group_commit|relaxed|memory_only|all")
+    parser.add_argument("--mode", default="all", help="Durability mode filter: ephemeral|relaxed|strict|all")
     parser.add_argument("--ops", type=int, default=0, help="Override ops per workload")
     parser.add_argument("--threads", type=int, default=4, help="Threads for concurrent workloads")
     parser.add_argument("--threshold", type=float, default=10.0, help="Regression threshold percentage (default: 10.0)")
+    parser.add_argument("--json", nargs="?", const="-", help="Output comparison JSON (to PATH or '-' for stdout)")
     parser.add_argument("--output-json", help="Path to write output comparison JSON")
     parser.add_argument("--output-markdown", help="Path to write GitHub Markdown report")
     parser.add_argument("--fail-on-regression", action="store_true", help="Exit with non-zero if regression detected")
@@ -407,12 +413,16 @@ def main() -> int:
         "threshold": args.threshold,
     }
 
-    if args.output_json:
-        with open(args.output_json, "w") as f:
+    json_dest = args.output_json or args.json
+    if json_dest == "-":
+        print(json.dumps(comparison_json, indent=2))
+    elif json_dest:
+        with open(json_dest, "w") as f:
             json.dump(comparison_json, f, indent=2)
-        print(f"Saved Comparison JSON to: {args.output_json}")
+        print(f"Saved Comparison JSON to: {json_dest}")
 
-    print("\n" + md_content + "\n")
+    if json_dest != "-":
+        print("\n" + md_content + "\n")
 
     if has_regression and args.fail_on_regression:
         print("ERROR: Performance regression detected above threshold!")

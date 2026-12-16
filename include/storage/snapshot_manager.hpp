@@ -3,37 +3,63 @@
 
 #include "common/types.hpp"
 #include "errors.hpp"
+#include "store/datastore.hpp"
 
 #include <cstdint>
 #include <filesystem>
-#include <span>
+#include <optional>
+#include <string>
 #include <vector>
 
 namespace database {
 
-struct SnapshotData {
-    lsn_t lsn = 0;
-    std::vector<uint8_t> bytes;
+struct PersistedModuleRecord {
+    std::string name;
+    int64_t version{1};
+    std::string sha256;
+    std::vector<uint8_t> wasm_bytes;
+    int64_t updated_at_us{0};
+};
+
+struct RestoredSnapshot {
+    lsn_t lsn{0};
+    std::vector<PersistedModuleRecord> modules;
 };
 
 /**
- * @brief Atomic, checksummed point-in-time database image.
+ * @brief Content-addressed incremental 64 KiB page snapshot manager (modeled on SpacetimeDB crates/snapshot).
  *
- * File layout (little-endian): "WHSK"[4] version u32, snapshot lsn u64,
- * payload size u64, payload CRC32 u32, header CRC32 u32 (over the first 28
- * bytes), then the payload.
+ * Layout inside `<data_dir>/snapshots/`:
+ *   - `pages/<sha256_hex>`       : shared content-addressed 64 KiB serialized pages (hardlinked/deduped)
+ *   - `blobs/<sha256_hex>`       : shared content-addressed large blobs (> 992 B)
+ *   - `<lsn>.snap`               : atomic manifest listing schemas, page hashes, blob hashes, and WASM modules
+ *
+ * Unmodified pages reuse `Page::header.unmodified_hash` and skip both hashing AND disk writes!
  */
 class SnapshotManager {
 public:
-    /// Writes `<path>.tmp` in the same directory, fdatasyncs it, renames it over
-    /// `path` and fsyncs the directory. On failure the previous snapshot is untouched.
-    static Result<void> Save(const std::filesystem::path& path, lsn_t lsn,
-                             std::span<const uint8_t> db_bytes);
+    explicit SnapshotManager(std::filesystem::path data_dir) noexcept
+        : snap_dir_(std::move(data_dir) / "snapshots") {}
 
-    /// NotFound if absent; ChecksumMismatch/CorruptedData if damaged. Never returns bad bytes.
-    static Result<SnapshotData> Load(const std::filesystem::path& path);
+    /// Takes an incremental snapshot of `ds` and `modules` at `ds.CurrentLsn()`.
+    Result<lsn_t> SaveSnapshot(Datastore& ds, const std::vector<PersistedModuleRecord>& modules);
+
+    /// Finds the newest valid snapshot manifest LSN (nullopt if none exist).
+    std::optional<lsn_t> LatestSnapshotLsn() const;
+
+    /// Loads the newest snapshot directly into `ds` (pages + blobs + schemas, skipping index updates
+    /// so caller can replay WAL tail and call `ds.RebuildAllIndexes()` ONCE!).
+    Result<std::optional<RestoredSnapshot>> LoadLatestSnapshot(Datastore& ds);
+
+    /// Removes snapshots older than `keep_lsn` and garbage-collects unreferenced page/blob files.
+    Result<void> PruneOlderThan(lsn_t keep_lsn);
+
+private:
+    std::filesystem::path snap_dir_;
 };
 
 } // namespace database
+
+namespace Database = database;
 
 #endif // WHISKDB_STORAGE_SNAPSHOT_MANAGER_HPP

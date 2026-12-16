@@ -18,7 +18,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     gcc-14 \
     git \
     libasio-dev \
-    libsqlite3-dev \
     ninja-build \
     tar \
     xz-utils \
@@ -34,6 +33,7 @@ COPY . .
 
 RUN cmake -S . -B build/release -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
+    -DWHISKDB_NATIVE_ARCH=OFF \
     -DCMAKE_C_COMPILER=gcc-14 \
     -DCMAKE_CXX_COMPILER=g++-14 \
     -DWASMTIME_ROOT=/opt/wasmtime \
@@ -44,12 +44,6 @@ RUN cmake -S . -B build/release -G Ninja \
 # Stage 2: Minimal runtime image
 # -----------------------------------------------------------------------------
 FROM ubuntu:24.04 AS runtime
-
-ENV DEBIAN_FRONTEND=noninteractive
-
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    libsqlite3-0 \
-    && rm -rf /var/lib/apt/lists/*
 
 # Copy binaries and shared Wasmtime library
 COPY --from=builder /usr/local/bin/whiskdb /usr/local/bin/whiskdb

@@ -6,160 +6,113 @@
 
 #include <wasmtime.h>
 
+#include <atomic>
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace database {
 
-// Zero-leak RAII custom deleters
+// Zero-leak RAII custom deleters for Wasmtime C API handles
 struct WasmConfigDeleter {
-    void operator()(wasm_config_t* ptr) const noexcept {
-        if (ptr) {
-            wasm_config_delete(ptr);
-        }
-    }
+    void operator()(wasm_config_t* ptr) const noexcept { if (ptr) wasm_config_delete(ptr); }
 };
 using WasmConfigPtr = std::unique_ptr<wasm_config_t, WasmConfigDeleter>;
 
 struct WasmEngineDeleter {
-    void operator()(wasm_engine_t* ptr) const noexcept {
-        if (ptr) {
-            wasm_engine_delete(ptr);
-        }
-    }
+    void operator()(wasm_engine_t* ptr) const noexcept { if (ptr) wasm_engine_delete(ptr); }
 };
 using WasmEnginePtr = std::unique_ptr<wasm_engine_t, WasmEngineDeleter>;
 
 struct WasmtimeStoreDeleter {
-    void operator()(wasmtime_store_t* ptr) const noexcept {
-        if (ptr) {
-            wasmtime_store_delete(ptr);
-        }
-    }
+    void operator()(wasmtime_store_t* ptr) const noexcept { if (ptr) wasmtime_store_delete(ptr); }
 };
 using WasmtimeStorePtr = std::unique_ptr<wasmtime_store_t, WasmtimeStoreDeleter>;
 
 struct WasmtimeLinkerDeleter {
-    void operator()(wasmtime_linker_t* ptr) const noexcept {
-        if (ptr) {
-            wasmtime_linker_delete(ptr);
-        }
-    }
+    void operator()(wasmtime_linker_t* ptr) const noexcept { if (ptr) wasmtime_linker_delete(ptr); }
 };
 using WasmtimeLinkerPtr = std::unique_ptr<wasmtime_linker_t, WasmtimeLinkerDeleter>;
 
 struct WasmtimeModuleDeleter {
-    void operator()(wasmtime_module_t* ptr) const noexcept {
-        if (ptr) {
-            wasmtime_module_delete(ptr);
-        }
-    }
+    void operator()(wasmtime_module_t* ptr) const noexcept { if (ptr) wasmtime_module_delete(ptr); }
 };
 using WasmtimeModulePtr = std::unique_ptr<wasmtime_module_t, WasmtimeModuleDeleter>;
 
-struct WasmtimeErrorDeleter {
-    void operator()(wasmtime_error_t* ptr) const noexcept {
-        if (ptr) {
-            wasmtime_error_delete(ptr);
-        }
-    }
+struct WasmtimeInstancePreDeleter {
+    void operator()(wasmtime_instance_pre_t* ptr) const noexcept { if (ptr) wasmtime_instance_pre_delete(ptr); }
 };
-using WasmtimeErrorPtr = std::unique_ptr<wasmtime_error_t, WasmtimeErrorDeleter>;
-
-struct WasmTrapDeleter {
-    void operator()(wasm_trap_t* ptr) const noexcept {
-        if (ptr) {
-            wasm_trap_delete(ptr);
-        }
-    }
-};
-using WasmTrapPtr = std::unique_ptr<wasm_trap_t, WasmTrapDeleter>;
+using WasmtimeInstancePrePtr = std::unique_ptr<wasmtime_instance_pre_t, WasmtimeInstancePreDeleter>;
 
 /**
- * @brief Configuration settings for WasmRuntime engine and store isolation.
+ * @brief Configuration for WhiskDB v2 WasmRuntime.
+ *
+ * Uses epoch interruption by default (10 ms ticker, ~1% overhead) instead of
+ * per-instruction fuel metering (~15-30% overhead) to stay within the 5% WASM budget.
  */
 struct WasmConfig {
-    idx_t max_fuel = 100'000'000;
     idx_t max_memory_mb = 64;
+    idx_t max_exec_ms = 5000;      // epoch deadline per invocation (ms)
+    bool  enable_fuel = false;     // opt-in deterministic instruction metering
+    idx_t max_fuel = 100'000'000;
+    std::string cache_dir;         // optional directory for precompiled .cwasm artifacts
 };
 
-/**
- * @brief Pre-compiled WASM module artifact with extracted function exports.
- */
 struct CompiledModule {
     WasmtimeModulePtr module{nullptr};
+    WasmtimeInstancePrePtr instance_pre{nullptr};
     std::vector<std::string> exported_funcs;
 };
 
 /**
- * @brief Move-only handle managing a Wasmtime store instance and its fuel budget.
- */
-class StoreHandle {
-public:
-    StoreHandle() noexcept = default;
-    StoreHandle(WasmtimeStorePtr store, uint64_t initial_fuel) noexcept
-        : store_(std::move(store)), initial_fuel_(initial_fuel) {}
-    ~StoreHandle() = default;
-
-    StoreHandle(const StoreHandle&) = delete;
-    StoreHandle& operator=(const StoreHandle&) = delete;
-
-    StoreHandle(StoreHandle&&) noexcept = default;
-    StoreHandle& operator=(StoreHandle&&) noexcept = default;
-
-public:
-    wasmtime_store_t* Raw() const noexcept { return store_.get(); }
-    wasmtime_context_t* Context() const noexcept {
-        return store_ ? wasmtime_store_context(store_.get()) : nullptr;
-    }
-    uint64_t InitialFuel() const noexcept { return initial_fuel_; }
-    uint64_t ConsumedFuel() const noexcept;
-
-private:
-    WasmtimeStorePtr store_{nullptr};
-    uint64_t initial_fuel_{0};
-};
-
-/**
- * @brief Sandboxed WebAssembly runtime engine backed by Cranelift JIT in Wasmtime.
+ * @brief Sandboxed WebAssembly runtime backed by Wasmtime Cranelift (OptLevel::Speed + SIMD + bulk-memory).
+ *
+ * No pooling allocator (avoids per-drop 1.62 MiB memset); instances are kept warm and persistent
+ * on the Engine Actor thread and replaced only on trap.
  */
 class WasmRuntime {
 public:
-    explicit WasmRuntime(WasmConfig config, WasmEnginePtr engine, WasmtimeLinkerPtr linker) noexcept
-        : config_(config), engine_(std::move(engine)), linker_(std::move(linker)) {}
-    ~WasmRuntime() = default;
+    WasmRuntime(WasmConfig config, WasmEnginePtr engine, WasmtimeLinkerPtr linker);
+    ~WasmRuntime();
 
     WasmRuntime(const WasmRuntime&) = delete;
     WasmRuntime& operator=(const WasmRuntime&) = delete;
 
-    WasmRuntime(WasmRuntime&&) noexcept = default;
-    WasmRuntime& operator=(WasmRuntime&&) noexcept = default;
-
     static Result<std::unique_ptr<WasmRuntime>> Create(WasmConfig config = {});
 
-public:
-    Result<CompiledModule> CompileModule(std::span<const uint8_t> wasm_bytes) const;
+    /// Compiles WASM bytes (or loads cached .cwasm if `sha256_hex` hits cache_dir) and pre-links via instantiate_pre.
+    /// Completely thread-safe and safe to invoke off the Engine Actor thread.
+    Result<CompiledModule> CompileModule(std::span<const uint8_t> wasm_bytes,
+                                         std::string_view sha256_hex = {}) const;
 
-    Result<StoreHandle> CreateStore(void* user_data = nullptr,
-                                    void (*finalizer)(void*) = nullptr,
-                                    std::optional<uint64_t> fuel_override = std::nullopt) const;
+    /// Creates a store configured with memory limits and epoch deadline.
+    Result<WasmtimeStorePtr> CreateStore(void* user_data = nullptr,
+                                         void (*finalizer)(void*) = nullptr) const;
+
+    /// Refreshes epoch deadline (and fuel if enabled) before each call on a persistent store.
+    void PrepareCall(wasmtime_context_t* ctx) const noexcept;
 
     static Error TranslateError(wasmtime_error_t* err);
     static Error TranslateTrap(wasm_trap_t* trap);
-
-    uint64_t GetConsumedFuel(const wasmtime_context_t* ctx, uint64_t initial_fuel) const noexcept;
 
     wasm_engine_t* Engine() const noexcept { return engine_.get(); }
     wasmtime_linker_t* Linker() const noexcept { return linker_.get(); }
     const WasmConfig& Config() const noexcept { return config_; }
 
 private:
+    void StartEpochTicker();
+    void StopEpochTicker();
+
     WasmConfig config_;
     WasmEnginePtr engine_{nullptr};
     WasmtimeLinkerPtr linker_{nullptr};
+
+    std::atomic<bool> ticker_stop_{false};
+    std::thread epoch_thread_;
 };
 
 } // namespace database

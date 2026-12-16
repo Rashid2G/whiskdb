@@ -1,66 +1,38 @@
 #include "storage/durability.hpp"
 
-#include <array>
+#include <algorithm>
+#include <cctype>
 #include <string>
-#include <utility>
 
 namespace database {
 
-namespace {
-
-struct ModeName {
-    std::string_view name;
-    DurabilityMode mode;
-};
-
-constexpr std::array<ModeName, 8> kModeNames = {{
-    {"strict", DurabilityMode::Strict},
-    {"sync", DurabilityMode::Strict},
-    {"group_commit", DurabilityMode::GroupCommit},
-    {"batched", DurabilityMode::GroupCommit},
-    {"relaxed", DurabilityMode::Relaxed},
-    {"async", DurabilityMode::Relaxed},
-    {"memory_only", DurabilityMode::MemoryOnly},
-    {"ephemeral", DurabilityMode::MemoryOnly},
-}};
-
-char ToLowerAscii(char c) {
-    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
-}
-
-bool EqualsIgnoreCase(std::string_view a, std::string_view b) {
-    if (a.size() != b.size()) {
-        return false;
-    }
-    for (idx_t i = 0; i < a.size(); i++) {
-        if (ToLowerAscii(a[i]) != ToLowerAscii(b[i])) {
-            return false;
-        }
-    }
-    return true;
-}
-
-} // namespace
-
 Result<DurabilityMode> ParseDurabilityMode(std::string_view s) {
-    for (const auto& entry : kModeNames) {
-        if (EqualsIgnoreCase(s, entry.name)) {
-            return entry.mode;
-        }
+    std::string lower;
+    lower.reserve(s.size());
+    for (char c : s) {
+        lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    }
+
+    if (lower == "strict" || lower == "sync") {
+        return DurabilityMode::Strict;
+    }
+    if (lower == "relaxed" || lower == "async") {
+        return DurabilityMode::Relaxed;
+    }
+    if (lower == "ephemeral" || lower == "memory_only" || lower == "memory") {
+        return DurabilityMode::Ephemeral;
     }
     return MAKE_ERROR(ErrorCode::InvalidArgument,
-                      "unknown durability mode '{}' (expected strict|group_commit|relaxed|memory_only)",
-                      s);
+                      "Unsupported durability mode '{}' (expected: strict | relaxed | ephemeral)", s);
 }
 
-std::string_view ToString(DurabilityMode m) {
+std::string_view ToString(DurabilityMode m) noexcept {
     switch (m) {
-        case DurabilityMode::Strict:      return "strict";
-        case DurabilityMode::GroupCommit: return "group_commit";
-        case DurabilityMode::Relaxed:     return "relaxed";
-        case DurabilityMode::MemoryOnly:  return "memory_only";
+        case DurabilityMode::Strict:    return "strict";
+        case DurabilityMode::Relaxed:   return "relaxed";
+        case DurabilityMode::Ephemeral: return "ephemeral";
     }
-    return "unknown";
+    return "relaxed";
 }
 
 } // namespace database

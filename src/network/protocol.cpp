@@ -1,98 +1,147 @@
 #include "network/protocol.hpp"
 
+#include <cstring>
+
 namespace database {
 
-void Protocol::EncodeRequest(std::vector<uint8_t>& out, const Request& req) {
-    uint32_t payload_len = static_cast<uint32_t>(1 + req.payload.size());
-    size_t orig_size = out.size();
-    out.resize(orig_size + 4);
-    std::span<uint8_t, 4> hdr(out.data() + orig_size, 4);
-    Framing::EncodeHeader(payload_len, hdr);
+namespace {
 
+inline void AppendBe16(std::vector<uint8_t>& out, uint16_t v) {
+    out.push_back(static_cast<uint8_t>((v >> 8) & 0xFFU));
+    out.push_back(static_cast<uint8_t>(v & 0xFFU));
+}
+
+inline void AppendBe32(std::vector<uint8_t>& out, uint32_t v) {
+    out.push_back(static_cast<uint8_t>((v >> 24) & 0xFFU));
+    out.push_back(static_cast<uint8_t>((v >> 16) & 0xFFU));
+    out.push_back(static_cast<uint8_t>((v >> 8) & 0xFFU));
+    out.push_back(static_cast<uint8_t>(v & 0xFFU));
+}
+
+inline uint16_t ReadBe16(const uint8_t* p) noexcept {
+    return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8) | p[1]);
+}
+
+inline uint32_t ReadBe32(const uint8_t* p) noexcept {
+    return (static_cast<uint32_t>(p[0]) << 24) |
+           (static_cast<uint32_t>(p[1]) << 16) |
+           (static_cast<uint32_t>(p[2]) << 8) |
+           static_cast<uint32_t>(p[3]);
+}
+
+} // namespace
+
+void Protocol::EncodeRequestBody(std::vector<uint8_t>& out, const Request& req) {
+    const size_t body_len = kRequestHeaderSize + req.payload.size();
+    out.reserve(out.size() + body_len);
+    AppendBe32(out, req.req_id);
     out.push_back(static_cast<uint8_t>(req.opcode));
-    out.insert(out.end(), req.payload.begin(), req.payload.end());
+    if (!req.payload.empty()) {
+        const size_t old = out.size();
+        out.resize(old + req.payload.size());
+        std::memcpy(out.data() + old, req.payload.data(), req.payload.size());
+    }
+}
+
+void Protocol::EncodeRequestFrame(std::vector<uint8_t>& out, const Request& req) {
+    const uint32_t body_len = static_cast<uint32_t>(kRequestHeaderSize + req.payload.size());
+    out.reserve(out.size() + 4 + body_len);
+    AppendBe32(out, body_len);
+    EncodeRequestBody(out, req);
 }
 
 Result<Request> Protocol::DecodeRequestBody(std::span<const uint8_t> body) {
-    if (body.empty()) {
-        return MakeError(ErrorCode::ProtocolError, "Request payload is empty");
+    if (body.size() < kRequestHeaderSize) {
+        return MAKE_ERROR(ErrorCode::ProtocolError, "Request body too short ({} bytes)", body.size());
     }
-
-    uint8_t raw_opcode = body[0];
-    if (!IsValidOpcode(raw_opcode)) {
-        return MakeError(ErrorCode::UnknownOpcode, "Unknown opcode");
+    const uint32_t req_id = ReadBe32(body.data());
+    const uint8_t op = body[4];
+    if (!IsValidOpcode(op)) {
+        return MAKE_ERROR(ErrorCode::UnknownOpcode, "Unknown opcode 0x{:02x}", op);
     }
-
     Request req;
-    req.opcode = static_cast<Opcode>(raw_opcode);
-    auto payload_span = body.subspan(1);
-    req.payload.assign(payload_span.begin(), payload_span.end());
+    req.req_id = req_id;
+    req.opcode = static_cast<Opcode>(op);
+    req.payload.assign(body.begin() + kRequestHeaderSize, body.end());
     return req;
 }
 
-Result<Request> Protocol::DecodeRequestFrame(std::span<const uint8_t> frame) {
-    if (frame.size() < Framing::HEADER_SIZE) {
-        return MakeError(ErrorCode::ProtocolError, "Truncated request frame header");
+void Protocol::EncodeResponseBody(std::vector<uint8_t>& out, const Response& resp) {
+    const size_t body_len = kResponseHeaderSize + resp.payload.size();
+    out.reserve(out.size() + body_len);
+    AppendBe32(out, resp.req_id);
+    AppendBe16(out, static_cast<uint16_t>(resp.status));
+    AppendBe32(out, resp.exec_us);
+    out.push_back(resp.flags);
+    if (!resp.payload.empty()) {
+        const size_t old = out.size();
+        out.resize(old + resp.payload.size());
+        std::memcpy(out.data() + old, resp.payload.data(), resp.payload.size());
     }
-    auto len_res = Framing::DecodeHeader(std::span<const uint8_t, 4>(frame.data(), 4));
-    if (!len_res) {
-        return std::unexpected(len_res.error());
-    }
-    if (*len_res != frame.size() - Framing::HEADER_SIZE) {
-        return MakeError(ErrorCode::ProtocolError, "Request frame length does not match buffer size");
-    }
-    return DecodeRequestBody(frame.subspan(Framing::HEADER_SIZE));
 }
 
-void Protocol::EncodeResponse(std::vector<uint8_t>& out, const Response& resp) {
-    uint32_t payload_len = static_cast<uint32_t>(RESPONSE_HEADER_SIZE + resp.payload.size());
-    size_t orig_size = out.size();
-    out.resize(orig_size + 4);
-    std::span<uint8_t, 4> hdr(out.data() + orig_size, 4);
-    Framing::EncodeHeader(payload_len, hdr);
-
-    uint16_t status_val = static_cast<uint16_t>(resp.status);
-    out.push_back(static_cast<uint8_t>((status_val >> 8) & 0xFF));
-    out.push_back(static_cast<uint8_t>(status_val & 0xFF));
-
-    for (int i = 7; i >= 0; --i) {
-        out.push_back(static_cast<uint8_t>((resp.exec_us >> (i * 8)) & 0xFF));
-    }
-
-    out.insert(out.end(), resp.payload.begin(), resp.payload.end());
+void Protocol::EncodeResponseFrame(std::vector<uint8_t>& out, const Response& resp) {
+    const uint32_t body_len = static_cast<uint32_t>(kResponseHeaderSize + resp.payload.size());
+    out.reserve(out.size() + 4 + body_len);
+    AppendBe32(out, body_len);
+    EncodeResponseBody(out, resp);
 }
 
 Result<Response> Protocol::DecodeResponseBody(std::span<const uint8_t> body) {
-    if (body.size() < RESPONSE_HEADER_SIZE) {
-        return MakeError(ErrorCode::ProtocolError, "Response buffer smaller than response header size");
+    if (body.size() < kResponseHeaderSize) {
+        return MAKE_ERROR(ErrorCode::ProtocolError, "Response body too short ({} bytes)", body.size());
     }
-
-    uint16_t status_val = (static_cast<uint16_t>(body[0]) << 8) | static_cast<uint16_t>(body[1]);
-    uint64_t exec_us = 0;
-    for (int i = 0; i < 8; ++i) {
-        exec_us = (exec_us << 8) | static_cast<uint64_t>(body[2 + i]);
-    }
-
     Response resp;
-    resp.status = static_cast<ErrorCode>(status_val);
-    resp.exec_us = exec_us;
-    auto payload_span = body.subspan(RESPONSE_HEADER_SIZE);
-    resp.payload.assign(payload_span.begin(), payload_span.end());
+    resp.req_id = ReadBe32(body.data());
+    resp.status = static_cast<ErrorCode>(ReadBe16(body.data() + 4));
+    resp.exec_us = ReadBe32(body.data() + 6);
+    resp.flags = body[10];
+    resp.payload.assign(body.begin() + kResponseHeaderSize, body.end());
     return resp;
 }
 
-Result<Response> Protocol::DecodeResponseFrame(std::span<const uint8_t> frame) {
-    if (frame.size() < Framing::HEADER_SIZE) {
-        return MakeError(ErrorCode::ProtocolError, "Truncated response frame header");
+void Protocol::EncodePushBody(std::vector<uint8_t>& out, const PushFrame& push) {
+    const size_t body_len = kPushHeaderSize + push.payload.size();
+    out.reserve(out.size() + body_len);
+    AppendBe32(out, 0); // req_id == 0 identifies server push
+    out.push_back(static_cast<uint8_t>(push.event_type));
+    const size_t lsn_pos = out.size();
+    out.resize(lsn_pos + 13);
+    std::memcpy(out.data() + lsn_pos, &push.lsn, 8);
+    std::memcpy(out.data() + lsn_pos + 8, &push.table_id, 4);
+    out[lsn_pos + 12] = push.flags;
+    if (!push.payload.empty()) {
+        const size_t old = out.size();
+        out.resize(old + push.payload.size());
+        std::memcpy(out.data() + old, push.payload.data(), push.payload.size());
     }
-    auto len_res = Framing::DecodeHeader(std::span<const uint8_t, 4>(frame.data(), 4));
-    if (!len_res) {
-        return std::unexpected(len_res.error());
+}
+
+void Protocol::EncodePushFrame(std::vector<uint8_t>& out, const PushFrame& push) {
+    const uint32_t body_len = static_cast<uint32_t>(kPushHeaderSize + push.payload.size());
+    out.reserve(out.size() + 4 + body_len);
+    AppendBe32(out, body_len);
+    EncodePushBody(out, push);
+}
+
+Result<PushFrame> Protocol::DecodePushBody(std::span<const uint8_t> body) {
+    if (body.size() < kPushHeaderSize) {
+        return MAKE_ERROR(ErrorCode::ProtocolError, "Push body too short ({} bytes)", body.size());
     }
-    if (*len_res != frame.size() - Framing::HEADER_SIZE) {
-        return MakeError(ErrorCode::ProtocolError, "Response frame length does not match buffer size");
+    if (ReadBe32(body.data()) != 0) {
+        return MAKE_ERROR(ErrorCode::ProtocolError, "Push frame req_id must be 0");
     }
-    return DecodeResponseBody(frame.subspan(Framing::HEADER_SIZE));
+    PushFrame push;
+    push.event_type = static_cast<PushEventType>(body[4]);
+    std::memcpy(&push.lsn, body.data() + 5, 8);
+    std::memcpy(&push.table_id, body.data() + 13, 4);
+    push.flags = body[17];
+    push.payload.assign(body.begin() + kPushHeaderSize, body.end());
+    return push;
+}
+
+bool Protocol::IsPushBody(std::span<const uint8_t> body) noexcept {
+    return body.size() >= 4 && ReadBe32(body.data()) == 0;
 }
 
 } // namespace database

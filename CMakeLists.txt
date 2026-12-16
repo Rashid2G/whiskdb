@@ -1,18 +1,21 @@
 cmake_minimum_required(VERSION 3.25)
-project(whiskdb VERSION 0.1.0 LANGUAGES C CXX)
+project(whiskdb VERSION 0.2.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 if(NOT CMAKE_BUILD_TYPE)
-  set(CMAKE_BUILD_TYPE Debug)
+  set(CMAKE_BUILD_TYPE Release)
 endif()
 
 option(WHISKDB_SANITIZE "Enable ASAN and UBSAN" OFF)
+option(WHISKDB_NATIVE_ARCH "Enable -march=native in Release builds" ON)
+option(WHISKDB_ENABLE_SQL "Build isolated zero-dependency SQL frontend" ON)
 
 # ---------------------------------------------------------------------------
-# Dependencies: check vcpkg/installed prefix first, fallback to FetchContent
+# Dependencies: Asio (header-only), toml++ (header-only), Wasmtime C API
+# (SQLite3 has been completely removed!)
 # ---------------------------------------------------------------------------
 if(EXISTS "${PROJECT_SOURCE_DIR}/vcpkg_installed/x64-linux")
   list(APPEND CMAKE_PREFIX_PATH "${PROJECT_SOURCE_DIR}/vcpkg_installed/x64-linux")
@@ -21,21 +24,7 @@ endif()
 include(FetchContent)
 find_package(Threads REQUIRED)
 
-# SQLite (amalgamation, compiled into a static lib with C compiler)
-find_package(SQLite3 QUIET)
-if(NOT SQLite3_FOUND)
-  FetchContent_Declare(sqlite_amalgamation
-    URL https://www.sqlite.org/2025/sqlite-amalgamation-3500400.zip
-    DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
-  FetchContent_MakeAvailable(sqlite_amalgamation)
-  add_library(sqlite3_static STATIC ${sqlite_amalgamation_SOURCE_DIR}/sqlite3.c)
-  target_include_directories(sqlite3_static PUBLIC ${sqlite_amalgamation_SOURCE_DIR})
-  target_compile_definitions(sqlite3_static PRIVATE SQLITE_THREADSAFE=1 SQLITE_OMIT_LOAD_EXTENSION=1)
-  set_target_properties(sqlite3_static PROPERTIES POSITION_INDEPENDENT_CODE ON)
-  add_library(SQLite::SQLite3 ALIAS sqlite3_static)
-endif()
-
-# standalone Asio (header only)
+# standalone Asio (header-only)
 find_package(asio CONFIG QUIET)
 if(asio_FOUND)
   add_library(asio_headers INTERFACE)
@@ -55,7 +44,7 @@ else()
   target_link_libraries(asio_headers INTERFACE Threads::Threads)
 endif()
 
-# toml++ (header only)
+# toml++ (header-only)
 find_package(tomlplusplus QUIET)
 if(tomlplusplus_FOUND)
   add_library(toml_headers INTERFACE)
@@ -112,13 +101,22 @@ if(WASMTIME_LIBRARY MATCHES "\\.a$")
 endif()
 
 # ---------------------------------------------------------------------------
-# Core library: every src/**/*.cpp
+# Core embeddable library: libwhiskdb (whiskdb_core)
 # ---------------------------------------------------------------------------
 file(GLOB_RECURSE WHISKDB_SOURCES CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/src/*.cpp)
+if(NOT WHISKDB_ENABLE_SQL)
+  list(FILTER WHISKDB_SOURCES EXCLUDE REGEX ".*/src/sql/.*\\.cpp$")
+endif()
 add_library(whiskdb_core STATIC ${WHISKDB_SOURCES})
+if(NOT WHISKDB_ENABLE_SQL)
+  target_compile_definitions(whiskdb_core PUBLIC WHISKDB_DISABLE_SQL)
+endif()
 target_include_directories(whiskdb_core PUBLIC ${CMAKE_SOURCE_DIR}/include)
-target_link_libraries(whiskdb_core PUBLIC asio_headers toml_headers SQLite::SQLite3 wasmtime_lib)
+target_link_libraries(whiskdb_core PUBLIC asio_headers toml_headers wasmtime_lib)
 target_compile_options(whiskdb_core PUBLIC -Wall -Wextra -Wpedantic)
+if(CMAKE_BUILD_TYPE STREQUAL "Release" AND WHISKDB_NATIVE_ARCH)
+  target_compile_options(whiskdb_core PUBLIC -O3 -march=native)
+endif()
 target_compile_definitions(whiskdb_core PRIVATE WHISKDB_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 target_compile_definitions(whiskdb_core PUBLIC WHISKDB_VERSION="${PROJECT_VERSION}")
 
@@ -128,28 +126,25 @@ if(WHISKDB_SANITIZE)
 endif()
 
 # ---------------------------------------------------------------------------
-# Executables (app/*.cpp -> server `whiskdb`, CLI `whisk`)
+# Executables (app/*.cpp -> server `whiskdb`, CLI `whisk`, benchmark `whisk_bench`)
 # ---------------------------------------------------------------------------
+find_program(WHISKDB_WASM_CLANGXX NAMES clang++ PATHS "$ENV{HOME}/.whisk-tools/bin" /usr/bin /usr/local/bin)
+
 file(GLOB WHISKDB_APPS CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/app/*.cpp)
 foreach(app_src ${WHISKDB_APPS})
   get_filename_component(app_name ${app_src} NAME_WE)
   add_executable(${app_name} ${app_src})
   target_link_libraries(${app_name} PRIVATE whiskdb_core)
+  target_compile_definitions(${app_name} PRIVATE WHISKDB_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+  if(WHISKDB_WASM_CLANGXX)
+    target_compile_definitions(${app_name} PRIVATE WHISKDB_WASM_CLANGXX="${WHISKDB_WASM_CLANGXX}")
+  endif()
 endforeach()
 
 # ---------------------------------------------------------------------------
-# Tests (tests/test_*.cpp -> one executable + one ctest entry per file)
+# Tests (tests/test_*.cpp)
 # ---------------------------------------------------------------------------
 enable_testing()
-
-find_program(WHISKDB_WASM_CLANGXX NAMES clang++ PATHS "$ENV{HOME}/.whisk-tools/bin" /usr/bin /usr/local/bin)
-
-if(TARGET whisk_bench)
-  target_compile_definitions(whisk_bench PRIVATE WHISKDB_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
-  if(WHISKDB_WASM_CLANGXX)
-    target_compile_definitions(whisk_bench PRIVATE WHISKDB_WASM_CLANGXX="${WHISKDB_WASM_CLANGXX}")
-  endif()
-endif()
 
 function(add_whisk_test test_name test_src)
   if(NOT TARGET ${test_name})
@@ -170,28 +165,19 @@ function(add_whisk_test test_name test_src)
   endif()
 endfunction()
 
-# Explicitly register core test suites via add_whisk_test
-add_whisk_test(test_config tests/test_config.cpp)
-add_whisk_test(test_wasm_runtime tests/test_wasm_runtime.cpp)
-add_whisk_test(test_guest_sdk tests/test_guest_sdk.cpp)
-add_whisk_test(test_wasm_lifecycle tests/test_wasm_lifecycle.cpp)
-add_whisk_test(test_whisk_transactions tests/test_whisk_transactions.cpp)
-
 file(GLOB WHISKDB_TESTS CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/tests/test_*.cpp)
 foreach(test_src ${WHISKDB_TESTS})
   get_filename_component(test_name ${test_src} NAME_WE)
   add_whisk_test(${test_name} ${test_src})
 endforeach()
 
-# Installation rules for executables and Guest SDK header
 if(TARGET whiskdb AND TARGET whisk)
   install(TARGETS whiskdb whisk RUNTIME DESTINATION bin)
 endif()
 install(FILES include/sdk/whisk_guest.hpp DESTINATION include/whiskdb)
 
-# Convenient custom target to execute tests: `cmake --build <dir> --target run-tests`
 add_custom_target(run-tests
   COMMAND ${CMAKE_CTEST_COMMAND} --output-on-failure
   WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
-  COMMENT "Running WhiskDB test suites via CTest..."
+  COMMENT "Running WhiskDB v2 test suites via CTest..."
 )

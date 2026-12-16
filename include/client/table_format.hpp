@@ -1,29 +1,31 @@
 #ifndef WHISKDB_CLIENT_TABLE_FORMAT_HPP
 #define WHISKDB_CLIENT_TABLE_FORMAT_HPP
 
-#include "common/types.hpp"
-#include "sql/sql_types.hpp"
+#include "store/schema.hpp"
+#include "store/types.hpp"
+
+#ifndef WHISKDB_DISABLE_SQL
+#include "sql/sql_frontend.hpp"
+#endif
 
 #include <string>
-#include <string_view>
 #include <vector>
 
 namespace database {
 
-/// Escapes a string for safe inclusion inside a JSON string literal (without surrounding quotes).
-std::string EscapeJsonString(std::string_view s);
+/// Formats decoded table rows as a clean ASCII table.
+std::string FormatTableRows(const TableSchema& schema, const std::vector<std::vector<Value>>& rows);
 
-/// Formats a QueryResult as an ASCII box-drawing table with header row, cell content,
-/// and timing footer, or as a DML status summary when no columns are present.
-std::string FormatResultTable(const QueryResult& qr);
+/// Formats a single Value as text.
+std::string FormatValue(const Value& v);
 
-/// Formats a QueryResult as a single-line machine-readable JSON object.
-std::string FormatResultJson(const QueryResult& qr);
+#ifndef WHISKDB_DISABLE_SQL
+/// Formats a SqlResult as an aligned ASCII box table, affected-row summary, or message.
+std::string FormatSqlResult(const SqlResult& result);
 
-/// Splits buffered input into complete ';'-terminated statements, respecting single-quoted
-/// strings with '' escapes and ignoring ';' inside them. Complete statements are returned,
-/// leaving the incomplete remainder in buffer.
-std::vector<std::string> SplitStatements(std::string& buffer);
+/// Formats a SqlResult as properly escaped RFC 8259 JSON.
+std::string FormatSqlResultJson(const SqlResult& result);
+#endif
 
 } // namespace database
 

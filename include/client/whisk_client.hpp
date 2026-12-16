@@ -1,14 +1,20 @@
 #ifndef WHISKDB_CLIENT_WHISK_CLIENT_HPP
 #define WHISKDB_CLIENT_WHISK_CLIENT_HPP
 
-#include "common/types.hpp"
+#include "engine.hpp"
 #include "errors.hpp"
+#include "network/protocol.hpp"
 #include "network/tcp_client.hpp"
-#include "network/whisk_codec.hpp"
-#include "sql/sql_types.hpp"
-#include "sql/value_codec.hpp"
+#include "store/schema.hpp"
+#include "store/types.hpp"
+#include "wasm/module_registry.hpp"
 
-#include <filesystem>
+#ifndef WHISKDB_DISABLE_SQL
+#include "sql/sql_frontend.hpp"
+#endif
+
+#include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -16,53 +22,76 @@
 
 namespace database {
 
-struct WhiskPublishResult {
-    std::string module_name;
-    int64_t version = 0;
-    std::string sha256;
-    std::vector<std::string> exported_funcs;
-    uint64_t exec_us = 0;
+struct ScanResult {
+    uint32_t row_count{0};
+    std::vector<uint8_t> packed_wbin;
 };
 
-struct WhiskCallResult {
-    std::string result_json;
-    uint64_t fuel_used = 0;
-    uint64_t exec_us = 0;
+struct SubscribeResult {
+    TableId table_id{kInvalidTableId};
+    lsn_t snapshot_lsn{0};
 };
 
-struct WhiskListResult {
-    std::vector<WhiskModuleSummary> modules;
-    uint64_t exec_us = 0;
-};
-
+/**
+ * @brief High-level WhiskDB v2 binary TCP client.
+ */
 class WhiskClient {
 public:
-    WhiskClient();
-    ~WhiskClient();
+    WhiskClient() = default;
+    ~WhiskClient() = default;
 
-    WhiskClient(const WhiskClient&) = delete;
-    WhiskClient& operator=(const WhiskClient&) = delete;
-    WhiskClient(WhiskClient&&) = delete;
-    WhiskClient& operator=(WhiskClient&&) = delete;
-
-public:
     Result<void> Connect(const std::string& host, uint16_t port);
-    Result<uint64_t> Ping(); /* round-trip microseconds */
-    Result<QueryResult> Query(std::string_view sql, std::span<const Value> params = {}); /* server error status -> Result error with server message; QueryResult.exec_us filled from response */
-    Result<WhiskPublishResult> PublishModule(std::string_view name, std::span<const uint8_t> wasm_bytes);
-    Result<WhiskPublishResult> PublishModuleFromFile(std::string_view name, const std::filesystem::path& wasm_path);
-    Result<WhiskCallResult> CallWhisk(std::string_view module_name, std::string_view func_name, std::string_view args_json = "{}");
-    Result<WhiskListResult> ListModules();
-    Result<WhiskDeleteResponse> DeleteModule(std::string_view name);
-    Result<std::string> GetStats();
-    Result<std::string> Snapshot();
-    Result<std::string> GetLogs(idx_t limit = LogsRequest::DEFAULT_LIMIT);
     void Close();
-    void Disconnect() { Close(); }
     bool IsConnected() const;
+    void SetTimeout(std::chrono::milliseconds timeout);
+    uint32_t LastExecUs() const noexcept { return last_exec_us_; }
+
+    Result<void> Ping();
+    Result<EngineStats> Stats();
+    Result<std::vector<TableSchema>> ListSchema();
+    Result<TableSchema> CreateTable(std::string_view name,
+                                    const std::vector<ColumnDef>& cols,
+                                    const std::vector<IndexDef>& extra_indexes = {});
+    Result<void> DropTable(TableId tid);
+    Result<IndexId> CreateIndex(TableId tid, std::string_view name, ColId col_id, IndexKind kind);
+    Result<void> DropIndex(TableId tid, IndexId iid);
+    Result<TableSchema> AlterTableAddColumn(TableId tid, const ColumnDef& col,
+                                            const Value& default_val = std::monostate{});
+    Result<TableSchema> AlterTableDropColumn(TableId tid, ColId col_id);
+    Result<TableSchema> AlterTableRenameTable(TableId tid, std::string_view new_name);
+    Result<TableSchema> AlterTableRenameColumn(TableId tid, ColId col_id, std::string_view new_name);
+    Result<lsn_t> Snapshot();
+
+#ifndef WHISKDB_DISABLE_SQL
+    Result<SqlResult> ExecuteSql(std::string_view sql);
+#endif
+
+    Result<ScanResult> TableScan(TableId tid);
+    Result<std::optional<std::vector<uint8_t>>> RowGet(TableId tid, uint64_t pk);
+    Result<std::vector<uint8_t>> RowInsert(TableId tid, std::span<const uint8_t> wbin);
+    Result<bool> RowUpdate(TableId tid, IndexId iid, std::span<const uint8_t> wbin);
+    Result<uint32_t> RowDelete(TableId tid, IndexId iid, std::span<const uint8_t> key_wbin);
+    Result<uint32_t> RowsInsertBatch(TableId tid, std::span<const uint8_t> packed_wbin);
+    Result<uint32_t> RowsUpdateBatch(TableId tid, IndexId iid, std::span<const uint8_t> packed_wbin);
+    Result<void> TableClear(TableId tid);
+
+    Result<ModuleInfo> PublishModule(std::string_view name, std::span<const uint8_t> wasm_bytes);
+    Result<std::vector<uint8_t>> CallWhisk(std::string_view module_name,
+                                           std::string_view func_name,
+                                           std::span<const uint8_t> args = {});
+    Result<std::vector<ModuleInfo>> ListModules();
+    Result<void> DeleteModule(std::string_view name);
+    Result<std::vector<FuncMeta>> GetModuleMeta(std::string_view module_name);
+
+    Result<SubscribeResult> Subscribe(TableId tid, bool send_initial_snapshot = true);
+    Result<SubscribeResult> SubscribeByName(std::string_view table_name, bool send_initial_snapshot = true);
+    Result<void> Unsubscribe(TableId tid);
+    Result<PushFrame> ReadPush();
 
 private:
-    TcpClient client_;
+    Result<Response> SendChecked(Opcode op, std::vector<uint8_t> payload = {});
+    TcpClient tcp_;
+    uint32_t last_exec_us_{0};
 };
 
 } // namespace database

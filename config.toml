@@ -3,16 +3,14 @@ host = "0.0.0.0"
 port = 8080
 data_dir = "./data"
 
-# Durability mode: strict | group_commit | relaxed | memory_only
-durability_mode = "group_commit"
-
-# Group commit batching interval in milliseconds
-wal_group_commit_ms = 10
+# Durability mode: strict | relaxed | ephemeral
+durability_mode = "relaxed"
 
 # Snapshot + reset WAL after this many WAL records (0 = never)
 checkpoint_wal_records = 100000
 
 # WebAssembly (WASM) execution limits
-wasm_max_fuel = 100000000
 wasm_max_memory_mb = 64
-
+wasm_max_exec_ms = 5000
+wasm_enable_fuel = false
+wasm_max_fuel = 100000000

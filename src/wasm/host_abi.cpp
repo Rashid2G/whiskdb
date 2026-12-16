@@ -1,504 +1,931 @@
 #include "wasm/host_abi.hpp"
-
 #include "logger.hpp"
-#include "sql/transaction_guard.hpp"
+#include "store/wbin.hpp"
 #include "wasm/wasm_runtime.hpp"
 
 #include <algorithm>
-#include <cctype>
-#include <charconv>
+#include <bit>
 #include <chrono>
-#include <cmath>
 #include <cstring>
-#include <format>
-#include <optional>
-#include <string>
-#include <string_view>
-#include <vector>
+#include <limits>
 
 namespace database {
 
 namespace {
 
-/**
- * @brief Checks if a [ptr, ptr + len) range is within guest linear memory.
- */
-bool CheckBounds(int32_t ptr, int32_t len, size_t mem_size) noexcept {
-    if (ptr < 0 || len < 0) {
+inline bool CheckBounds(WhiskCallContext* ctx, wasmtime_context_t* store_ctx,
+                        int32_t ptr, int32_t len) noexcept {
+    if (ptr < 0 || len < 0) return false;
+    const uint64_t end = static_cast<uint64_t>(ptr) + static_cast<uint64_t>(len);
+    if (end <= ctx->mem_size) [[likely]] {
+        return true;
+    }
+    // Re-query in case guest called memory.grow
+    ctx->RefreshMemory(store_ctx);
+    return end <= ctx->mem_size;
+}
+
+inline WhiskCallContext* GetCtx(wasmtime_caller_t* caller, wasmtime_context_t*& out_store_ctx) noexcept {
+    out_store_ctx = wasmtime_caller_context(caller);
+    return static_cast<WhiskCallContext*>(wasmtime_context_get_data(out_store_ctx));
+}
+
+inline bool IsValidColumnTypeU8(uint8_t v) noexcept {
+    return v >= static_cast<uint8_t>(ColumnType::Bool) && v <= static_cast<uint8_t>(ColumnType::Bytes);
+}
+
+inline bool IsValidIndexKindU8(uint8_t v) noexcept {
+    return v <= static_cast<uint8_t>(IndexKind::BTree);
+}
+
+inline bool AppendRowBounded(const Table& t, RowPointer p, const Datastore& db,
+                             RowIterState& it, size_t max_bytes) {
+    const BlobStore& bs = (t.StateTag() == SquashedOffset::TxState) ? db.TxBlobs() : db.Blobs();
+    const size_t row_sz = t.RowWbinByteSize(p, bs);
+    if (row_sz > max_bytes || it.data.size() > max_bytes - row_sz) {
         return false;
     }
-    // Perform 64-bit addition to prevent int32 overflow wrap-around
-    return (static_cast<uint64_t>(ptr) + static_cast<uint64_t>(len)) <= mem_size;
+    t.ReadRowWbinAppend(p, bs, it.data);
+    it.row_ends.push_back(static_cast<uint32_t>(it.data.size()));
+    return true;
 }
 
-struct MemoryView {
-    uint8_t* data = nullptr;
-    size_t size = 0;
-};
-
-/**
- * @brief Looks up the exported guest linear memory named "memory".
- */
-std::optional<MemoryView> GetCallerMemory(wasmtime_caller_t* caller, wasmtime_context_t* store_ctx) noexcept {
-    // Caller and store context must be non-null
-    D_ASSERT(caller != nullptr);
-    D_ASSERT(store_ctx != nullptr);
-
-    wasmtime_extern_t mem_ext{};
-    if (!wasmtime_caller_export_get(caller, "memory", 6, &mem_ext)) {
-        return std::nullopt;
-    }
-    if (mem_ext.kind != WASMTIME_EXTERN_MEMORY) {
-        return std::nullopt;
-    }
-    uint8_t* data = wasmtime_memory_data(store_ctx, &mem_ext.of.memory);
-    size_t size = wasmtime_memory_data_size(store_ctx, &mem_ext.of.memory);
-    return MemoryView{data, size};
+inline size_t ComputeIterByteBudget(const WhiskCallContext* ctx) noexcept {
+    const size_t used = ctx->TotalIterMaterializedBytes();
+    if (used >= kMaxTotalIterMaterializedBytes) return 0;
+    return std::min(kMaxIterMaterializedBytes, kMaxTotalIterMaterializedBytes - used);
 }
 
-/**
- * @brief Skips whitespace, SQL line comments (-- ...), and block comments (/ * ... * /).
- */
-std::string_view SkipSqlWhitespaceAndComments(std::string_view sql) noexcept {
-    size_t i = 0;
-    while (i < sql.size()) {
-        if (std::isspace(static_cast<unsigned char>(sql[i]))) {
-            ++i;
-            continue;
+// -----------------------------------------------------------------------------
+// Unchecked Host Callbacks (wasmtime_val_raw_t* directly -> zero tagging overhead!)
+// -----------------------------------------------------------------------------
+
+// table_id(name_ptr: i32, name_len: i32) -> i32
+wasm_trap_t* AbiTableId(void*, wasmtime_caller_t* caller, wasmtime_val_raw_t* vals, size_t) {
+    wasmtime_context_t* sctx = nullptr;
+    WhiskCallContext* ctx = GetCtx(caller, sctx);
+    const int32_t ptr = vals[0].i32;
+    const int32_t len = vals[1].i32;
+    if (!ctx || !ctx->db || !CheckBounds(ctx, sctx, ptr, len)) {
+        vals[0].i32 = -static_cast<int32_t>(ErrorCode::WasmMemoryOutOfBounds);
+        return nullptr;
+    }
+    std::string_view name(reinterpret_cast<const char*>(ctx->mem_data + ptr), static_cast<size_t>(len));
+    auto tid = ctx->db->FindTableId(name);
+    vals[0].i32 = tid ? static_cast<int32_t>(*tid) : -static_cast<int32_t>(ErrorCode::TableDoesNotExist);
+    return nullptr;
+}
+
+// index_id(table_id: i32, name_ptr: i32, name_len: i32) -> i32
+wasm_trap_t* AbiIndexId(void*, wasmtime_caller_t* caller, wasmtime_val_raw_t* vals, size_t) {
+    wasmtime_context_t* sctx = nullptr;
+    WhiskCallContext* ctx = GetCtx(caller, sctx);
+    const TableId tid = static_cast<TableId>(vals[0].i32);
+    const int32_t ptr = vals[1].i32;
+    const int32_t len = vals[2].i32;
+    if (!ctx || !ctx->db || !CheckBounds(ctx, sctx, ptr, len)) {
+        vals[0].i32 = -static_cast<int32_t>(ErrorCode::WasmMemoryOutOfBounds);
+        return nullptr;
+    }
+    std::string_view name(reinterpret_cast<const char*>(ctx->mem_data + ptr), static_cast<size_t>(len));
+    auto iid = ctx->db->FindIndexId(tid, name);
+    vals[0].i32 = iid ? static_cast<int32_t>(*iid) : -static_cast<int32_t>(ErrorCode::NotFound);
+    return nullptr;
+}
+
+// create_table(schema_ptr: i32, schema_len: i32) -> i32
+// Payload: WBIN [str name][u16 ncols]([str cname][u8 type][u8 flags])*[u16 nidx]([str iname][u16 col][u8 kind])*
+// Idempotent: if table `name` already exists, returns its existing TableId!
+wasm_trap_t* AbiCreateTable(void*, wasmtime_caller_t* caller, wasmtime_val_raw_t* vals, size_t) {
+    wasmtime_context_t* sctx = nullptr;
+    WhiskCallContext* ctx = GetCtx(caller, sctx);
+    const int32_t ptr = vals[0].i32;
+    const int32_t len = vals[1].i32;
+    if (!ctx || !ctx->db || !CheckBounds(ctx, sctx, ptr, len)) {
+        vals[0].i32 = -static_cast<int32_t>(ErrorCode::WasmMemoryOutOfBounds);
+        return nullptr;
+    }
+
+    WbinReader r(ctx->mem_data + ptr, static_cast<size_t>(len));
+    std::string_view tname;
+    uint16_t col_count = 0;
+    if (!r.ReadStringView(tname) || tname.empty() || !r.ReadU16(col_count) || col_count == 0 || col_count > 256) {
+        ctx->last_error = Error(ErrorCode::InvalidArgument, "Malformed create_table schema payload");
+        vals[0].i32 = -static_cast<int32_t>(ErrorCode::InvalidArgument);
+        return nullptr;
+    }
+
+    std::vector<ColumnDef> cols;
+    cols.reserve(col_count);
+    for (uint16_t i = 0; i < col_count; ++i) {
+        std::string_view cname;
+        uint8_t ctype = 0;
+        uint8_t flags = 0;
+        if (!r.ReadStringView(cname) || cname.empty() || !r.ReadU8(ctype) || !r.ReadU8(flags) ||
+            !IsValidColumnTypeU8(ctype)) {
+            ctx->last_error = Error(ErrorCode::InvalidArgument, "Invalid column definition in create_table");
+            vals[0].i32 = -static_cast<int32_t>(ErrorCode::InvalidArgument);
+            return nullptr;
         }
-        if (i + 1 < sql.size() && sql[i] == '-' && sql[i + 1] == '-') {
-            i += 2;
-            while (i < sql.size() && sql[i] != '\n') {
-                ++i;
-            }
-            continue;
-        }
-        if (i + 1 < sql.size() && sql[i] == '/' && sql[i + 1] == '*') {
-            i += 2;
-            while (i + 1 < sql.size() && !(sql[i] == '*' && sql[i + 1] == '/')) {
-                ++i;
-            }
-            if (i + 1 < sql.size()) {
-                i += 2;
-            } else {
-                i = sql.size();
-            }
-            continue;
-        }
-        break;
-    }
-    return sql.substr(i);
-}
-
-/**
- * @brief Extracts the first uppercase alphanumeric/underscore SQL keyword.
- */
-std::string ExtractFirstKeyword(std::string_view sql) {
-    std::string_view trimmed = SkipSqlWhitespaceAndComments(sql);
-    size_t len = 0;
-    while (len < trimmed.size() &&
-           (std::isalnum(static_cast<unsigned char>(trimmed[len])) || trimmed[len] == '_')) {
-        ++len;
-    }
-    std::string kw;
-    kw.reserve(len);
-    for (size_t i = 0; i < len; ++i) {
-        kw.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(trimmed[i]))));
-    }
-    return kw;
-}
-
-/**
- * @brief Checks if a statement keyword is a forbidden transaction control statement.
- */
-bool IsForbiddenTransactionControl(std::string_view first_keyword) noexcept {
-    return (first_keyword == "BEGIN" ||
-            first_keyword == "COMMIT" ||
-            first_keyword == "END" ||
-            first_keyword == "ROLLBACK" ||
-            first_keyword == "SAVEPOINT" ||
-            first_keyword == "RELEASE");
-}
-
-void AppendJsonEscapedString(std::string& out, std::string_view s) {
-    out.push_back('"');
-    for (char c : s) {
-        switch (c) {
-            case '"': out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\b': out += "\\b"; break;
-            case '\f': out += "\\f"; break;
-            case '\n': out += "\\n"; break;
-            case '\r': out += "\\r"; break;
-            case '\t': out += "\\t"; break;
-            default:
-                if (static_cast<unsigned char>(c) < 0x20) {
-                    out += std::format("\\u{:04x}", static_cast<unsigned char>(c));
-                } else {
-                    out.push_back(c);
-                }
-                break;
-        }
-    }
-    out.push_back('"');
-}
-
-void AppendJsonValue(std::string& out, const Value& val) {
-    std::visit(
-        [&out](const auto& v) {
-            using T = std::decay_t<decltype(v)>;
-            if constexpr (std::is_same_v<T, std::monostate>) {
-                out += "null";
-            } else if constexpr (std::is_same_v<T, int64_t>) {
-                out += std::to_string(v);
-            } else if constexpr (std::is_same_v<T, double>) {
-                if (std::isfinite(v)) {
-                    out += std::format("{}", v);
-                } else {
-                    out += "null";
-                }
-            } else if constexpr (std::is_same_v<T, std::string>) {
-                AppendJsonEscapedString(out, v);
-            } else if constexpr (std::is_same_v<T, Blob>) {
-                out.push_back('"');
-                for (uint8_t b : v) {
-                    out += std::format("{:02x}", b);
-                }
-                out.push_back('"');
-            }
-        },
-        val);
-}
-
-wasm_trap_t* WhiskDbExecCallback(
-    void* /*env*/,
-    wasmtime_caller_t* caller,
-    const wasmtime_val_t* args,
-    size_t /*nargs*/,
-    wasmtime_val_t* results,
-    size_t /*nresults*/
-) {
-    wasmtime_context_t* store_ctx = wasmtime_caller_context(caller);
-    auto* ctx = static_cast<WhiskCallContext*>(wasmtime_context_get_data(store_ctx));
-    results[0].kind = WASMTIME_I64;
-
-    if (ctx == nullptr || ctx->sql == nullptr) {
-        results[0].of.i64 = -static_cast<int64_t>(ErrorCode::Internal);
-        return nullptr;
-    }
-
-    auto mem_opt = GetCallerMemory(caller, store_ctx);
-    if (!mem_opt) {
-        ctx->last_error = Error(ErrorCode::WasmMemoryOutOfBounds, "Memory export 'memory' not found");
-        results[0].of.i64 = -static_cast<int64_t>(ErrorCode::WasmMemoryOutOfBounds);
-        return nullptr;
-    }
-
-    int32_t sql_ptr = args[0].of.i32;
-    int32_t sql_len = args[1].of.i32;
-    int32_t params_ptr = args[2].of.i32;
-    int32_t params_len = args[3].of.i32;
-
-    if (!CheckBounds(sql_ptr, sql_len, mem_opt->size) ||
-        !CheckBounds(params_ptr, params_len, mem_opt->size)) {
-        ctx->last_error = Error(ErrorCode::WasmMemoryOutOfBounds, "Pointer out of guest memory bounds");
-        results[0].of.i64 = -static_cast<int64_t>(ErrorCode::WasmMemoryOutOfBounds);
-        return nullptr;
-    }
-
-    std::string_view sql_sv(reinterpret_cast<const char*>(mem_opt->data + sql_ptr), static_cast<size_t>(sql_len));
-    std::string_view params_sv(reinterpret_cast<const char*>(mem_opt->data + params_ptr), static_cast<size_t>(params_len));
-
-    std::string first_kw = ExtractFirstKeyword(sql_sv);
-    if (IsForbiddenTransactionControl(first_kw)) {
-        ctx->last_error = Error(ErrorCode::InvalidArgument, "Transaction control statements are forbidden in Whisks");
-        results[0].of.i64 = -static_cast<int64_t>(ErrorCode::InvalidArgument);
-        return nullptr;
-    }
-
-    auto params_res = ParseHostAbiParamsJson(params_sv);
-    if (!params_res) {
-        ctx->last_error = params_res.error();
-        results[0].of.i64 = -static_cast<int64_t>(params_res.error().Code());
-        return nullptr;
-    }
-
-    std::vector<Value> params = std::move(*params_res);
-    auto res = ctx->sql->Execute(sql_sv, params);
-    if (!res) {
-        ctx->last_error = res.error();
-        results[0].of.i64 = -static_cast<int64_t>(res.error().Code());
-        return nullptr;
-    }
-
-    if (res->is_mutation) {
-        ctx->last_insert_rowid = res->last_insert_rowid;
-        ctx->mutating_statements.push_back(DecodedStatement{
-            .sql = std::string(sql_sv),
-            .params = std::move(params)
+        cols.push_back(ColumnDef{
+            .name = std::string(cname),
+            .type = static_cast<ColumnType>(ctype),
+            .nullable = (flags & 0x01) != 0,
+            .primary_key = (flags & 0x02) != 0,
+            .auto_inc = (flags & 0x04) != 0,
         });
     }
 
-    results[0].of.i64 = static_cast<int64_t>(res->rows_affected);
-    return nullptr;
-}
-
-wasm_trap_t* WhiskDbQueryCallback(
-    void* /*env*/,
-    wasmtime_caller_t* caller,
-    const wasmtime_val_t* args,
-    size_t /*nargs*/,
-    wasmtime_val_t* results,
-    size_t /*nresults*/
-) {
-    wasmtime_context_t* store_ctx = wasmtime_caller_context(caller);
-    auto* ctx = static_cast<WhiskCallContext*>(wasmtime_context_get_data(store_ctx));
-    results[0].kind = WASMTIME_I32;
-
-    if (ctx == nullptr || ctx->sql == nullptr) {
-        results[0].of.i32 = -static_cast<int32_t>(ErrorCode::Internal);
-        return nullptr;
-    }
-
-    auto mem_opt = GetCallerMemory(caller, store_ctx);
-    if (!mem_opt) {
-        ctx->last_error = Error(ErrorCode::WasmMemoryOutOfBounds, "Memory export 'memory' not found");
-        results[0].of.i32 = -static_cast<int32_t>(ErrorCode::WasmMemoryOutOfBounds);
-        return nullptr;
-    }
-
-    int32_t sql_ptr = args[0].of.i32;
-    int32_t sql_len = args[1].of.i32;
-    int32_t params_ptr = args[2].of.i32;
-    int32_t params_len = args[3].of.i32;
-    int32_t out_ptr = args[4].of.i32;
-    int32_t out_cap = args[5].of.i32;
-
-    if (!CheckBounds(sql_ptr, sql_len, mem_opt->size) ||
-        !CheckBounds(params_ptr, params_len, mem_opt->size) ||
-        !CheckBounds(out_ptr, out_cap, mem_opt->size)) {
-        ctx->last_error = Error(ErrorCode::WasmMemoryOutOfBounds, "Pointer out of guest memory bounds");
-        results[0].of.i32 = -static_cast<int32_t>(ErrorCode::WasmMemoryOutOfBounds);
-        return nullptr;
-    }
-
-    std::string_view sql_sv(reinterpret_cast<const char*>(mem_opt->data + sql_ptr), static_cast<size_t>(sql_len));
-    std::string_view params_sv(reinterpret_cast<const char*>(mem_opt->data + params_ptr), static_cast<size_t>(params_len));
-
-    std::string first_kw = ExtractFirstKeyword(sql_sv);
-    if (IsForbiddenTransactionControl(first_kw)) {
-        ctx->last_error = Error(ErrorCode::InvalidArgument, "Transaction control statements are forbidden in Whisks");
-        results[0].of.i32 = -static_cast<int32_t>(ErrorCode::InvalidArgument);
-        return nullptr;
-    }
-
-    auto params_res = ParseHostAbiParamsJson(params_sv);
-    if (!params_res) {
-        ctx->last_error = params_res.error();
-        results[0].of.i32 = -static_cast<int32_t>(params_res.error().Code());
-        return nullptr;
-    }
-
-    bool need_guard = (first_kw != "SELECT" && first_kw != "EXPLAIN" && first_kw != "PRAGMA");
-    std::optional<TransactionGuard> guard;
-    if (need_guard) {
-        auto guard_res = TransactionGuard::Begin(*ctx->sql);
-        if (!guard_res) {
-            ctx->last_error = guard_res.error();
-            results[0].of.i32 = -static_cast<int32_t>(guard_res.error().Code());
+    std::vector<IndexDef> idxs;
+    if (r.Remaining() >= 2) {
+        uint16_t extra_idx = 0;
+        if (!r.ReadU16(extra_idx) || extra_idx > 64) {
+            ctx->last_error = Error(ErrorCode::InvalidArgument, "Invalid index count in create_table");
+            vals[0].i32 = -static_cast<int32_t>(ErrorCode::InvalidArgument);
             return nullptr;
         }
-        guard = std::move(*guard_res);
+        idxs.reserve(extra_idx);
+        for (uint16_t i = 0; i < extra_idx; ++i) {
+            std::string_view iname;
+            ColId cid = 0;
+            uint8_t ikind = 0;
+            if (!r.ReadStringView(iname) || iname.empty() || !r.ReadU16(cid) || !r.ReadU8(ikind) ||
+                cid >= col_count || !IsValidIndexKindU8(ikind)) {
+                ctx->last_error = Error(ErrorCode::InvalidArgument, "Invalid index definition in create_table");
+                vals[0].i32 = -static_cast<int32_t>(ErrorCode::InvalidArgument);
+                return nullptr;
+            }
+            idxs.push_back(IndexDef{kInvalidIndexId, std::string(iname), cid, static_cast<IndexKind>(ikind)});
+        }
     }
 
-    auto res = ctx->sql->Execute(sql_sv, *params_res);
+    // Idempotent ensure_exists(): return existing TableId if table already exists
+    if (auto existing = ctx->db->FindTableId(tname)) {
+        vals[0].i32 = static_cast<int32_t>(*existing);
+        return nullptr;
+    }
+
+    auto res = ctx->db->CreateTable(std::string(tname), std::move(cols), std::move(idxs));
     if (!res) {
-        if (guard) {
-            (void)guard->Rollback();
-        }
         ctx->last_error = res.error();
-        results[0].of.i32 = -static_cast<int32_t>(res.error().Code());
+        vals[0].i32 = -static_cast<int32_t>(res.error().Code());
+        return nullptr;
+    }
+    vals[0].i32 = static_cast<int32_t>(*res);
+    return nullptr;
+}
+
+// create_index(table_id: i32, name_ptr: i32, name_len: i32, col_id: i32, kind: i32) -> i32
+// Idempotent: if index with `name` already exists on `table_id`, returns its existing IndexId!
+wasm_trap_t* AbiCreateIndex(void*, wasmtime_caller_t* caller, wasmtime_val_raw_t* vals, size_t) {
+    wasmtime_context_t* sctx = nullptr;
+    WhiskCallContext* ctx = GetCtx(caller, sctx);
+    const TableId tid = static_cast<TableId>(vals[0].i32);
+    const int32_t ptr = vals[1].i32;
+    const int32_t len = vals[2].i32;
+    const int32_t col_id_i32 = vals[3].i32;
+    const int32_t kind_i32 = vals[4].i32;
+    if (!ctx || !ctx->db || !CheckBounds(ctx, sctx, ptr, len)) {
+        vals[0].i32 = -static_cast<int32_t>(ErrorCode::WasmMemoryOutOfBounds);
+        return nullptr;
+    }
+    std::string_view name(reinterpret_cast<const char*>(ctx->mem_data + ptr), static_cast<size_t>(len));
+    if (name.empty() || col_id_i32 < 0 || col_id_i32 > std::numeric_limits<ColId>::max() ||
+        kind_i32 < 0 || !IsValidIndexKindU8(static_cast<uint8_t>(kind_i32))) {
+        ctx->last_error = Error(ErrorCode::InvalidArgument, "Invalid arguments to create_index");
+        vals[0].i32 = -static_cast<int32_t>(ErrorCode::InvalidArgument);
+        return nullptr;
+    }
+    if (!ctx->db->GetTable(tid)) {
+        vals[0].i32 = -static_cast<int32_t>(ErrorCode::TableDoesNotExist);
+        return nullptr;
+    }
+    if (auto existing = ctx->db->FindIndexId(tid, name)) {
+        vals[0].i32 = static_cast<int32_t>(*existing);
+        return nullptr;
+    }
+    auto res = ctx->db->CreateIndex(tid, std::string(name),
+                                    static_cast<ColId>(col_id_i32),
+                                    static_cast<IndexKind>(kind_i32));
+    if (!res) {
+        ctx->last_error = res.error();
+        vals[0].i32 = -static_cast<int32_t>(res.error().Code());
+        return nullptr;
+    }
+    vals[0].i32 = static_cast<int32_t>(*res);
+    return nullptr;
+}
+
+// table_count(table_id: i32) -> i64
+wasm_trap_t* AbiTableCount(void*, wasmtime_caller_t* caller, wasmtime_val_raw_t* vals, size_t) {
+    wasmtime_context_t* sctx = nullptr;
+    WhiskCallContext* ctx = GetCtx(caller, sctx);
+    if (!ctx || !ctx->db) {
+        vals[0].i64 = -1;
+        return nullptr;
+    }
+    vals[0].i64 = static_cast<int64_t>(ctx->db->TableRowCount(static_cast<TableId>(vals[0].i32)));
+    return nullptr;
+}
+
+// row_get_pk(table_id: i32, pk_u64: i64, dst_ptr: i32, dst_cap: i32) -> i32
+wasm_trap_t* AbiRowGetPk(void*, wasmtime_caller_t* caller, wasmtime_val_raw_t* vals, size_t) {
+    wasmtime_context_t* sctx = nullptr;
+    WhiskCallContext* ctx = GetCtx(caller, sctx);
+    const TableId tid = static_cast<TableId>(vals[0].i32);
+    const uint64_t pk = static_cast<uint64_t>(vals[1].i64);
+    const int32_t dst_ptr = vals[2].i32;
+    const int32_t dst_cap = vals[3].i32;
+    if (!ctx || !ctx->db || !CheckBounds(ctx, sctx, dst_ptr, dst_cap)) {
+        vals[0].i32 = -static_cast<int32_t>(ErrorCode::WasmMemoryOutOfBounds);
+        return nullptr;
+    }
+    const size_t n = ctx->db->GetRowByPkU64(tid, pk, ctx->mem_data + dst_ptr, static_cast<size_t>(dst_cap));
+    vals[0].i32 = static_cast<int32_t>(n);
+    return nullptr;
+}
+
+// table_scan_into(table_id: i32, dst_ptr: i32, dst_cap: i32) -> i32
+// Zero-copy 1-call scan straight from 64 KiB page into guest RAM! Returns bytes written, or -1 to fall back.
+wasm_trap_t* AbiTableScanInto(void*, wasmtime_caller_t* caller, wasmtime_val_raw_t* vals, size_t) {
+    wasmtime_context_t* sctx = nullptr;
+    WhiskCallContext* ctx = GetCtx(caller, sctx);
+    const TableId tid = static_cast<TableId>(vals[0].i32);
+    const int32_t dst_ptr = vals[1].i32;
+    const int32_t dst_cap = vals[2].i32;
+    if (!ctx || !ctx->db || !CheckBounds(ctx, sctx, dst_ptr, dst_cap)) {
+        vals[0].i32 = -static_cast<int32_t>(ErrorCode::WasmMemoryOutOfBounds);
+        return nullptr;
+    }
+    const int64_t n = ctx->db->ScanTableDirectInto(tid, ctx->mem_data + dst_ptr, static_cast<size_t>(dst_cap));
+    vals[0].i32 = static_cast<int32_t>(n);
+    return nullptr;
+}
+
+// table_scan(table_id: i32) -> i32 (iter_id)
+wasm_trap_t* AbiTableScan(void*, wasmtime_caller_t* caller, wasmtime_val_raw_t* vals, size_t) {
+    wasmtime_context_t* sctx = nullptr;
+    WhiskCallContext* ctx = GetCtx(caller, sctx);
+    const TableId tid = static_cast<TableId>(vals[0].i32);
+    if (!ctx || !ctx->db) {
+        vals[0].i32 = -static_cast<int32_t>(ErrorCode::Internal);
+        return nullptr;
+    }
+    const Table* tbl = ctx->db->GetTable(tid);
+    if (!tbl) {
+        vals[0].i32 = -static_cast<int32_t>(ErrorCode::TableDoesNotExist);
+        return nullptr;
+    }
+    const int32_t handle = ctx->AllocIterator();
+    if (handle < 0) {
+        ctx->last_error = Error(ErrorCode::OutOfMemory, "Maximum open iterators (64) exceeded");
+        vals[0].i32 = -static_cast<int32_t>(ErrorCode::OutOfMemory);
+        return nullptr;
+    }
+    RowIterState* it = ctx->GetIterator(handle);
+
+    // Zero-allocation lazy page streaming whenever this table has no uncommitted overlay writes
+    if (!ctx->db->HasUncommittedOverlayWrites(tid)) {
+        it->kind = RowIterState::Kind::LazyTableScan;
+        it->tid = tid;
+        vals[0].i32 = handle;
         return nullptr;
     }
 
-    if (res->is_mutation) {
-        if (guard) {
-            (void)guard->Rollback();
+    // Inside an active transaction: materialize visible view (committed - deletes + tx inserts)
+    // with strict host RAM cap and per-row boundaries so varlen rows are never split across chunks.
+    it->kind = RowIterState::Kind::Materialized;
+    const size_t budget = ComputeIterByteBudget(ctx);
+    bool limit_exceeded = false;
+    auto res = ctx->db->ScanTable(tid, [&](const Table& t, RowPointer p) {
+        if (!AppendRowBounded(t, p, *ctx->db, *it, budget)) {
+            limit_exceeded = true;
+            return false;
         }
-        ctx->last_error = Error(ErrorCode::InvalidArgument, "Mutating statement cannot be executed via whisk_db_query");
-        results[0].of.i32 = -static_cast<int32_t>(ErrorCode::InvalidArgument);
+        return true;
+    });
+    if (limit_exceeded) {
+        ctx->last_error = Error(ErrorCode::OutOfMemory, "Table scan exceeded iterator memory limit");
+        it->Reset();
+        vals[0].i32 = -static_cast<int32_t>(ErrorCode::OutOfMemory);
         return nullptr;
     }
-
-    if (guard) {
-        (void)guard->Commit();
-    }
-
-    std::string json = SerializeQueryResultToJson(*res);
-    if (json.size() > static_cast<size_t>(out_cap)) {
-        ctx->last_error = Error(ErrorCode::OutOfMemory, "Output buffer capacity too small for query result JSON");
-        results[0].of.i32 = -static_cast<int32_t>(ErrorCode::OutOfMemory);
+    if (!res) {
+        ctx->last_error = res.error();
+        it->Reset();
+        vals[0].i32 = -static_cast<int32_t>(res.error().Code());
         return nullptr;
     }
-
-    if (!json.empty()) {
-        std::memcpy(mem_opt->data + out_ptr, json.data(), json.size());
-    }
-
-    results[0].of.i32 = static_cast<int32_t>(json.size());
+    vals[0].i32 = handle;
     return nullptr;
 }
 
-wasm_trap_t* WhiskLogCallback(
-    void* /*env*/,
-    wasmtime_caller_t* caller,
-    const wasmtime_val_t* args,
-    size_t /*nargs*/,
-    wasmtime_val_t* /*results*/,
-    size_t /*nresults*/
-) {
-    wasmtime_context_t* store_ctx = wasmtime_caller_context(caller);
-    auto* ctx = static_cast<WhiskCallContext*>(wasmtime_context_get_data(store_ctx));
-
-    if (ctx == nullptr) {
+// index_scan_point(table_id: i32, index_id: i32, key_ptr: i32, key_len: i32) -> i32 (iter_id)
+wasm_trap_t* AbiIndexScanPoint(void*, wasmtime_caller_t* caller, wasmtime_val_raw_t* vals, size_t) {
+    wasmtime_context_t* sctx = nullptr;
+    WhiskCallContext* ctx = GetCtx(caller, sctx);
+    const TableId tid = static_cast<TableId>(vals[0].i32);
+    const IndexId iid = static_cast<IndexId>(vals[1].i32);
+    const int32_t kptr = vals[2].i32;
+    const int32_t klen = vals[3].i32;
+    if (!ctx || !ctx->db || !CheckBounds(ctx, sctx, kptr, klen)) {
+        vals[0].i32 = -static_cast<int32_t>(ErrorCode::WasmMemoryOutOfBounds);
         return nullptr;
     }
-
-    auto mem_opt = GetCallerMemory(caller, store_ctx);
-    if (!mem_opt) {
-        ctx->last_error = Error(ErrorCode::WasmMemoryOutOfBounds, "Memory export 'memory' not found");
+    const Table* tbl = ctx->db->GetTable(tid);
+    if (!tbl) {
+        vals[0].i32 = -static_cast<int32_t>(ErrorCode::TableDoesNotExist);
         return nullptr;
     }
-
-    int32_t level = args[0].of.i32;
-    int32_t msg_ptr = args[1].of.i32;
-    int32_t msg_len = args[2].of.i32;
-
-    if (!CheckBounds(msg_ptr, msg_len, mem_opt->size)) {
-        ctx->last_error = Error(ErrorCode::WasmMemoryOutOfBounds, "Pointer out of guest memory bounds");
+    const TypedIndex* idx = tbl->GetIndexById(iid);
+    if (!idx) {
+        vals[0].i32 = -static_cast<int32_t>(ErrorCode::NotFound);
         return nullptr;
     }
-
-    std::string_view msg_sv(reinterpret_cast<const char*>(mem_opt->data + msg_ptr), static_cast<size_t>(msg_len));
-
-    switch (level) {
-        case 0:
-            LOG_TRACE("[whisk:{}] {}", ctx->module_name, msg_sv);
-            break;
-        case 1:
-            LOG_DEBUG("[whisk:{}] {}", ctx->module_name, msg_sv);
-            break;
-        case 2:
-            LOG_INFO("[whisk:{}] {}", ctx->module_name, msg_sv);
-            break;
-        case 3:
-            LOG_WARN("[whisk:{}] {}", ctx->module_name, msg_sv);
-            break;
-        case 4:
-            LOG_ERROR("[whisk:{}] {}", ctx->module_name, msg_sv);
-            break;
-        default:
-            LOG_INFO("[whisk:{}] {}", ctx->module_name, msg_sv);
-            break;
+    auto key_res = DecodeWbinKey(idx->ColType(),
+                                 std::span<const uint8_t>(ctx->mem_data + kptr, static_cast<size_t>(klen)));
+    if (!key_res) {
+        ctx->last_error = key_res.error();
+        vals[0].i32 = -static_cast<int32_t>(key_res.error().Code());
+        return nullptr;
     }
-
+    const int32_t handle = ctx->AllocIterator();
+    if (handle < 0) {
+        ctx->last_error = Error(ErrorCode::OutOfMemory, "Maximum open iterators (64) exceeded");
+        vals[0].i32 = -static_cast<int32_t>(ErrorCode::OutOfMemory);
+        return nullptr;
+    }
+    RowIterState* it = ctx->GetIterator(handle);
+    it->kind = RowIterState::Kind::Materialized;
+    const size_t budget = ComputeIterByteBudget(ctx);
+    bool limit_exceeded = false;
+    auto res = ctx->db->ScanIndexPoint(tid, iid, *key_res, [&](const Table& t, RowPointer p) {
+        if (!AppendRowBounded(t, p, *ctx->db, *it, budget)) {
+            limit_exceeded = true;
+            return false;
+        }
+        return true;
+    });
+    if (limit_exceeded) {
+        ctx->last_error = Error(ErrorCode::OutOfMemory, "Index scan exceeded 16 MiB iterator memory limit");
+        it->Reset();
+        vals[0].i32 = -static_cast<int32_t>(ErrorCode::OutOfMemory);
+        return nullptr;
+    }
+    if (!res) {
+        ctx->last_error = res.error();
+        it->Reset();
+        vals[0].i32 = -static_cast<int32_t>(res.error().Code());
+        return nullptr;
+    }
+    vals[0].i32 = handle;
     return nullptr;
 }
 
-wasm_trap_t* WhiskNowMsCallback(
-    void* /*env*/,
-    wasmtime_caller_t* /*caller*/,
-    const wasmtime_val_t* /*args*/,
-    size_t /*nargs*/,
-    wasmtime_val_t* results,
-    size_t /*nresults*/
-) {
-    results[0].kind = WASMTIME_I64;
-    const auto now_ms = std::chrono::time_point_cast<std::chrono::milliseconds>(
-        std::chrono::system_clock::now());
-    results[0].of.i64 = now_ms.time_since_epoch().count();
+// index_scan_range(table_id: i32, index_id: i32, lo_ptr: i32, lo_len: i32, hi_ptr: i32, hi_len: i32, flags: i32) -> i32
+wasm_trap_t* AbiIndexScanRange(void*, wasmtime_caller_t* caller, wasmtime_val_raw_t* vals, size_t) {
+    wasmtime_context_t* sctx = nullptr;
+    WhiskCallContext* ctx = GetCtx(caller, sctx);
+    const TableId tid = static_cast<TableId>(vals[0].i32);
+    const IndexId iid = static_cast<IndexId>(vals[1].i32);
+    const int32_t lo_ptr = vals[2].i32;
+    const int32_t lo_len = vals[3].i32;
+    const int32_t hi_ptr = vals[4].i32;
+    const int32_t hi_len = vals[5].i32;
+    const int32_t flags  = vals[6].i32;
+    if (!ctx || !ctx->db) {
+        vals[0].i32 = -static_cast<int32_t>(ErrorCode::Internal);
+        return nullptr;
+    }
+    const Table* tbl = ctx->db->GetTable(tid);
+    if (!tbl) {
+        vals[0].i32 = -static_cast<int32_t>(ErrorCode::TableDoesNotExist);
+        return nullptr;
+    }
+    const TypedIndex* idx = tbl->GetIndexById(iid);
+    if (!idx) {
+        vals[0].i32 = -static_cast<int32_t>(ErrorCode::NotFound);
+        return nullptr;
+    }
+
+    const bool has_lo = (flags & 0x01) != 0;
+    const bool lo_inc = (flags & 0x02) != 0;
+    const bool has_hi = (flags & 0x04) != 0;
+    const bool hi_inc = (flags & 0x08) != 0;
+
+    if (has_lo && !CheckBounds(ctx, sctx, lo_ptr, lo_len)) {
+        vals[0].i32 = -static_cast<int32_t>(ErrorCode::WasmMemoryOutOfBounds);
+        return nullptr;
+    }
+    if (has_hi && !CheckBounds(ctx, sctx, hi_ptr, hi_len)) {
+        vals[0].i32 = -static_cast<int32_t>(ErrorCode::WasmMemoryOutOfBounds);
+        return nullptr;
+    }
+
+    std::optional<KeyView> lo_key;
+    std::optional<KeyView> hi_key;
+    if (has_lo) {
+        auto kr = DecodeWbinKey(idx->ColType(),
+                                std::span<const uint8_t>(ctx->mem_data + lo_ptr, static_cast<size_t>(lo_len)));
+        if (!kr) {
+            ctx->last_error = kr.error();
+            vals[0].i32 = -static_cast<int32_t>(kr.error().Code());
+            return nullptr;
+        }
+        lo_key = *kr;
+    }
+    if (has_hi) {
+        auto kr = DecodeWbinKey(idx->ColType(),
+                                std::span<const uint8_t>(ctx->mem_data + hi_ptr, static_cast<size_t>(hi_len)));
+        if (!kr) {
+            ctx->last_error = kr.error();
+            vals[0].i32 = -static_cast<int32_t>(kr.error().Code());
+            return nullptr;
+        }
+        hi_key = *kr;
+    }
+
+    const int32_t handle = ctx->AllocIterator();
+    if (handle < 0) {
+        ctx->last_error = Error(ErrorCode::OutOfMemory, "Maximum open iterators (64) exceeded");
+        vals[0].i32 = -static_cast<int32_t>(ErrorCode::OutOfMemory);
+        return nullptr;
+    }
+    RowIterState* it = ctx->GetIterator(handle);
+    it->kind = RowIterState::Kind::Materialized;
+    const size_t budget = ComputeIterByteBudget(ctx);
+    bool limit_exceeded = false;
+    auto res = ctx->db->ScanIndexRange(
+        tid, iid, lo_key ? &*lo_key : nullptr, lo_inc, hi_key ? &*hi_key : nullptr, hi_inc,
+        [&](const Table& t, RowPointer p) {
+            if (!AppendRowBounded(t, p, *ctx->db, *it, budget)) {
+                limit_exceeded = true;
+                return false;
+            }
+            return true;
+        });
+    if (limit_exceeded) {
+        ctx->last_error = Error(ErrorCode::OutOfMemory, "Index range scan exceeded 16 MiB iterator memory limit");
+        it->Reset();
+        vals[0].i32 = -static_cast<int32_t>(ErrorCode::OutOfMemory);
+        return nullptr;
+    }
+    if (!res) {
+        ctx->last_error = res.error();
+        it->Reset();
+        vals[0].i32 = -static_cast<int32_t>(res.error().Code());
+        return nullptr;
+    }
+    vals[0].i32 = handle;
     return nullptr;
 }
 
-wasm_trap_t* WhiskLastInsertRowIdCallback(
-    void* /*env*/,
-    wasmtime_caller_t* caller,
-    const wasmtime_val_t* /*args*/,
-    size_t /*nargs*/,
-    wasmtime_val_t* results,
-    size_t /*nresults*/
-) {
-    wasmtime_context_t* store_ctx = wasmtime_caller_context(caller);
-    auto* ctx = static_cast<WhiskCallContext*>(wasmtime_context_get_data(store_ctx));
-    results[0].kind = WASMTIME_I64;
-    results[0].of.i64 = (ctx != nullptr) ? ctx->last_insert_rowid : 0;
-    return nullptr;
-}
-
-wasm_trap_t* WhiskLastErrorCallback(
-    void* /*env*/,
-    wasmtime_caller_t* caller,
-    const wasmtime_val_t* args,
-    size_t /*nargs*/,
-    wasmtime_val_t* results,
-    size_t /*nresults*/
-) {
-    wasmtime_context_t* store_ctx = wasmtime_caller_context(caller);
-    auto* ctx = static_cast<WhiskCallContext*>(wasmtime_context_get_data(store_ctx));
-    results[0].kind = WASMTIME_I32;
-
-    if (ctx == nullptr) {
-        results[0].of.i32 = -static_cast<int32_t>(ErrorCode::Internal);
+// iter_advance(iter_id: i32, dst_ptr: i32, dst_cap: i32) -> i32
+// Returns complete WBIN rows bytes_copied (with kIterEofBit set if exhausted & auto-closed!).
+wasm_trap_t* AbiIterAdvance(void*, wasmtime_caller_t* caller, wasmtime_val_raw_t* vals, size_t) {
+    wasmtime_context_t* sctx = nullptr;
+    WhiskCallContext* ctx = GetCtx(caller, sctx);
+    const int32_t handle = vals[0].i32;
+    const int32_t dst_ptr = vals[1].i32;
+    const int32_t dst_cap = vals[2].i32;
+    if (!ctx || !CheckBounds(ctx, sctx, dst_ptr, dst_cap)) {
+        vals[0].i32 = -static_cast<int32_t>(ErrorCode::WasmMemoryOutOfBounds);
+        return nullptr;
+    }
+    RowIterState* it = ctx->GetIterator(handle);
+    if (!it) {
+        vals[0].i32 = kIterEofBit;
         return nullptr;
     }
 
-    auto mem_opt = GetCallerMemory(caller, store_ctx);
-    if (!mem_opt) {
-        results[0].of.i32 = -static_cast<int32_t>(ErrorCode::WasmMemoryOutOfBounds);
+    const size_t effective_cap = std::min<size_t>(
+        static_cast<size_t>(dst_cap), static_cast<size_t>(kIterLenMask));
+
+    // Lazy streaming table scan: copies complete WBIN rows directly from pages into guest RAM
+    if (it->kind == RowIterState::Kind::LazyTableScan) {
+        const Table* tbl = ctx->db ? ctx->db->GetTable(it->tid) : nullptr;
+        if (!tbl) {
+            it->Reset();
+            vals[0].i32 = kIterEofBit;
+            return nullptr;
+        }
+        const auto& pages = tbl->Pages();
+        const BlobStore& bs = ctx->db->Blobs();
+        const auto& sch = tbl->Schema();
+        const uint16_t stride = sch.fixed_row_size;
+        const bool fast_fixed = sch.static_layout.has_value() &&
+                                sch.static_layout->is_identity &&
+                                stride == sch.static_layout->wbin_size;
+        uint8_t* dst = ctx->mem_data + dst_ptr;
+        size_t written = 0;
+
+        while (it->page_idx < pages.size()) {
+            const Page* p = pages[it->page_idx].get();
+            if (!p || p->IsEmpty() || stride == 0) {
+                ++it->page_idx;
+                it->word_idx = 0;
+                it->word_loaded = false;
+                it->remaining_bits = 0;
+                continue;
+            }
+            while (it->word_idx < p->present_bits.size()) {
+                if (!it->word_loaded) {
+                    it->remaining_bits = p->present_bits[it->word_idx];
+                    it->word_loaded = true;
+                }
+                while (it->remaining_bits != 0) {
+                    const unsigned bit = static_cast<unsigned>(std::countr_zero(it->remaining_bits));
+                    const PageOffset off = static_cast<PageOffset>((it->word_idx * 64 + bit) * stride);
+                    if (!p->IsSlotPresent(off)) {
+                        it->remaining_bits &= (it->remaining_bits - 1);
+                        continue;
+                    }
+                    if (fast_fixed) {
+                        if (written + stride > effective_cap) {
+                            if (written == 0) {
+                                ctx->last_error = Error(ErrorCode::InvalidArgument,
+                                                        "Row exceeds iterator destination buffer capacity");
+                                vals[0].i32 = -static_cast<int32_t>(ErrorCode::InvalidArgument);
+                                return nullptr;
+                            }
+                            vals[0].i32 = static_cast<int32_t>(written);
+                            return nullptr;
+                        }
+                        std::memcpy(dst + written, p->data.data() + off, stride);
+                        written += stride;
+                    } else {
+                        const RowPointer rptr = RowPointer::Make(
+                            SquashedOffset::CommittedState, static_cast<PageIndex>(it->page_idx), off);
+                        const size_t row_sz = tbl->RowWbinByteSize(rptr, bs);
+                        if (written + row_sz > effective_cap) {
+                            if (written == 0) {
+                                ctx->last_error = Error(ErrorCode::InvalidArgument,
+                                                        "Row exceeds iterator destination buffer capacity");
+                                vals[0].i32 = -static_cast<int32_t>(ErrorCode::InvalidArgument);
+                                return nullptr;
+                            }
+                            // Keep current bit set so the next iter_advance resumes at this exact row
+                            vals[0].i32 = static_cast<int32_t>(written);
+                            return nullptr;
+                        }
+                        const size_t copied = tbl->ReadRowWbinInto(rptr, bs, dst + written, effective_cap - written);
+                        written += copied;
+                    }
+                    it->remaining_bits &= (it->remaining_bits - 1);
+                }
+                ++it->word_idx;
+                it->word_loaded = false;
+            }
+            ++it->page_idx;
+            it->word_idx = 0;
+            it->word_loaded = false;
+            it->remaining_bits = 0;
+        }
+
+        it->Reset();
+        vals[0].i32 = static_cast<int32_t>(written) | kIterEofBit;
         return nullptr;
     }
 
-    const int32_t out_ptr = args[0].of.i32;
-    const int32_t out_cap = args[1].of.i32;
-    if (!CheckBounds(out_ptr, out_cap, mem_opt->size)) {
-        results[0].of.i32 = -static_cast<int32_t>(ErrorCode::WasmMemoryOutOfBounds);
+    // Materialized iterator: always copy on exact WBIN row boundaries using row_ends
+    if (it->row_idx >= it->row_ends.size()) {
+        it->Reset();
+        vals[0].i32 = kIterEofBit;
         return nullptr;
     }
 
-    if (!ctx->last_error.has_value()) {
-        results[0].of.i32 = 0;
+    const size_t first_len = static_cast<size_t>(it->row_ends[it->row_idx]) - it->read_pos;
+    if (first_len > effective_cap) {
+        ctx->last_error = Error(ErrorCode::InvalidArgument,
+                                "Row exceeds iterator destination buffer capacity");
+        vals[0].i32 = -static_cast<int32_t>(ErrorCode::InvalidArgument);
         return nullptr;
     }
 
-    const std::string& msg = ctx->last_error->Message();
-    const size_t n = std::min(msg.size(), static_cast<size_t>(out_cap));
+    const uint32_t max_end = static_cast<uint32_t>(
+        std::min<uint64_t>(static_cast<uint64_t>(it->read_pos) + effective_cap,
+                           static_cast<uint64_t>(it->data.size())));
+    auto begin_it = it->row_ends.begin() + static_cast<ptrdiff_t>(it->row_idx);
+    auto upper = std::upper_bound(begin_it, it->row_ends.end(), max_end);
+    const size_t next_row_idx = static_cast<size_t>(upper - it->row_ends.begin());
+    const size_t end_off = it->row_ends[next_row_idx - 1];
+    const size_t n = end_off - it->read_pos;
     if (n > 0) {
-        std::memcpy(mem_opt->data + out_ptr, msg.data(), n);
+        std::memcpy(ctx->mem_data + dst_ptr, it->data.data() + it->read_pos, n);
     }
-    results[0].of.i32 = static_cast<int32_t>(n);
+    it->read_pos = end_off;
+    it->row_idx = next_row_idx;
+    if (it->row_idx >= it->row_ends.size()) {
+        it->Reset(); // Auto-close on EOF!
+        vals[0].i32 = static_cast<int32_t>(n) | kIterEofBit;
+    } else {
+        vals[0].i32 = static_cast<int32_t>(n);
+    }
     return nullptr;
 }
 
-Result<void> DefineHostFunc(wasmtime_linker_t* linker, std::string_view name,
-                            std::vector<wasm_valtype_t*> params,
-                            std::vector<wasm_valtype_t*> results,
-                            wasmtime_func_callback_t cb) {
-    wasm_valtype_vec_t p_vec{};
-    if (params.empty()) {
-        wasm_valtype_vec_new_empty(&p_vec);
-    } else {
-        wasm_valtype_vec_new(&p_vec, params.size(), params.data());
+// iter_close(iter_id: i32) -> void
+wasm_trap_t* AbiIterClose(void*, wasmtime_caller_t* caller, wasmtime_val_raw_t* vals, size_t) {
+    wasmtime_context_t* sctx = nullptr;
+    WhiskCallContext* ctx = GetCtx(caller, sctx);
+    if (ctx) {
+        if (RowIterState* it = ctx->GetIterator(vals[0].i32)) {
+            it->Reset();
+        }
+    }
+    return nullptr;
+}
+
+// row_insert(table_id: i32, row_ptr: i32, row_len: i32) -> i32
+wasm_trap_t* AbiRowInsert(void*, wasmtime_caller_t* caller, wasmtime_val_raw_t* vals, size_t) {
+    wasmtime_context_t* sctx = nullptr;
+    WhiskCallContext* ctx = GetCtx(caller, sctx);
+    const TableId tid = static_cast<TableId>(vals[0].i32);
+    const int32_t ptr = vals[1].i32;
+    const int32_t len = vals[2].i32;
+    if (!ctx || !ctx->db || !CheckBounds(ctx, sctx, ptr, len)) {
+        vals[0].i32 = -static_cast<int32_t>(ErrorCode::WasmMemoryOutOfBounds);
+        return nullptr;
+    }
+    auto res = ctx->db->InsertRowMut(tid, std::span<uint8_t>(ctx->mem_data + ptr, static_cast<size_t>(len)));
+    if (!res) {
+        ctx->last_error = res.error();
+        vals[0].i32 = -static_cast<int32_t>(res.error().Code());
+        return nullptr;
+    }
+    vals[0].i32 = 0;
+    return nullptr;
+}
+
+// rows_insert_batch(table_id: i32, buf_ptr: i32, buf_len: i32) -> i32
+wasm_trap_t* AbiRowsInsertBatch(void*, wasmtime_caller_t* caller, wasmtime_val_raw_t* vals, size_t) {
+    wasmtime_context_t* sctx = nullptr;
+    WhiskCallContext* ctx = GetCtx(caller, sctx);
+    const TableId tid = static_cast<TableId>(vals[0].i32);
+    const int32_t ptr = vals[1].i32;
+    const int32_t len = vals[2].i32;
+    if (!ctx || !ctx->db || !CheckBounds(ctx, sctx, ptr, len)) {
+        vals[0].i32 = -static_cast<int32_t>(ErrorCode::WasmMemoryOutOfBounds);
+        return nullptr;
+    }
+    auto res = ctx->db->InsertBatch(tid, std::span<const uint8_t>(ctx->mem_data + ptr, static_cast<size_t>(len)));
+    if (!res) {
+        ctx->last_error = res.error();
+        vals[0].i32 = -static_cast<int32_t>(res.error().Code());
+        return nullptr;
+    }
+    vals[0].i32 = static_cast<int32_t>(*res);
+    return nullptr;
+}
+
+// row_update_by_index(table_id: i32, index_id: i32, row_ptr: i32, row_len: i32) -> i32
+wasm_trap_t* AbiRowUpdateByIndex(void*, wasmtime_caller_t* caller, wasmtime_val_raw_t* vals, size_t) {
+    wasmtime_context_t* sctx = nullptr;
+    WhiskCallContext* ctx = GetCtx(caller, sctx);
+    const TableId tid = static_cast<TableId>(vals[0].i32);
+    const IndexId iid = static_cast<IndexId>(vals[1].i32);
+    const int32_t ptr = vals[2].i32;
+    const int32_t len = vals[3].i32;
+    if (!ctx || !ctx->db || !CheckBounds(ctx, sctx, ptr, len)) {
+        vals[0].i32 = -static_cast<int32_t>(ErrorCode::WasmMemoryOutOfBounds);
+        return nullptr;
+    }
+    auto res = ctx->db->UpdateByUniqueIndex(
+        tid, iid, std::span<const uint8_t>(ctx->mem_data + ptr, static_cast<size_t>(len)));
+    if (!res) {
+        ctx->last_error = res.error();
+        vals[0].i32 = -static_cast<int32_t>(res.error().Code());
+        return nullptr;
+    }
+    vals[0].i32 = *res ? 1 : 0;
+    return nullptr;
+}
+
+// rows_update_batch(table_id: i32, index_id: i32, buf_ptr: i32, buf_len: i32) -> i32
+wasm_trap_t* AbiRowsUpdateBatch(void*, wasmtime_caller_t* caller, wasmtime_val_raw_t* vals, size_t) {
+    wasmtime_context_t* sctx = nullptr;
+    WhiskCallContext* ctx = GetCtx(caller, sctx);
+    const TableId tid = static_cast<TableId>(vals[0].i32);
+    const IndexId iid = static_cast<IndexId>(vals[1].i32);
+    const int32_t ptr = vals[2].i32;
+    const int32_t len = vals[3].i32;
+    if (!ctx || !ctx->db || !CheckBounds(ctx, sctx, ptr, len)) {
+        vals[0].i32 = -static_cast<int32_t>(ErrorCode::WasmMemoryOutOfBounds);
+        return nullptr;
+    }
+    auto res = ctx->db->UpdateBatchByUniqueIndex(
+        tid, iid, std::span<const uint8_t>(ctx->mem_data + ptr, static_cast<size_t>(len)));
+    if (!res) {
+        ctx->last_error = res.error();
+        vals[0].i32 = -static_cast<int32_t>(res.error().Code());
+        return nullptr;
+    }
+    vals[0].i32 = static_cast<int32_t>(*res);
+    return nullptr;
+}
+
+// row_delete_by_index(table_id: i32, index_id: i32, key_ptr: i32, key_len: i32) -> i32
+wasm_trap_t* AbiRowDeleteByIndex(void*, wasmtime_caller_t* caller, wasmtime_val_raw_t* vals, size_t) {
+    wasmtime_context_t* sctx = nullptr;
+    WhiskCallContext* ctx = GetCtx(caller, sctx);
+    const TableId tid = static_cast<TableId>(vals[0].i32);
+    const IndexId iid = static_cast<IndexId>(vals[1].i32);
+    const int32_t kptr = vals[2].i32;
+    const int32_t klen = vals[3].i32;
+    if (!ctx || !ctx->db || !CheckBounds(ctx, sctx, kptr, klen)) {
+        vals[0].i32 = -static_cast<int32_t>(ErrorCode::WasmMemoryOutOfBounds);
+        return nullptr;
+    }
+    const Table* tbl = ctx->db->GetTable(tid);
+    if (!tbl) { vals[0].i32 = -static_cast<int32_t>(ErrorCode::TableDoesNotExist); return nullptr; }
+    const TypedIndex* idx = tbl->GetIndexById(iid);
+    if (!idx) { vals[0].i32 = -static_cast<int32_t>(ErrorCode::NotFound); return nullptr; }
+    auto kr = DecodeWbinKey(idx->ColType(),
+                            std::span<const uint8_t>(ctx->mem_data + kptr, static_cast<size_t>(klen)));
+    if (!kr) {
+        ctx->last_error = kr.error();
+        vals[0].i32 = -static_cast<int32_t>(kr.error().Code());
+        return nullptr;
+    }
+    auto res = ctx->db->DeleteByIndexPoint(tid, iid, *kr);
+    if (!res) {
+        ctx->last_error = res.error();
+        vals[0].i32 = -static_cast<int32_t>(res.error().Code());
+        return nullptr;
+    }
+    vals[0].i32 = static_cast<int32_t>(*res);
+    return nullptr;
+}
+
+// row_delete_range(table_id: i32, index_id: i32, lo_ptr: i32, lo_len: i32, hi_ptr: i32, hi_len: i32, flags: i32) -> i32
+wasm_trap_t* AbiRowDeleteRange(void*, wasmtime_caller_t* caller, wasmtime_val_raw_t* vals, size_t) {
+    wasmtime_context_t* sctx = nullptr;
+    WhiskCallContext* ctx = GetCtx(caller, sctx);
+    const TableId tid = static_cast<TableId>(vals[0].i32);
+    const IndexId iid = static_cast<IndexId>(vals[1].i32);
+    const int32_t lo_ptr = vals[2].i32;
+    const int32_t lo_len = vals[3].i32;
+    const int32_t hi_ptr = vals[4].i32;
+    const int32_t hi_len = vals[5].i32;
+    const int32_t flags  = vals[6].i32;
+    if (!ctx || !ctx->db) {
+        vals[0].i32 = -static_cast<int32_t>(ErrorCode::Internal);
+        return nullptr;
+    }
+    const Table* tbl = ctx->db->GetTable(tid);
+    if (!tbl) {
+        vals[0].i32 = -static_cast<int32_t>(ErrorCode::TableDoesNotExist);
+        return nullptr;
+    }
+    const TypedIndex* idx = tbl->GetIndexById(iid);
+    if (!idx) {
+        vals[0].i32 = -static_cast<int32_t>(ErrorCode::NotFound);
+        return nullptr;
     }
 
-    wasm_valtype_vec_t r_vec{};
-    if (results.empty()) {
-        wasm_valtype_vec_new_empty(&r_vec);
-    } else {
-        wasm_valtype_vec_new(&r_vec, results.size(), results.data());
+    const bool has_lo = (flags & 0x01) != 0;
+    const bool lo_inc = (flags & 0x02) != 0;
+    const bool has_hi = (flags & 0x04) != 0;
+    const bool hi_inc = (flags & 0x08) != 0;
+
+    if (has_lo && !CheckBounds(ctx, sctx, lo_ptr, lo_len)) {
+        vals[0].i32 = -static_cast<int32_t>(ErrorCode::WasmMemoryOutOfBounds);
+        return nullptr;
+    }
+    if (has_hi && !CheckBounds(ctx, sctx, hi_ptr, hi_len)) {
+        vals[0].i32 = -static_cast<int32_t>(ErrorCode::WasmMemoryOutOfBounds);
+        return nullptr;
     }
 
-    wasm_functype_t* ty = wasm_functype_new(&p_vec, &r_vec);
-    wasmtime_error_t* err = wasmtime_linker_define_func(
+    std::optional<KeyView> lo_key;
+    std::optional<KeyView> hi_key;
+    if (has_lo) {
+        auto kr = DecodeWbinKey(idx->ColType(),
+                                std::span<const uint8_t>(ctx->mem_data + lo_ptr, static_cast<size_t>(lo_len)));
+        if (!kr) {
+            ctx->last_error = kr.error();
+            vals[0].i32 = -static_cast<int32_t>(kr.error().Code());
+            return nullptr;
+        }
+        lo_key = *kr;
+    }
+    if (has_hi) {
+        auto kr = DecodeWbinKey(idx->ColType(),
+                                std::span<const uint8_t>(ctx->mem_data + hi_ptr, static_cast<size_t>(hi_len)));
+        if (!kr) {
+            ctx->last_error = kr.error();
+            vals[0].i32 = -static_cast<int32_t>(kr.error().Code());
+            return nullptr;
+        }
+        hi_key = *kr;
+    }
+
+    auto res = ctx->db->DeleteByIndexRange(
+        tid, iid, lo_key ? &*lo_key : nullptr, lo_inc, hi_key ? &*hi_key : nullptr, hi_inc);
+    if (!res) {
+        ctx->last_error = res.error();
+        vals[0].i32 = -static_cast<int32_t>(res.error().Code());
+        return nullptr;
+    }
+    vals[0].i32 = static_cast<int32_t>(*res);
+    return nullptr;
+}
+
+// table_clear(table_id: i32) -> i32
+wasm_trap_t* AbiTableClear(void*, wasmtime_caller_t* caller, wasmtime_val_raw_t* vals, size_t) {
+    wasmtime_context_t* sctx = nullptr;
+    WhiskCallContext* ctx = GetCtx(caller, sctx);
+    const TableId tid = static_cast<TableId>(vals[0].i32);
+    if (!ctx || !ctx->db) {
+        vals[0].i32 = -static_cast<int32_t>(ErrorCode::Internal);
+        return nullptr;
+    }
+    auto res = ctx->db->ClearTable(tid);
+    if (!res) {
+        ctx->last_error = res.error();
+        vals[0].i32 = -static_cast<int32_t>(res.error().Code());
+        return nullptr;
+    }
+    vals[0].i32 = 0;
+    return nullptr;
+}
+
+// log(level: i32, msg_ptr: i32, msg_len: i32) -> void
+wasm_trap_t* AbiLog(void*, wasmtime_caller_t* caller, wasmtime_val_raw_t* vals, size_t) {
+    wasmtime_context_t* sctx = nullptr;
+    WhiskCallContext* ctx = GetCtx(caller, sctx);
+    const int32_t level = vals[0].i32;
+    const int32_t ptr = vals[1].i32;
+    const int32_t len = vals[2].i32;
+    if (!ctx || !CheckBounds(ctx, sctx, ptr, len)) return nullptr;
+    const size_t n = std::min<size_t>(static_cast<size_t>(len), kMaxGuestErrorMsgBytes);
+    std::string_view msg(reinterpret_cast<const char*>(ctx->mem_data + ptr), n);
+    switch (level) {
+        case 0: LOG_TRACE("[whisk:{}] {}", ctx->module_name, msg); break;
+        case 1: LOG_DEBUG("[whisk:{}] {}", ctx->module_name, msg); break;
+        case 3: LOG_WARN("[whisk:{}] {}", ctx->module_name, msg); break;
+        case 4: LOG_ERROR("[whisk:{}] {}", ctx->module_name, msg); break;
+        default: LOG_INFO("[whisk:{}] {}", ctx->module_name, msg); break;
+    }
+    return nullptr;
+}
+
+// now_ms() -> i64
+wasm_trap_t* AbiNowMs(void*, wasmtime_caller_t*, wasmtime_val_raw_t* vals, size_t) {
+    const auto now = std::chrono::time_point_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now());
+    vals[0].i64 = now.time_since_epoch().count();
+    return nullptr;
+}
+
+// last_error(dst_ptr: i32, dst_cap: i32) -> i32
+wasm_trap_t* AbiLastError(void*, wasmtime_caller_t* caller, wasmtime_val_raw_t* vals, size_t) {
+    wasmtime_context_t* sctx = nullptr;
+    WhiskCallContext* ctx = GetCtx(caller, sctx);
+    const int32_t dst_ptr = vals[0].i32;
+    const int32_t dst_cap = vals[1].i32;
+    if (!ctx || !CheckBounds(ctx, sctx, dst_ptr, dst_cap)) {
+        vals[0].i32 = -static_cast<int32_t>(ErrorCode::WasmMemoryOutOfBounds);
+        return nullptr;
+    }
+    if (!ctx->last_error.has_value()) {
+        vals[0].i32 = 0;
+        return nullptr;
+    }
+    const std::string& msg = ctx->last_error->Message();
+    const size_t n = std::min(msg.size(), static_cast<size_t>(dst_cap));
+    if (n > 0) std::memcpy(ctx->mem_data + dst_ptr, msg.data(), n);
+    vals[0].i32 = static_cast<int32_t>(n);
+    return nullptr;
+}
+
+// set_error(msg_ptr: i32, msg_len: i32) -> void
+wasm_trap_t* AbiSetError(void*, wasmtime_caller_t* caller, wasmtime_val_raw_t* vals, size_t) {
+    wasmtime_context_t* sctx = nullptr;
+    WhiskCallContext* ctx = GetCtx(caller, sctx);
+    const int32_t ptr = vals[0].i32;
+    const int32_t len = vals[1].i32;
+    if (!ctx || !CheckBounds(ctx, sctx, ptr, len)) return nullptr;
+    const size_t n = std::min<size_t>(static_cast<size_t>(len), kMaxGuestErrorMsgBytes);
+    std::string_view msg(reinterpret_cast<const char*>(ctx->mem_data + ptr), n);
+    ctx->last_error = Error(ErrorCode::WasmError, std::string(msg));
+    return nullptr;
+}
+
+Result<void> DefineUnchecked(wasmtime_linker_t* linker, std::string_view name,
+                             std::vector<wasm_valtype_t*> params,
+                             std::vector<wasm_valtype_t*> results,
+                             wasmtime_func_unchecked_callback_t cb) {
+    wasm_valtype_vec_t pv{};
+    if (params.empty()) wasm_valtype_vec_new_empty(&pv);
+    else wasm_valtype_vec_new(&pv, params.size(), params.data());
+
+    wasm_valtype_vec_t rv{};
+    if (results.empty()) wasm_valtype_vec_new_empty(&rv);
+    else wasm_valtype_vec_new(&rv, results.size(), results.data());
+
+    wasm_functype_t* ty = wasm_functype_new(&pv, &rv);
+    wasmtime_error_t* err = wasmtime_linker_define_func_unchecked(
         linker, "whisk", 5, name.data(), name.size(), ty, cb, nullptr, nullptr);
     wasm_functype_delete(ty);
     if (err) {
@@ -510,296 +937,40 @@ Result<void> DefineHostFunc(wasmtime_linker_t* linker, std::string_view name,
 } // namespace
 
 Result<void> RegisterHostAbi(wasmtime_linker_t* linker) {
-    // Linker pointer must not be null
     D_ASSERT(linker != nullptr);
+    auto i32 = []() { return wasm_valtype_new_i32(); };
+    auto i64 = []() { return wasm_valtype_new_i64(); };
 
-    if (auto res = DefineHostFunc(
-            linker, "whisk_db_exec",
-            {wasm_valtype_new_i32(), wasm_valtype_new_i32(), wasm_valtype_new_i32(), wasm_valtype_new_i32()},
-            {wasm_valtype_new_i64()},
-            WhiskDbExecCallback);
-        !res) {
-        return res;
-    }
+    if (auto r = DefineUnchecked(linker, "table_id", {i32(), i32()}, {i32()}, AbiTableId); !r) return r;
+    if (auto r = DefineUnchecked(linker, "index_id", {i32(), i32(), i32()}, {i32()}, AbiIndexId); !r) return r;
+    if (auto r = DefineUnchecked(linker, "create_table", {i32(), i32()}, {i32()}, AbiCreateTable); !r) return r;
+    if (auto r = DefineUnchecked(linker, "create_index", {i32(), i32(), i32(), i32(), i32()}, {i32()}, AbiCreateIndex); !r) return r;
+    if (auto r = DefineUnchecked(linker, "table_count", {i32()}, {i64()}, AbiTableCount); !r) return r;
 
-    if (auto res = DefineHostFunc(
-            linker, "whisk_db_query",
-            {wasm_valtype_new_i32(), wasm_valtype_new_i32(), wasm_valtype_new_i32(),
-             wasm_valtype_new_i32(), wasm_valtype_new_i32(), wasm_valtype_new_i32()},
-            {wasm_valtype_new_i32()},
-            WhiskDbQueryCallback);
-        !res) {
-        return res;
-    }
+    if (auto r = DefineUnchecked(linker, "row_get_pk", {i32(), i64(), i32(), i32()}, {i32()}, AbiRowGetPk); !r) return r;
+    if (auto r = DefineUnchecked(linker, "table_scan_into", {i32(), i32(), i32()}, {i32()}, AbiTableScanInto); !r) return r;
+    if (auto r = DefineUnchecked(linker, "table_scan", {i32()}, {i32()}, AbiTableScan); !r) return r;
+    if (auto r = DefineUnchecked(linker, "index_scan_point", {i32(), i32(), i32(), i32()}, {i32()}, AbiIndexScanPoint); !r) return r;
+    if (auto r = DefineUnchecked(linker, "index_scan_range",
+                                 {i32(), i32(), i32(), i32(), i32(), i32(), i32()}, {i32()}, AbiIndexScanRange); !r) return r;
+    if (auto r = DefineUnchecked(linker, "iter_advance", {i32(), i32(), i32()}, {i32()}, AbiIterAdvance); !r) return r;
+    if (auto r = DefineUnchecked(linker, "iter_close", {i32()}, {}, AbiIterClose); !r) return r;
 
-    if (auto res = DefineHostFunc(
-            linker, "whisk_log",
-            {wasm_valtype_new_i32(), wasm_valtype_new_i32(), wasm_valtype_new_i32()},
-            {},
-            WhiskLogCallback);
-        !res) {
-        return res;
-    }
+    if (auto r = DefineUnchecked(linker, "row_insert", {i32(), i32(), i32()}, {i32()}, AbiRowInsert); !r) return r;
+    if (auto r = DefineUnchecked(linker, "rows_insert_batch", {i32(), i32(), i32()}, {i32()}, AbiRowsInsertBatch); !r) return r;
+    if (auto r = DefineUnchecked(linker, "row_update_by_index", {i32(), i32(), i32(), i32()}, {i32()}, AbiRowUpdateByIndex); !r) return r;
+    if (auto r = DefineUnchecked(linker, "rows_update_batch", {i32(), i32(), i32(), i32()}, {i32()}, AbiRowsUpdateBatch); !r) return r;
+    if (auto r = DefineUnchecked(linker, "row_delete_by_index", {i32(), i32(), i32(), i32()}, {i32()}, AbiRowDeleteByIndex); !r) return r;
+    if (auto r = DefineUnchecked(linker, "row_delete_range",
+                                 {i32(), i32(), i32(), i32(), i32(), i32(), i32()}, {i32()}, AbiRowDeleteRange); !r) return r;
+    if (auto r = DefineUnchecked(linker, "table_clear", {i32()}, {i32()}, AbiTableClear); !r) return r;
 
-    if (auto res = DefineHostFunc(
-            linker, "whisk_now_ms",
-            {},
-            {wasm_valtype_new_i64()},
-            WhiskNowMsCallback);
-        !res) {
-        return res;
-    }
-
-    if (auto res = DefineHostFunc(
-            linker, "whisk_last_insert_rowid",
-            {},
-            {wasm_valtype_new_i64()},
-            WhiskLastInsertRowIdCallback);
-        !res) {
-        return res;
-    }
-
-    if (auto res = DefineHostFunc(
-            linker, "whisk_last_error",
-            {wasm_valtype_new_i32(), wasm_valtype_new_i32()},
-            {wasm_valtype_new_i32()},
-            WhiskLastErrorCallback);
-        !res) {
-        return res;
-    }
+    if (auto r = DefineUnchecked(linker, "log", {i32(), i32(), i32()}, {}, AbiLog); !r) return r;
+    if (auto r = DefineUnchecked(linker, "now_ms", {}, {i64()}, AbiNowMs); !r) return r;
+    if (auto r = DefineUnchecked(linker, "last_error", {i32(), i32()}, {i32()}, AbiLastError); !r) return r;
+    if (auto r = DefineUnchecked(linker, "set_error", {i32(), i32()}, {}, AbiSetError); !r) return r;
 
     return {};
-}
-
-Result<std::vector<Value>> ParseHostAbiParamsJson(std::string_view params_json) {
-    size_t pos = 0;
-    while (pos < params_json.size() && std::isspace(static_cast<unsigned char>(params_json[pos]))) {
-        ++pos;
-    }
-    if (pos == params_json.size()) {
-        return std::vector<Value>{};
-    }
-
-    if (params_json[pos] != '[') {
-        return MAKE_ERROR(ErrorCode::InvalidArgument, "JSON params must start with '['");
-    }
-    ++pos; // skip '['
-
-    std::vector<Value> values;
-
-    while (pos < params_json.size()) {
-        while (pos < params_json.size() && std::isspace(static_cast<unsigned char>(params_json[pos]))) {
-            ++pos;
-        }
-        if (pos >= params_json.size()) {
-            return MAKE_ERROR(ErrorCode::InvalidArgument, "Unexpected end of JSON params array");
-        }
-        if (params_json[pos] == ']') {
-            ++pos;
-            break;
-        }
-
-        // Parse element value
-        if (params_json[pos] == '"') {
-            ++pos;
-            std::string str_val;
-            while (pos < params_json.size() && params_json[pos] != '"') {
-                if (params_json[pos] == '\\') {
-                    ++pos;
-                    if (pos >= params_json.size()) {
-                        return MAKE_ERROR(ErrorCode::InvalidArgument, "Truncated escape sequence in JSON string");
-                    }
-                    char esc = params_json[pos];
-                    switch (esc) {
-                        case '"': str_val.push_back('"'); break;
-                        case '\\': str_val.push_back('\\'); break;
-                        case '/': str_val.push_back('/'); break;
-                        case 'b': str_val.push_back('\b'); break;
-                        case 'f': str_val.push_back('\f'); break;
-                        case 'n': str_val.push_back('\n'); break;
-                        case 'r': str_val.push_back('\r'); break;
-                        case 't': str_val.push_back('\t'); break;
-                        case 'u': {
-                            if (pos + 4 >= params_json.size()) {
-                                return MAKE_ERROR(ErrorCode::InvalidArgument, "Truncated \\uXXXX escape in JSON string");
-                            }
-                            uint32_t cp = 0;
-                            for (int k = 1; k <= 4; ++k) {
-                                char h = params_json[pos + k];
-                                cp <<= 4;
-                                if (h >= '0' && h <= '9') {
-                                    cp |= static_cast<uint32_t>(h - '0');
-                                } else if (h >= 'a' && h <= 'f') {
-                                    cp |= static_cast<uint32_t>(h - 'a' + 10);
-                                } else if (h >= 'A' && h <= 'F') {
-                                    cp |= static_cast<uint32_t>(h - 'A' + 10);
-                                } else {
-                                    return MAKE_ERROR(ErrorCode::InvalidArgument, "Invalid hex digit in \\uXXXX escape");
-                                }
-                            }
-                            pos += 4;
-                            // Check surrogate pair
-                            if (cp >= 0xD800 && cp <= 0xDBFF) {
-                                if (pos + 6 < params_json.size() &&
-                                    params_json[pos + 1] == '\\' && params_json[pos + 2] == 'u') {
-                                    uint32_t low = 0;
-                                    bool valid_low = true;
-                                    for (int k = 3; k <= 6; ++k) {
-                                        char h = params_json[pos + k];
-                                        low <<= 4;
-                                        if (h >= '0' && h <= '9') {
-                                            low |= static_cast<uint32_t>(h - '0');
-                                        } else if (h >= 'a' && h <= 'f') {
-                                            low |= static_cast<uint32_t>(h - 'a' + 10);
-                                        } else if (h >= 'A' && h <= 'F') {
-                                            low |= static_cast<uint32_t>(h - 'A' + 10);
-                                        } else {
-                                            valid_low = false;
-                                            break;
-                                        }
-                                    }
-                                    if (valid_low && low >= 0xDC00 && low <= 0xDFFF) {
-                                        cp = 0x10000 + (((cp - 0xD800) << 10) | (low - 0xDC00));
-                                        pos += 6;
-                                    }
-                                }
-                            }
-                            // UTF-8 encode code point
-                            if (cp <= 0x7F) {
-                                str_val.push_back(static_cast<char>(cp));
-                            } else if (cp <= 0x7FF) {
-                                str_val.push_back(static_cast<char>(0xC0 | (cp >> 6)));
-                                str_val.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-                            } else if (cp <= 0xFFFF) {
-                                str_val.push_back(static_cast<char>(0xE0 | (cp >> 12)));
-                                str_val.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-                                str_val.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-                            } else {
-                                str_val.push_back(static_cast<char>(0xF0 | (cp >> 18)));
-                                str_val.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
-                                str_val.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-                                str_val.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-                            }
-                            break;
-                        }
-                        default:
-                            return MAKE_ERROR(ErrorCode::InvalidArgument, "Invalid escape sequence in JSON string");
-                    }
-                } else {
-                    str_val.push_back(params_json[pos]);
-                }
-                ++pos;
-            }
-            if (pos >= params_json.size() || params_json[pos] != '"') {
-                return MAKE_ERROR(ErrorCode::InvalidArgument, "Unclosed quote in JSON string parameter");
-            }
-            ++pos; // skip closing quote
-            values.push_back(Value(std::move(str_val)));
-        } else if (params_json.substr(pos, 4) == "null") {
-            values.push_back(Value(std::monostate{}));
-            pos += 4;
-        } else if (params_json.substr(pos, 4) == "true") {
-            values.push_back(Value(int64_t{1}));
-            pos += 4;
-        } else if (params_json.substr(pos, 5) == "false") {
-            values.push_back(Value(int64_t{0}));
-            pos += 5;
-        } else if (params_json[pos] == '-' || (params_json[pos] >= '0' && params_json[pos] <= '9')) {
-            size_t start = pos;
-            bool is_float = false;
-            while (pos < params_json.size() &&
-                   ((params_json[pos] >= '0' && params_json[pos] <= '9') ||
-                    params_json[pos] == '-' || params_json[pos] == '+' ||
-                    params_json[pos] == '.' || params_json[pos] == 'e' || params_json[pos] == 'E')) {
-                if (params_json[pos] == '.' || params_json[pos] == 'e' || params_json[pos] == 'E') {
-                    is_float = true;
-                }
-                ++pos;
-            }
-            std::string_view num_sv = params_json.substr(start, pos - start);
-            if (is_float) {
-                double val = 0.0;
-                auto [ptr, ec] = std::from_chars(num_sv.data(), num_sv.data() + num_sv.size(), val);
-                if (ec != std::errc{} || ptr != num_sv.data() + num_sv.size()) {
-                    return MAKE_ERROR(ErrorCode::InvalidArgument, "Invalid floating point number in JSON params");
-                }
-                values.push_back(Value(val));
-            } else {
-                int64_t val = 0;
-                auto [ptr, ec] = std::from_chars(num_sv.data(), num_sv.data() + num_sv.size(), val);
-                if (ec != std::errc{} || ptr != num_sv.data() + num_sv.size()) {
-                    return MAKE_ERROR(ErrorCode::InvalidArgument, "Invalid integer in JSON params");
-                }
-                values.push_back(Value(val));
-            }
-        } else {
-            return MAKE_ERROR(ErrorCode::InvalidArgument, "Unsupported token in JSON params array");
-        }
-
-        // After element: expect ',' or ']'
-        while (pos < params_json.size() && std::isspace(static_cast<unsigned char>(params_json[pos]))) {
-            ++pos;
-        }
-        if (pos >= params_json.size()) {
-            return MAKE_ERROR(ErrorCode::InvalidArgument, "Unexpected end of JSON params array after element");
-        }
-        if (params_json[pos] == ',') {
-            ++pos;
-            // Check for illegal trailing comma before ']'
-            while (pos < params_json.size() && std::isspace(static_cast<unsigned char>(params_json[pos]))) {
-                ++pos;
-            }
-            if (pos < params_json.size() && params_json[pos] == ']') {
-                return MAKE_ERROR(ErrorCode::InvalidArgument, "Trailing comma in JSON array");
-            }
-        } else if (params_json[pos] == ']') {
-            ++pos;
-            break;
-        } else {
-            return MAKE_ERROR(ErrorCode::InvalidArgument, "Expected ',' or ']' after element in JSON array");
-        }
-    }
-
-    // Check for trailing non-whitespace characters
-    while (pos < params_json.size() && std::isspace(static_cast<unsigned char>(params_json[pos]))) {
-        ++pos;
-    }
-    if (pos != params_json.size()) {
-        return MAKE_ERROR(ErrorCode::InvalidArgument, "Trailing characters after JSON array");
-    }
-
-    return values;
-}
-
-std::string SerializeQueryResultToJson(const QueryResult& result) {
-    std::string out;
-    out.reserve(64 + result.rows.size() * 32);
-
-    out += "{\"columns\":[";
-    for (size_t i = 0; i < result.columns.size(); ++i) {
-        if (i > 0) {
-            out.push_back(',');
-        }
-        AppendJsonEscapedString(out, result.columns[i]);
-    }
-    out += "],\"rows\":[";
-    for (size_t r = 0; r < result.rows.size(); ++r) {
-        if (r > 0) {
-            out.push_back(',');
-        }
-        out.push_back('[');
-        const auto& row = result.rows[r];
-        for (size_t c = 0; c < row.size(); ++c) {
-            if (c > 0) {
-                out.push_back(',');
-            }
-            AppendJsonValue(out, row[c]);
-        }
-        out.push_back(']');
-    }
-    out += "]}";
-
-    return out;
 }
 
 } // namespace database

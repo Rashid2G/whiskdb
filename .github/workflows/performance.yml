@@ -41,7 +41,7 @@ jobs:
       - name: Install Build & WASM Toolchain Dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake ninja-build g++-14 libsqlite3-dev clang lld ccache
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++-14 clang lld ccache
 
       - name: Cache Wasmtime C API
         id: cache-wasmtime

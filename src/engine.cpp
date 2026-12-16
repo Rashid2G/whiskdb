@@ -1,901 +1,1355 @@
 #include "engine.hpp"
-
+#include "common/sha256.hpp"
 #include "logger.hpp"
-#include "sql/catalog.hpp"
-#include "sql/transaction_guard.hpp"
-#include "sql/value_codec.hpp"
-#include "storage/snapshot_manager.hpp"
 #include "storage/wal_reader.hpp"
-#include "wasm/host_abi.hpp"
+#include "store/wbin.hpp"
 
-#include <algorithm>
-#include <cctype>
 #include <chrono>
 #include <cstring>
-#include <limits>
-#include <optional>
 
 namespace database {
 
 namespace {
 
-constexpr std::string_view WAL_FILE_NAME = "whiskdb.wal";
-constexpr std::string_view SNAPSHOT_FILE_NAME = "snapshot.whisk";
+inline uint32_t ElapsedUs(std::chrono::steady_clock::time_point t0) noexcept {
+    const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now() - t0)
+                        .count();
+    return static_cast<uint32_t>(us > 0 ? us : 0);
+}
 
-/// Advance past leading SQL whitespace as well as `--` and `/* ... */` comments.
-idx_t SkipSqlWhitespaceAndComments(std::string_view sql, idx_t pos = 0) {
-    while (pos < sql.size()) {
-        const char c = sql[pos];
-        if (std::isspace(static_cast<unsigned char>(c))) {
-            ++pos;
-            continue;
-        }
-        if (c == '-' && pos + 1 < sql.size() && sql[pos + 1] == '-') {
-            pos += 2;
-            while (pos < sql.size() && sql[pos] != '\n') {
-                ++pos;
-            }
-            continue;
-        }
-        if (c == '/' && pos + 1 < sql.size() && sql[pos + 1] == '*') {
-            pos += 2;
-            while (pos + 1 < sql.size() && !(sql[pos] == '*' && sql[pos + 1] == '/')) {
-                ++pos;
-            }
-            pos = (pos + 1 < sql.size()) ? (pos + 2) : sql.size();
-            continue;
-        }
-        break;
+void EncodeErrorPayload(std::vector<uint8_t>& out, const Error& err) {
+    WbinWriter w(out);
+    w.WriteString(err.Message());
+}
+
+void EncodePublishReply(const ModuleInfo& info, std::vector<uint8_t>& out) {
+    WbinWriter w(out);
+    w.WriteString(info.name);
+    w.WriteI64(info.version);
+    w.WriteString(info.sha256);
+    w.WriteU32(static_cast<uint32_t>(info.exported_funcs.size()));
+    for (const auto& fn : info.exported_funcs) {
+        w.WriteString(fn);
     }
-    return pos;
 }
 
-std::string ExtractLeadingSqlKeyword(std::string_view sql) {
-    const idx_t pos = SkipSqlWhitespaceAndComments(sql);
-    idx_t end = pos;
-    while (end < sql.size() && std::isalpha(static_cast<unsigned char>(sql[end]))) {
-        ++end;
+bool IsValidColumnTypeU8(uint8_t v) noexcept {
+    return v >= static_cast<uint8_t>(ColumnType::Bool) &&
+           v <= static_cast<uint8_t>(ColumnType::Bytes);
+}
+
+Result<Value> ReadTypedWbinValue(WbinReader& r, ColumnType type) {
+    switch (type) {
+        case ColumnType::Bool: {
+            bool v = false;
+            if (!r.ReadBool(v)) return MAKE_ERROR(ErrorCode::ProtocolError, "Truncated Bool value");
+            return Value{v};
+        }
+        case ColumnType::I32: {
+            int32_t v = 0;
+            if (!r.ReadI32(v)) return MAKE_ERROR(ErrorCode::ProtocolError, "Truncated I32 value");
+            return Value{v};
+        }
+        case ColumnType::I64: {
+            int64_t v = 0;
+            if (!r.ReadI64(v)) return MAKE_ERROR(ErrorCode::ProtocolError, "Truncated I64 value");
+            return Value{v};
+        }
+        case ColumnType::U32: {
+            uint32_t v = 0;
+            if (!r.ReadU32(v)) return MAKE_ERROR(ErrorCode::ProtocolError, "Truncated U32 value");
+            return Value{v};
+        }
+        case ColumnType::U64: {
+            uint64_t v = 0;
+            if (!r.ReadU64(v)) return MAKE_ERROR(ErrorCode::ProtocolError, "Truncated U64 value");
+            return Value{v};
+        }
+        case ColumnType::F32: {
+            float v = 0;
+            if (!r.ReadF32(v)) return MAKE_ERROR(ErrorCode::ProtocolError, "Truncated F32 value");
+            return Value{v};
+        }
+        case ColumnType::F64: {
+            double v = 0;
+            if (!r.ReadF64(v)) return MAKE_ERROR(ErrorCode::ProtocolError, "Truncated F64 value");
+            return Value{v};
+        }
+        case ColumnType::String: {
+            std::string_view sv;
+            if (!r.ReadStringView(sv)) return MAKE_ERROR(ErrorCode::ProtocolError, "Truncated String value");
+            return Value{std::string(sv)};
+        }
+        case ColumnType::Bytes: {
+            std::span<const uint8_t> sp;
+            if (!r.ReadBytesSpan(sp)) return MAKE_ERROR(ErrorCode::ProtocolError, "Truncated Bytes value");
+            return Value{Blob(sp.begin(), sp.end())};
+        }
     }
-    std::string keyword(sql.substr(pos, end - pos));
-    std::transform(keyword.begin(), keyword.end(), keyword.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
-    return keyword;
+    return MAKE_ERROR(ErrorCode::ProtocolError, "Invalid ColumnType");
 }
 
-/// Statements that change transaction state cannot be logged statement-by-statement:
-/// replaying a rolled-back transaction would resurrect its writes.
-bool IsTransactionControl(std::string_view sql) {
-    const std::string keyword = ExtractLeadingSqlKeyword(sql);
-    return keyword == "BEGIN" || keyword == "COMMIT" || keyword == "END" || keyword == "ROLLBACK" ||
-           keyword == "SAVEPOINT" || keyword == "RELEASE";
+void EncodeModulePublishWal(const PersistedModuleRecord& rec, std::vector<uint8_t>& out) {
+    WbinWriter w(out);
+    w.WriteString(rec.name);
+    w.WriteI64(rec.version);
+    w.WriteString(rec.sha256);
+    w.WriteI64(rec.updated_at_us);
+    w.WriteBytes(rec.wasm_bytes);
 }
 
-bool IsReadOnlyQuery(std::string_view sql) {
-    const std::string keyword = ExtractLeadingSqlKeyword(sql);
-    return keyword == "SELECT" || keyword == "EXPLAIN";
-}
-
-std::vector<uint8_t> ToBytes(std::string_view text) {
-    return {text.begin(), text.end()};
-}
-
-Response ErrorResponse(const Error& error, uint64_t exec_us) {
-    Response response;
-    response.status = error.Code();
-    response.exec_us = exec_us;
-    response.payload = ToBytes(error.Message());
-    return response;
+Result<PersistedModuleRecord> DecodeModulePublishWal(std::span<const uint8_t> bytes) {
+    WbinReader r(bytes);
+    PersistedModuleRecord rec;
+    std::string_view name, sha;
+    std::span<const uint8_t> wb;
+    if (!r.ReadStringView(name) || !r.ReadI64(rec.version) ||
+        !r.ReadStringView(sha) || !r.ReadI64(rec.updated_at_us) ||
+        !r.ReadBytesSpan(wb)) {
+        return MAKE_ERROR(ErrorCode::CorruptedData, "Truncated ModulePublish WAL record");
+    }
+    rec.name = std::string(name);
+    rec.sha256 = std::string(sha);
+    rec.wasm_bytes.assign(wb.begin(), wb.end());
+    return rec;
 }
 
 } // namespace
 
-Result<EngineOptions> EngineOptions::FromConfig(const Config& config) {
-    EngineOptions options;
-    options.data_dir = config.DbFilePath();
-    options.host = config.Host();
-    options.port = config.Port();
-    options.checkpoint_wal_records = config.CheckpointWalRecords();
-    options.wal_group_commit_ms = config.WalGroupCommitMs();
-    options.wasm_max_fuel = config.WasmMaxFuel();
-    options.wasm_max_memory_mb = config.WasmMaxMemoryMb();
-    auto mode = ParseDurabilityMode(config.DurabilityModeName());
-    if (!mode) {
-        return std::unexpected(mode.error());
+Engine::Engine(EngineOptions opts) : opts_(std::move(opts)) {
+    if (opts_.wasm_config.cache_dir.empty() && opts_.durability != DurabilityMode::Ephemeral) {
+        opts_.wasm_config.cache_dir = (opts_.data_dir / "wasm_cache").string();
     }
-    options.durability = *mode;
-    return options;
 }
-
-Engine::Engine(EngineOptions options) : options_(std::move(options)) {}
 
 Engine::~Engine() {
-    StopServer();
-}
-
-std::filesystem::path Engine::WalPath() const {
-    return options_.data_dir / WAL_FILE_NAME;
-}
-
-std::filesystem::path Engine::SnapshotPath() const {
-    return options_.data_dir / SNAPSHOT_FILE_NAME;
-}
-
-Result<std::unique_ptr<Engine>> Engine::Open(EngineOptions options) {
-    std::unique_ptr<Engine> engine(new Engine(std::move(options)));
-    auto recovered = engine->Recover();
-    if (!recovered) {
-        return std::unexpected(recovered.error());
+    if (wal_) {
+        (void)wal_->FlushAndSync();
     }
-    return engine;
+}
+
+Result<std::unique_ptr<Engine>> Engine::Open(EngineOptions opts) {
+    auto eng = std::unique_ptr<Engine>(new Engine(std::move(opts)));
+    if (auto r = eng->Recover(); !r) {
+        return std::unexpected(r.error());
+    }
+    return eng;
+}
+
+Result<std::unique_ptr<Engine>> Engine::Open(const Config& cfg) {
+    EngineOptions opts;
+    opts.data_dir = cfg.DataDir();
+    opts.durability = cfg.Durability();
+    opts.checkpoint_wal_records = cfg.CheckpointWalRecords();
+    opts.wasm_config.max_memory_mb = cfg.WasmMaxMemoryMb();
+    opts.wasm_config.max_exec_ms = cfg.WasmMaxExecMs();
+    opts.wasm_config.enable_fuel = cfg.WasmEnableFuel();
+    opts.wasm_config.max_fuel = cfg.WasmMaxFuel();
+    return Open(std::move(opts));
 }
 
 Result<void> Engine::Recover() {
-    auto sql = SqlEngine::Open();
-    if (!sql) {
-        return std::unexpected(sql.error());
-    }
-    sql_ = std::move(*sql);
-
-    auto cat_init = SystemCatalog::Initialize(*sql_);
-    if (!cat_init) {
-        return std::unexpected(cat_init.error());
+    if (opts_.durability == DurabilityMode::Ephemeral) {
+        auto w = WalManager::Open(opts_.data_dir, 0, WalOptions{.mode = DurabilityMode::Ephemeral});
+        if (!w) return std::unexpected(w.error());
+        wal_ = std::move(*w);
+        return {};
     }
 
-    lsn_t next_lsn = 1;
-    const bool durable = options_.durability != DurabilityMode::MemoryOnly;
+    snapshots_ = std::make_unique<SnapshotManager>(opts_.data_dir);
 
-    if (durable) {
-        std::error_code ec;
-        std::filesystem::create_directories(options_.data_dir, ec);
-        if (ec) {
-            return MAKE_ERROR(ErrorCode::IoError, "cannot create data directory '{}': {}",
-                              options_.data_dir.string(), ec.message());
+    // 1. Restore latest snapshot (pages + blobs + schemas; skip index updates!)
+    lsn_t recovered_lsn = 0;
+    std::unordered_map<std::string, PersistedModuleRecord> recovered_mods;
+    auto snap_res = snapshots_->LoadLatestSnapshot(store_);
+    if (!snap_res) return std::unexpected(snap_res.error());
+    if (snap_res->has_value()) {
+        recovered_lsn = (*snap_res)->lsn;
+        for (auto& m : (*snap_res)->modules) {
+            recovered_mods[m.name] = std::move(m);
         }
+    }
 
-        // 1. Latest snapshot (if any)
-        auto snapshot = SnapshotManager::Load(SnapshotPath());
-        if (snapshot) {
-            auto loaded = sql_->Deserialize(snapshot->bytes);
-            if (!loaded) {
-                return std::unexpected(loaded.error());
+    // 2. Replay physical WAL tail after snapshot_lsn (skip index updates!)
+    auto scan_res = WalReader::ReplayAfter(opts_.data_dir, recovered_lsn,
+        [&](const WalRecord& rec) -> Result<void> {
+            if (rec.lsn > recovered_lsn) recovered_lsn = rec.lsn;
+            switch (rec.type) {
+                case WalRecordType::TxDiff: {
+                    auto diff = TxDiff::Decode(rec.payload);
+                    if (!diff) return std::unexpected(diff.error());
+                    return store_.ReplayTxDiff(*diff, false);
+                }
+                case WalRecordType::ModulePublish: {
+                    auto mod = DecodeModulePublishWal(rec.payload);
+                    if (!mod) return std::unexpected(mod.error());
+                    recovered_mods[mod->name] = std::move(*mod);
+                    return {};
+                }
+                case WalRecordType::ModuleDelete: {
+                    WbinReader r(rec.payload);
+                    std::string_view mname;
+                    if (r.ReadStringView(mname)) {
+                        recovered_mods.erase(std::string(mname));
+                    }
+                    return {};
+                }
+                case WalRecordType::Checkpoint:
+                    return {};
             }
-            auto init_snap = SystemCatalog::Initialize(*sql_);
-            if (!init_snap) {
-                return std::unexpected(init_snap.error());
+            return {};
+        });
+    if (!scan_res) return std::unexpected(scan_res.error());
+    if (scan_res->max_lsn > recovered_lsn) recovered_lsn = scan_res->max_lsn;
+    store_.SetCurrentLsn(recovered_lsn);
+
+    // 3. Single bulk index rebuild across all restored tables!
+    if (auto rb = store_.RebuildAllIndexes(); !rb) return rb;
+
+    // 4. Defer WASM module restoration until first WASM call (or eager if modules exist -> <1ms via .cwasm!)
+    if (!recovered_mods.empty()) {
+        auto reg_res = EnsureWasm();
+        if (!reg_res) return std::unexpected(reg_res.error());
+        for (auto& [_, rec] : recovered_mods) {
+            if (auto rr = (*reg_res)->RestoreModule(rec.name, rec.version, rec.sha256,
+                                                    std::move(rec.wasm_bytes), rec.updated_at_us);
+                !rr) {
+                return rr;
             }
-            recovery_.snapshot_loaded = true;
-            recovery_.snapshot_lsn = snapshot->lsn;
-            next_lsn = snapshot->lsn + 1;
-        } else if (snapshot.error().Code() != ErrorCode::NotFound) {
-            return std::unexpected(snapshot.error());
         }
-
-        // 2. Replay committed statements newer than the snapshot
-        auto catalog_guard = sql_->AcquireCatalogWriteGuard();
-        auto replay = ReplayWal(
-            WalPath(), recovery_.snapshot_lsn,
-            [this](lsn_t lsn, WalRecordType type, std::span<const uint8_t> payload) -> Result<void> {
-                if (type == WalRecordType::Checkpoint) {
-                    return {};
-                }
-                if (type == WalRecordType::SqlStatement) {
-                    auto statement = DecodeStatement(payload);
-                    if (!statement) {
-                        return std::unexpected(statement.error());
-                    }
-                    auto executed = sql_->Execute(statement->sql, statement->params);
-                    if (!executed) {
-                        return MAKE_ERROR(ErrorCode::CorruptedData, "WAL replay failed at LSN {}: {}", lsn,
-                                          executed.error().Message());
-                    }
-                    return {};
-                }
-                if (type == WalRecordType::SqlBatch) {
-                    auto batch = DecodeStatementBatch(payload);
-                    if (!batch) {
-                        return MAKE_ERROR(ErrorCode::CorruptedData, "WAL batch decode failed at LSN {}: {}", lsn,
-                                          batch.error().Message());
-                    }
-                    auto guard = TransactionGuard::Begin(*sql_);
-                    if (!guard) {
-                        return MAKE_ERROR(ErrorCode::CorruptedData, "WAL batch transaction begin failed at LSN {}: {}",
-                                          lsn, guard.error().Message());
-                    }
-                    for (const auto& stmt : *batch) {
-                        auto executed = sql_->Execute(stmt.sql, stmt.params);
-                        if (!executed) {
-                            return MAKE_ERROR(ErrorCode::CorruptedData, "WAL batch statement execution failed at LSN {}: {}",
-                                              lsn, executed.error().Message());
-                        }
-                    }
-                    auto committed = guard->Commit();
-                    if (!committed) {
-                        return MAKE_ERROR(ErrorCode::CorruptedData, "WAL batch transaction commit failed at LSN {}: {}",
-                                          lsn, committed.error().Message());
-                    }
-                    return {};
-                }
-                return {};
-            });
-        if (!replay) {
-            return std::unexpected(replay.error());
-        }
-        recovery_.wal_records_replayed = replay->records_applied;
-        recovery_.wal_tail_truncated = replay->truncated_tail;
-        next_lsn = std::max<lsn_t>(next_lsn, replay->last_lsn + 1);
-        records_since_checkpoint_ = replay->records_applied;
     }
 
-    WalOptions wal_options;
-    wal_options.path = WalPath();
-    wal_options.mode = options_.durability;
-    wal_options.group_commit_interval_us = static_cast<uint32_t>(options_.wal_group_commit_ms * 1000);
-    auto wal = WalManager::Open(wal_options, next_lsn);
-    if (!wal) {
-        return std::unexpected(wal.error());
-    }
-    wal_ = std::move(*wal);
-
-    auto wasm = WasmRuntime::Create(WasmConfig{options_.wasm_max_fuel, options_.wasm_max_memory_mb});
-    if (!wasm) {
-        return std::unexpected(wasm.error());
-    }
-    wasm_ = std::move(*wasm);
-
-    auto abi = RegisterHostAbi(wasm_->Linker());
-    if (!abi) {
-        return std::unexpected(abi.error());
-    }
-
-    registry_ = std::make_unique<ModuleRegistry>(*wasm_);
-    auto loaded_modules = registry_->LoadFromCatalog(*sql_);
-    if (!loaded_modules) {
-        return std::unexpected(loaded_modules.error());
-    }
-
-    LOG_INFO("Engine opened: mode={}, snapshot={} (lsn {}), WAL records replayed={}{}, WASM modules loaded={}",
-             ToString(options_.durability), recovery_.snapshot_loaded ? "loaded" : "none",
-             recovery_.snapshot_lsn, recovery_.wal_records_replayed,
-             recovery_.wal_tail_truncated ? ", torn tail truncated" : "", *loaded_modules);
+    // 5. Open WAL writer at recovered_lsn
+    auto w = WalManager::Open(opts_.data_dir, recovered_lsn, WalOptions{.mode = opts_.durability});
+    if (!w) return std::unexpected(w.error());
+    wal_ = std::move(*w);
     return {};
 }
 
-Result<QueryResult> Engine::ExecuteSql(std::string_view sql, std::span<const Value> params) {
-    if (IsTransactionControl(sql)) {
-        return MAKE_ERROR(ErrorCode::InvalidArgument,
-                          "explicit transaction control (BEGIN/COMMIT/ROLLBACK/SAVEPOINT) is not supported "
-                          "over SQL; each statement is atomic");
-    }
-
-    lsn_t lsn = 0;
-    bool must_wait = false;
-    QueryResult result;
-    {
-        std::lock_guard<std::mutex> lock(write_mutex_);
-        std::optional<TransactionGuard> tx;
-        if (!IsReadOnlyQuery(sql)) {
-            auto tx_res = TransactionGuard::Begin(*sql_);
-            if (!tx_res) {
-                return std::unexpected(tx_res.error());
-            }
-            tx = std::move(*tx_res);
-        }
-
-        auto executed = sql_->Execute(sql, params);
-        if (!executed) {
-            return executed;
-        }
-        result = std::move(*executed);
-
-        if (result.is_mutation) {
-            // Reused per thread so the hot path does not reallocate the WAL payload buffer
-            thread_local std::vector<uint8_t> payload;
-            payload.clear();
-            EncodeStatement(payload, sql, params);
-
-            auto appended = wal_->AppendNoWait(WalRecordType::SqlStatement, payload);
-            if (!appended) {
-                LOG_ERROR("WAL append failed after executing a statement: {}", appended.error());
-                return std::unexpected(appended.error());
-            }
-            lsn = *appended;
-            must_wait = true;
-            records_since_checkpoint_++;
-
-            if (tx) {
-                auto committed = tx->Commit();
-                if (!committed) {
-                    return std::unexpected(committed.error());
-                }
-            }
-
-            const bool auto_checkpoint = options_.durability != DurabilityMode::MemoryOnly &&
-                                         options_.checkpoint_wal_records > 0 &&
-                                         records_since_checkpoint_ >= options_.checkpoint_wal_records;
-            if (auto_checkpoint) {
-                auto checkpointed = CheckpointLocked();
-                if (!checkpointed) {
-                    LOG_WARN("Automatic checkpoint failed: {}", checkpointed.error());
-                } else {
-                    must_wait = false;  // the snapshot already covers this record
-                }
-            }
-        } else if (tx) {
-            auto committed = tx->Commit();
-            if (!committed) {
-                return std::unexpected(committed.error());
-            }
-        }
-    }
-
-    if (must_wait) {
-        // Waiting outside the lock lets concurrent writers share one fdatasync (group commit)
-        auto durable = wal_->WaitDurable(lsn);
-        if (!durable) {
-            return std::unexpected(durable.error());
-        }
-    }
-    return result;
+Result<WasmRuntime*> Engine::EnsureWasmRuntime() {
+    std::lock_guard<std::mutex> lk(wasm_init_mu_);
+    if (wasm_runtime_) return wasm_runtime_.get();
+    auto rt = WasmRuntime::Create(opts_.wasm_config);
+    if (!rt) return std::unexpected(rt.error());
+    wasm_runtime_ = std::move(*rt);
+    return wasm_runtime_.get();
 }
 
-Result<WhiskPublishResponse> Engine::PublishModule(std::string_view name, std::span<const uint8_t> wasm_bytes) {
-    // Engine::Recover always initializes sql_, wal_, and registry_ before Engine::Open returns
-    D_ASSERT(sql_ != nullptr && wal_ != nullptr && registry_ != nullptr);
-
-    // Compile and validate with Cranelift outside the write mutex so concurrent queries do not stall.
-    auto precompiled = registry_->CompileAndValidate(name, wasm_bytes);
-    if (!precompiled) {
-        return std::unexpected(precompiled.error());
-    }
-
-    lsn_t lsn = 0;
-    bool must_wait = false;
-    WhiskPublishResponse resp;
-
-    {
-        std::lock_guard<std::mutex> lock(write_mutex_);
-        auto tx = TransactionGuard::Begin(*sql_);
-        if (!tx) {
-            return std::unexpected(tx.error());
-        }
-
-        auto prepared = registry_->PreparePublishCompiled(*sql_, std::move(*precompiled));
-        if (!prepared) {
-            return std::unexpected(prepared.error());
-        }
-
-        auto batch = AppendSqlBatchLocked(*tx, prepared->mutating_statements);
-        if (!batch) {
-            return std::unexpected(batch.error());
-        }
-        lsn = batch->first;
-        must_wait = batch->second;
-
-        resp.module_name = prepared->module.name;
-        resp.version = prepared->module.version;
-        resp.sha256 = prepared->module.sha256;
-        resp.exported_funcs = prepared->module.exported_funcs;
-        registry_->CommitCachedModule(std::move(prepared->module));
-    }
-
-    if (must_wait) {
-        auto durable = wal_->WaitDurable(lsn);
-        if (!durable) {
-            return std::unexpected(durable.error());
-        }
-    }
-    return resp;
+Result<ModuleRegistry*> Engine::EnsureWasm() {
+    if (module_registry_) return module_registry_.get();
+    auto rt = EnsureWasmRuntime();
+    if (!rt) return std::unexpected(rt.error());
+    module_registry_ = std::make_unique<ModuleRegistry>(**rt);
+    return module_registry_.get();
 }
 
-Result<WhiskCallResponse> Engine::CallWhisk(std::string_view module_name, std::string_view func_name,
-                                            std::string_view args_json) {
-    return CallWhiskInternal(module_name, func_name, args_json, /*allow_test_funcs=*/false);
+bool Engine::NeedDiffForAnyTable() const noexcept {
+    return opts_.durability != DurabilityMode::Ephemeral || sub_hub_.HasAnySubscribers();
 }
 
-Result<WhiskCallResponse> Engine::CallWhiskTest(std::string_view module_name, std::string_view func_name,
-                                                std::string_view args_json) {
-    return CallWhiskInternal(module_name, func_name, args_json, /*allow_test_funcs=*/true);
+void Engine::ApplyStrictReadWait(HandledResult& out) const noexcept {
+    if (opts_.durability == DurabilityMode::Strict && wal_) {
+        const lsn_t cur = store_.CurrentLsn();
+        if (cur > wal_->DurableLsn()) {
+            out.wait_lsn = cur;
+        }
+    }
 }
 
-Result<WhiskCallResponse> Engine::CallWhiskInternal(std::string_view module_name, std::string_view func_name,
-                                                    std::string_view args_json, bool allow_test_funcs) {
-    // Engine::Recover always initializes sql_, wal_, wasm_, and registry_ before Engine::Open returns
-    D_ASSERT(sql_ != nullptr && wal_ != nullptr && wasm_ != nullptr && registry_ != nullptr);
+Result<lsn_t> Engine::FinishCommit(bool defer_strict_push,
+                                   std::vector<SubscriptionHub::PendingPush>* deferred_pushes) {
+    const bool durable = (opts_.durability != DurabilityMode::Ephemeral);
+    const bool has_subs = sub_hub_.HasAnySubscribers();
 
-    auto cached = registry_->Get(module_name);
-    if (!cached) {
-        return MAKE_ERROR(ErrorCode::NotFound, "Whisk module '{}' not found", module_name);
-    }
+    Result<TxDiff> diff_res =
+        durable
+            ? store_.CommitTx(true)
+            : (has_subs
+                   ? store_.CommitTx(false, [this](TableId tid) { return sub_hub_.HasSubscribers(tid); })
+                   : store_.CommitTx(false));
 
-    const bool in_prod = std::find(cached->exported_funcs.begin(), cached->exported_funcs.end(), func_name) !=
-                         cached->exported_funcs.end();
-    const bool in_test = allow_test_funcs &&
-                         std::find(cached->test_funcs.begin(), cached->test_funcs.end(), func_name) !=
-                             cached->test_funcs.end();
-    if (!in_prod && !in_test) {
-        return MAKE_ERROR(ErrorCode::NotFound, "Function '{}' not found in Whisk module '{}'",
-                          func_name, module_name);
-    }
+    if (!diff_res) return std::unexpected(diff_res.error());
+    const TxDiff& diff = *diff_res;
+    if (diff.lsn == 0) return 0;
 
-    if (args_json.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
-        return MAKE_ERROR(ErrorCode::InvalidArgument, "Whisk arguments exceed maximum size");
-    }
-
-    lsn_t lsn = 0;
-    bool must_wait = false;
-    WhiskCallResponse resp;
-
-    {
-        std::lock_guard<std::mutex> lock(write_mutex_);
-        auto tx = TransactionGuard::Begin(*sql_);
-        if (!tx) {
-            return std::unexpected(tx.error());
-        }
-
-        WhiskCallContext ctx{sql_.get(), std::string(module_name), {}, std::nullopt, 0};
-        auto store = wasm_->CreateStore(&ctx);
-        if (!store) {
-            return std::unexpected(store.error());
-        }
-
-        wasmtime_instance_t instance{};
-        wasm_trap_t* trap = nullptr;
-        wasmtime_error_t* err = wasmtime_linker_instantiate(
-            wasm_->Linker(), store->Context(), cached->compiled.get(), &instance, &trap);
-        if (err) {
-            return std::unexpected(WasmRuntime::TranslateError(err));
-        }
-        if (trap) {
-            return std::unexpected(WasmRuntime::TranslateTrap(trap));
-        }
-
-        wasmtime_extern_t mem_ext{};
-        if (!wasmtime_instance_export_get(store->Context(), &instance, "memory", 6, &mem_ext) ||
-            mem_ext.kind != WASMTIME_EXTERN_MEMORY) {
-            return MAKE_ERROR(ErrorCode::WasmError, "Whisk module '{}' missing exported 'memory'", module_name);
-        }
-
-        wasmtime_extern_t alloc_ext{};
-        if (!wasmtime_instance_export_get(store->Context(), &instance, "whisk_alloc", 11, &alloc_ext) ||
-            alloc_ext.kind != WASMTIME_EXTERN_FUNC) {
-            return MAKE_ERROR(ErrorCode::WasmError, "Whisk module '{}' missing exported 'whisk_alloc'", module_name);
-        }
-
-        wasmtime_extern_t res_ptr_ext{};
-        if (!wasmtime_instance_export_get(store->Context(), &instance, "whisk_result_ptr", 16, &res_ptr_ext) ||
-            res_ptr_ext.kind != WASMTIME_EXTERN_FUNC) {
-            return MAKE_ERROR(ErrorCode::WasmError, "Whisk module '{}' missing exported 'whisk_result_ptr'",
-                              module_name);
-        }
-
-        wasmtime_extern_t res_len_ext{};
-        if (!wasmtime_instance_export_get(store->Context(), &instance, "whisk_result_len", 16, &res_len_ext) ||
-            res_len_ext.kind != WASMTIME_EXTERN_FUNC) {
-            return MAKE_ERROR(ErrorCode::WasmError, "Whisk module '{}' missing exported 'whisk_result_len'",
-                              module_name);
-        }
-
-        wasmtime_extern_t fn_ext{};
-        if (!wasmtime_instance_export_get(store->Context(), &instance, func_name.data(), func_name.size(), &fn_ext) ||
-            fn_ext.kind != WASMTIME_EXTERN_FUNC) {
-            return MAKE_ERROR(ErrorCode::NotFound, "Function '{}' not found in Whisk module '{}'",
-                              func_name, module_name);
-        }
-
-        int32_t args_ptr = 0;
-        const int32_t args_len = static_cast<int32_t>(args_json.size());
-        if (!args_json.empty()) {
-            wasmtime_val_t alloc_arg[1];
-            alloc_arg[0].kind = WASMTIME_I32;
-            alloc_arg[0].of.i32 = args_len;
-            wasmtime_val_t alloc_res[1];
-            err = wasmtime_func_call(store->Context(), &alloc_ext.of.func, alloc_arg, 1, alloc_res, 1, &trap);
-            if (err) {
-                return std::unexpected(WasmRuntime::TranslateError(err));
-            }
-            if (trap) {
-                return std::unexpected(WasmRuntime::TranslateTrap(trap));
-            }
-            if (alloc_res[0].kind != WASMTIME_I32 || alloc_res[0].of.i32 <= 0) {
-                return MAKE_ERROR(ErrorCode::WasmError, "whisk_alloc failed in module '{}'", module_name);
-            }
-            args_ptr = alloc_res[0].of.i32;
-
-            uint8_t* mem_data = wasmtime_memory_data(store->Context(), &mem_ext.of.memory);
-            const size_t mem_size = wasmtime_memory_data_size(store->Context(), &mem_ext.of.memory);
-            if (static_cast<uint64_t>(args_ptr) + args_json.size() > mem_size) {
-                return MAKE_ERROR(ErrorCode::WasmError, "whisk_alloc returned out-of-bounds pointer in module '{}'",
-                                  module_name);
-            }
-            std::memcpy(mem_data + args_ptr, args_json.data(), args_json.size());
-        }
-
-        wasmtime_val_t call_args[2];
-        call_args[0].kind = WASMTIME_I32;
-        call_args[0].of.i32 = args_ptr;
-        call_args[1].kind = WASMTIME_I32;
-        call_args[1].of.i32 = args_len;
-        wasmtime_val_t call_res[1];
-        err = wasmtime_func_call(store->Context(), &fn_ext.of.func, call_args, 2, call_res, 1, &trap);
-        const uint64_t fuel_used = store->ConsumedFuel();
-        if (err) {
-            return std::unexpected(WasmRuntime::TranslateError(err));
-        }
-        if (trap) {
-            return std::unexpected(WasmRuntime::TranslateTrap(trap));
-        }
-        if (call_res[0].kind != WASMTIME_I32) {
-            return MAKE_ERROR(ErrorCode::WasmError, "Whisk '{}.{}' did not return i32 status",
-                              module_name, func_name);
-        }
-        const int32_t rc = call_res[0].of.i32;
-
-        wasmtime_val_t ptr_res[1];
-        err = wasmtime_func_call(store->Context(), &res_ptr_ext.of.func, nullptr, 0, ptr_res, 1, &trap);
-        if (err) {
-            return std::unexpected(WasmRuntime::TranslateError(err));
-        }
-        if (trap) {
-            return std::unexpected(WasmRuntime::TranslateTrap(trap));
-        }
-        wasmtime_val_t len_res[1];
-        err = wasmtime_func_call(store->Context(), &res_len_ext.of.func, nullptr, 0, len_res, 1, &trap);
-        if (err) {
-            return std::unexpected(WasmRuntime::TranslateError(err));
-        }
-        if (trap) {
-            return std::unexpected(WasmRuntime::TranslateTrap(trap));
-        }
-
-        if (ptr_res[0].kind != WASMTIME_I32 || len_res[0].kind != WASMTIME_I32) {
-            return MAKE_ERROR(ErrorCode::WasmError, "Invalid result buffer metadata from Whisk '{}.{}'",
-                              module_name, func_name);
-        }
-        const int32_t out_ptr = ptr_res[0].of.i32;
-        const int32_t out_len = len_res[0].of.i32;
-
-        // Re-query guest memory after the call in case linear memory grew
-        const uint8_t* mem_data = wasmtime_memory_data(store->Context(), &mem_ext.of.memory);
-        const size_t mem_size = wasmtime_memory_data_size(store->Context(), &mem_ext.of.memory);
-        if (out_ptr < 0 || out_len < 0 ||
-            static_cast<uint64_t>(out_ptr) + static_cast<uint64_t>(out_len) > mem_size) {
-            return MAKE_ERROR(ErrorCode::WasmError, "Whisk '{}.{}' returned out-of-bounds result buffer",
-                              module_name, func_name);
-        }
-        std::string output_str(reinterpret_cast<const char*>(mem_data + out_ptr),
-                               static_cast<size_t>(out_len));
-
-        if (rc != 0) {
-            return MAKE_ERROR(ErrorCode::WasmError, "Whisk '{}.{}' failed (rc={}): {}",
-                              module_name, func_name, rc, output_str);
-        }
-
-        auto batch = AppendSqlBatchLocked(*tx, ctx.mutating_statements);
-        if (!batch) {
-            return std::unexpected(batch.error());
-        }
-        lsn = batch->first;
-        must_wait = batch->second;
-
-        resp.result_json = std::move(output_str);
-        resp.fuel_used = fuel_used;
-    }
-
-    if (must_wait) {
-        auto durable = wal_->WaitDurable(lsn);
-        if (!durable) {
-            return std::unexpected(durable.error());
+    // Clean up any subscriptions belonging to tables dropped in this transaction.
+    for (const auto& op : diff.ddl_ops) {
+        if (op.kind == DdlKind::DropTable) {
+            sub_hub_.RemoveTable(op.table_id);
         }
     }
-    return resp;
+
+    if (durable && wal_) {
+        if (auto wr = wal_->AppendTxDiff(diff); !wr) return std::unexpected(wr.error());
+    }
+
+    if (has_subs) {
+        if (defer_strict_push && opts_.durability == DurabilityMode::Strict && deferred_pushes) {
+            sub_hub_.CollectDiffPushes(diff, *deferred_pushes);
+        } else {
+            sub_hub_.BroadcastDiff(diff);
+        }
+    }
+
+    if (durable && opts_.checkpoint_wal_records > 0 && wal_ &&
+        wal_->RecordsSinceCheckpoint() >= opts_.checkpoint_wal_records) {
+        (void)Checkpoint();
+    }
+
+    return diff.lsn;
 }
 
-Result<WhiskDeleteResponse> Engine::DeleteModule(std::string_view name) {
-    D_ASSERT(sql_ != nullptr && wal_ != nullptr && registry_ != nullptr);
+Result<lsn_t> Engine::CommitEmbeddedTx() {
+    std::vector<SubscriptionHub::PendingPush> deferred;
+    const bool strict = (opts_.durability == DurabilityMode::Strict && wal_ != nullptr);
+    auto lsn_res = FinishCommit(strict, strict ? &deferred : nullptr);
+    if (!lsn_res) return std::unexpected(lsn_res.error());
+    if (strict && *lsn_res > 0) {
+        if (auto wr = wal_->WaitDurable(*lsn_res); !wr) {
+            return std::unexpected(wr.error());
+        }
+        for (auto& p : deferred) {
+            if (p.sink) p.sink(std::move(p.body));
+        }
+    }
+    return *lsn_res;
+}
+
+Result<TableId> Engine::CreateTable(std::string name,
+                                    std::vector<ColumnDef> columns,
+                                    std::vector<IndexDef> extra_indexes) {
+    store_.BeginTx();
+    auto res = store_.CreateTable(std::move(name), std::move(columns), std::move(extra_indexes));
+    if (!res) {
+        store_.RollbackTx();
+        return res;
+    }
+    auto lsn_res = CommitEmbeddedTx();
+    if (!lsn_res) return std::unexpected(lsn_res.error());
+    return *res;
+}
+
+Result<void> Engine::DropTable(TableId table_id) {
+    store_.BeginTx();
+    auto res = store_.DropTable(table_id);
+    if (!res) {
+        store_.RollbackTx();
+        return res;
+    }
+    auto lsn_res = CommitEmbeddedTx();
+    if (!lsn_res) return std::unexpected(lsn_res.error());
+    sub_hub_.RemoveTable(table_id);
+    return {};
+}
+
+Result<IndexId> Engine::CreateIndex(TableId table_id, std::string name, ColId col_id, IndexKind kind) {
+    store_.BeginTx();
+    auto res = store_.CreateIndex(table_id, std::move(name), col_id, kind);
+    if (!res) {
+        store_.RollbackTx();
+        return res;
+    }
+    auto lsn_res = CommitEmbeddedTx();
+    if (!lsn_res) return std::unexpected(lsn_res.error());
+    return *res;
+}
+
+Result<void> Engine::DropIndex(TableId table_id, IndexId index_id) {
+    store_.BeginTx();
+    auto res = store_.DropIndex(table_id, index_id);
+    if (!res) {
+        store_.RollbackTx();
+        return res;
+    }
+    auto lsn_res = CommitEmbeddedTx();
+    if (!lsn_res) return std::unexpected(lsn_res.error());
+    return {};
+}
+
+Result<void> Engine::AlterTableAddColumn(TableId table_id, ColumnDef col, Value default_val) {
+    store_.BeginTx();
+    auto res = store_.AlterTableAddColumn(table_id, std::move(col), std::move(default_val));
+    if (!res) {
+        store_.RollbackTx();
+        return res;
+    }
+    auto lsn_res = CommitEmbeddedTx();
+    if (!lsn_res) return std::unexpected(lsn_res.error());
+    return {};
+}
+
+Result<void> Engine::AlterTableDropColumn(TableId table_id, ColId col_id) {
+    store_.BeginTx();
+    auto res = store_.AlterTableDropColumn(table_id, col_id);
+    if (!res) {
+        store_.RollbackTx();
+        return res;
+    }
+    auto lsn_res = CommitEmbeddedTx();
+    if (!lsn_res) return std::unexpected(lsn_res.error());
+    return {};
+}
+
+Result<void> Engine::AlterTableRenameTable(TableId table_id, std::string new_name) {
+    store_.BeginTx();
+    auto res = store_.AlterTableRenameTable(table_id, std::move(new_name));
+    if (!res) {
+        store_.RollbackTx();
+        return res;
+    }
+    auto lsn_res = CommitEmbeddedTx();
+    if (!lsn_res) return std::unexpected(lsn_res.error());
+    return {};
+}
+
+Result<void> Engine::AlterTableRenameColumn(TableId table_id, ColId col_id, std::string new_name) {
+    store_.BeginTx();
+    auto res = store_.AlterTableRenameColumn(table_id, col_id, std::move(new_name));
+    if (!res) {
+        store_.RollbackTx();
+        return res;
+    }
+    auto lsn_res = CommitEmbeddedTx();
+    if (!lsn_res) return std::unexpected(lsn_res.error());
+    return {};
+}
+
+#ifndef WHISKDB_DISABLE_SQL
+Result<SqlResult> Engine::ExecuteSql(std::string_view sql) {
+    store_.BeginTx();
+    auto res = SqlFrontend::Execute(store_, sql);
+    if (!res) {
+        store_.RollbackTx();
+        return res;
+    }
+    auto lsn_res = CommitEmbeddedTx();
+    if (!lsn_res) return std::unexpected(lsn_res.error());
+    return *res;
+}
+#endif
+
+Result<RowPointer> Engine::InsertRow(TableId table_id, std::span<const uint8_t> wbin) {
+    store_.BeginTx();
+    auto res = store_.InsertRow(table_id, wbin);
+    if (!res) {
+        store_.RollbackTx();
+        return res;
+    }
+    auto lsn_res = CommitEmbeddedTx();
+    if (!lsn_res) return std::unexpected(lsn_res.error());
+    return *res;
+}
+
+Result<uint32_t> Engine::InsertBatch(TableId table_id, std::span<const uint8_t> packed_wbin) {
+    store_.BeginTx();
+    auto res = store_.InsertBatch(table_id, packed_wbin);
+    if (!res) {
+        store_.RollbackTx();
+        return res;
+    }
+    auto lsn_res = CommitEmbeddedTx();
+    if (!lsn_res) return std::unexpected(lsn_res.error());
+    return *res;
+}
+
+Result<bool> Engine::UpdateByUniqueIndex(TableId table_id, IndexId index_id, std::span<const uint8_t> wbin) {
+    store_.BeginTx();
+    auto res = store_.UpdateByUniqueIndex(table_id, index_id, wbin);
+    if (!res) {
+        store_.RollbackTx();
+        return res;
+    }
+    auto lsn_res = CommitEmbeddedTx();
+    if (!lsn_res) return std::unexpected(lsn_res.error());
+    return *res;
+}
+
+Result<uint32_t> Engine::UpdateBatchByUniqueIndex(TableId table_id, IndexId index_id,
+                                                  std::span<const uint8_t> packed_wbin) {
+    store_.BeginTx();
+    auto res = store_.UpdateBatchByUniqueIndex(table_id, index_id, packed_wbin);
+    if (!res) {
+        store_.RollbackTx();
+        return res;
+    }
+    auto lsn_res = CommitEmbeddedTx();
+    if (!lsn_res) return std::unexpected(lsn_res.error());
+    return *res;
+}
+
+Result<uint32_t> Engine::DeleteByIndexPoint(TableId table_id, IndexId index_id, const KeyView& key) {
+    store_.BeginTx();
+    auto res = store_.DeleteByIndexPoint(table_id, index_id, key);
+    if (!res) {
+        store_.RollbackTx();
+        return res;
+    }
+    auto lsn_res = CommitEmbeddedTx();
+    if (!lsn_res) return std::unexpected(lsn_res.error());
+    return *res;
+}
+
+Result<void> Engine::ClearTable(TableId table_id) {
+    store_.BeginTx();
+    auto res = store_.ClearTable(table_id);
+    if (!res) {
+        store_.RollbackTx();
+        return res;
+    }
+    auto lsn_res = CommitEmbeddedTx();
+    if (!lsn_res) return std::unexpected(lsn_res.error());
+    return {};
+}
+
+Result<PreparedModule> Engine::PreparePublishOffActor(std::string_view name,
+                                                      std::span<const uint8_t> wasm_bytes) {
     if (name.empty()) {
         return MAKE_ERROR(ErrorCode::InvalidArgument, "Module name cannot be empty");
     }
+    auto rt_res = EnsureWasmRuntime();
+    if (!rt_res) return std::unexpected(rt_res.error());
 
-    lsn_t lsn = 0;
-    bool must_wait = false;
-    {
-        std::lock_guard<std::mutex> lock(write_mutex_);
-        if (!registry_->Get(name)) {
-            return MAKE_ERROR(ErrorCode::NotFound, "Whisk module '{}' not found", name);
-        }
+    std::string sha = Sha256Hex(wasm_bytes);
+    auto compiled_res = (*rt_res)->CompileModule(wasm_bytes, sha);
+    if (!compiled_res) return std::unexpected(compiled_res.error());
 
-        auto tx = TransactionGuard::Begin(*sql_);
-        if (!tx) {
-            return std::unexpected(tx.error());
-        }
-
-        std::vector<DecodedStatement> wal_log;
-        auto removed = SystemCatalog::RemoveModule(*sql_, name, &wal_log);
-        if (!removed) {
-            return std::unexpected(removed.error());
-        }
-
-        auto batch = AppendSqlBatchLocked(*tx, wal_log);
-        if (!batch) {
-            return std::unexpected(batch.error());
-        }
-        lsn = batch->first;
-        must_wait = batch->second;
-        registry_->Remove(name);
-    }
-
-    if (must_wait) {
-        auto durable = wal_->WaitDurable(lsn);
-        if (!durable) {
-            return std::unexpected(durable.error());
-        }
-    }
-
-    WhiskDeleteResponse resp;
-    resp.module_name = std::string(name);
-    resp.deleted = true;
-    return resp;
+    return PreparedModule{
+        .name = std::string(name),
+        .sha256 = std::move(sha),
+        .wasm_bytes = std::vector<uint8_t>(wasm_bytes.begin(), wasm_bytes.end()),
+        .compiled = std::move(*compiled_res),
+    };
 }
 
-Result<WhiskListResponse> Engine::ListModules() {
-    // Engine::Recover always initializes registry_ before Engine::Open returns
-    D_ASSERT(registry_ != nullptr);
-    auto cached_list = registry_->List();
-    WhiskListResponse resp;
-    resp.modules.reserve(cached_list.size());
-    for (auto& mod : cached_list) {
-        WhiskModuleSummary summary;
-        summary.name = std::move(mod.name);
-        summary.version = mod.version;
-        summary.sha256 = std::move(mod.sha256);
-        summary.exported_funcs = std::move(mod.exported_funcs);
-        summary.updated_at = mod.updated_at;
-        resp.modules.push_back(std::move(summary));
+Result<ModuleInfo> Engine::InstallPreparedModule(
+    PreparedModule prepared,
+    bool defer_strict_push,
+    std::vector<SubscriptionHub::PendingPush>* deferred_pushes,
+    lsn_t* out_wait_lsn) {
+    if (out_wait_lsn) *out_wait_lsn = 0;
+
+    auto reg_res = EnsureWasm();
+    if (!reg_res) return std::unexpected(reg_res.error());
+
+    const bool strict = (opts_.durability == DurabilityMode::Strict && wal_ != nullptr);
+    std::vector<SubscriptionHub::PendingPush> local_deferred;
+    auto* push_target = defer_strict_push ? deferred_pushes : (strict ? &local_deferred : nullptr);
+
+    store_.BeginTx();
+    auto pub_res = (*reg_res)->InstallPrepared(store_, std::move(prepared));
+    if (!pub_res) {
+        store_.RollbackTx();
+        return pub_res;
     }
-    return resp;
+
+    auto lsn_res = FinishCommit(strict, push_target);
+    if (!lsn_res) return std::unexpected(lsn_res.error());
+
+    lsn_t final_lsn = *lsn_res;
+
+    if (opts_.durability != DurabilityMode::Ephemeral && wal_) {
+        const PersistentModule* installed = (*reg_res)->Find(pub_res->name);
+        const lsn_t mod_lsn = store_.CurrentLsn() + 1;
+        store_.SetCurrentLsn(mod_lsn);
+        PersistedModuleRecord rec{
+            .name = pub_res->name,
+            .version = pub_res->version,
+            .sha256 = pub_res->sha256,
+            .wasm_bytes = installed ? installed->wasm_bytes : std::vector<uint8_t>{},
+            .updated_at_us = pub_res->updated_at_us,
+        };
+        std::vector<uint8_t> payload;
+        EncodeModulePublishWal(rec, payload);
+        if (auto wr = wal_->AppendRaw(mod_lsn, WalRecordType::ModulePublish, std::move(payload)); !wr) {
+            return std::unexpected(wr.error());
+        }
+        final_lsn = mod_lsn;
+    }
+
+    if (defer_strict_push) {
+        if (out_wait_lsn) *out_wait_lsn = final_lsn;
+    } else if (strict && final_lsn > 0) {
+        if (auto dr = wal_->WaitDurable(final_lsn); !dr) {
+            return std::unexpected(dr.error());
+        }
+        for (auto& p : local_deferred) {
+            if (p.sink) p.sink(std::move(p.body));
+        }
+    }
+
+    return *pub_res;
 }
 
-Result<std::vector<std::string>> Engine::ListModuleTestFuncs(std::string_view module_name) const {
-    D_ASSERT(registry_ != nullptr);
-    auto cached = registry_->Get(module_name);
-    if (!cached) {
+Result<ModuleInfo> Engine::PublishModule(std::string_view name, std::span<const uint8_t> wasm_bytes) {
+    auto prep = PreparePublishOffActor(name, wasm_bytes);
+    if (!prep) return std::unexpected(prep.error());
+    return InstallPreparedModule(std::move(*prep), false, nullptr, nullptr);
+}
+
+Result<std::vector<uint8_t>> Engine::CallWhisk(std::string_view module_name,
+                                               std::string_view func_name,
+                                               std::span<const uint8_t> args) {
+    if (!module_registry_) {
         return MAKE_ERROR(ErrorCode::NotFound, "Whisk module '{}' not found", module_name);
     }
-    return cached->test_funcs;
+    std::vector<uint8_t> out;
+    store_.BeginTx();
+    auto call_res = module_registry_->Call(store_, module_name, func_name, args, out);
+    if (!call_res) {
+        store_.RollbackTx();
+        return std::unexpected(call_res.error());
+    }
+    auto lsn_res = CommitEmbeddedTx();
+    if (!lsn_res) return std::unexpected(lsn_res.error());
+    return out;
 }
 
-SqlEngine::CacheStats Engine::GetSqlCacheStats() const {
-    // Engine::Recover always initializes sql_ before Engine::Open returns
-    D_ASSERT(sql_ != nullptr);
-    return sql_->GetCacheStats();
+Result<std::vector<uint8_t>> Engine::CallWhiskTest(std::string_view module_name,
+                                                   std::string_view test_func_name) {
+    if (!module_registry_) {
+        return MAKE_ERROR(ErrorCode::NotFound, "Whisk module '{}' not found", module_name);
+    }
+    std::vector<uint8_t> out;
+    store_.BeginTx();
+    auto call_res = module_registry_->CallTest(store_, module_name, test_func_name, out);
+    store_.RollbackTx();
+    if (!call_res) {
+        return std::unexpected(call_res.error());
+    }
+    return out;
 }
 
-std::string Engine::GetStatsJson() const {
-    D_ASSERT(sql_ != nullptr && wal_ != nullptr && registry_ != nullptr);
-    const auto cache = sql_->GetCacheStats();
-#ifndef WHISKDB_VERSION
-#define WHISKDB_VERSION "0.1.0"
-#endif
-    return std::format(
-        "{{\"version\":\"{}\",\"durability\":\"{}\",\"port\":{},\"modules_loaded\":{},"
-        "\"last_lsn\":{},\"records_since_checkpoint\":{},\"sql_cache\":{{\"hits\":{},\"misses\":{},"
-        "\"size\":{}}}}}",
-        WHISKDB_VERSION, ToString(options_.durability), Port(), registry_->Size(),
-        wal_->LastLsn(), records_since_checkpoint_.load(std::memory_order_relaxed),
-        cache.hits, cache.misses, cache.size);
+std::vector<std::string> Engine::ListModuleTestFuncs(std::string_view module_name) const {
+    if (!module_registry_) return {};
+    return module_registry_->ListTestFuncs(module_name);
 }
 
-Result<std::pair<lsn_t, bool>> Engine::AppendSqlBatchLocked(TransactionGuard& tx,
-                                                            std::span<const DecodedStatement> statements) {
-    if (statements.empty()) {
-        auto committed = tx.Commit();
-        if (!committed) {
-            return std::unexpected(committed.error());
-        }
-        return std::make_pair(lsn_t{0}, false);
+Result<std::vector<FuncMeta>> Engine::GetModuleFuncMeta(std::string_view module_name) const {
+    if (!module_registry_) {
+        return MAKE_ERROR(ErrorCode::NotFound, "Whisk module '{}' not found", module_name);
     }
-
-    thread_local std::vector<uint8_t> payload;
-    payload.clear();
-    EncodeStatementBatch(payload, statements);
-
-    auto appended = wal_->AppendNoWait(WalRecordType::SqlBatch, payload);
-    if (!appended) {
-        LOG_ERROR("WAL append failed for batch: {}", appended.error());
-        return std::unexpected(appended.error());
+    const PersistentModule* mod = module_registry_->Find(module_name);
+    if (!mod) {
+        return MAKE_ERROR(ErrorCode::NotFound, "Whisk module '{}' not found", module_name);
     }
-    lsn_t lsn = *appended;
-    bool must_wait = true;
-
-    auto committed = tx.Commit();
-    if (!committed) {
-        return std::unexpected(committed.error());
-    }
-
-    records_since_checkpoint_.fetch_add(1, std::memory_order_relaxed);
-    const bool auto_checkpoint = options_.durability != DurabilityMode::MemoryOnly &&
-                                 options_.checkpoint_wal_records > 0 &&
-                                 records_since_checkpoint_.load(std::memory_order_relaxed) >=
-                                     options_.checkpoint_wal_records;
-    if (auto_checkpoint) {
-        auto checkpointed = CheckpointLocked();
-        if (!checkpointed) {
-            LOG_WARN("Automatic checkpoint failed: {}", checkpointed.error());
-        } else {
-            must_wait = false;  // the snapshot already covers this record
-        }
-    }
-    return std::make_pair(lsn, must_wait);
+    return mod->func_metas;
 }
 
-Result<lsn_t> Engine::CheckpointLocked() {
-    if (options_.durability == DurabilityMode::MemoryOnly) {
-        return MAKE_ERROR(ErrorCode::InvalidArgument, "snapshots are disabled in memory_only mode");
+Result<void> Engine::DeleteModule(std::string_view name) {
+    if (!module_registry_ || !module_registry_->Remove(name)) {
+        return MAKE_ERROR(ErrorCode::NotFound, "Whisk module '{}' not found", name);
     }
-    auto flushed = wal_->Flush();
-    if (!flushed) {
-        return std::unexpected(flushed.error());
-    }
-    const lsn_t lsn = wal_->LastLsn();
-    auto bytes = sql_->Serialize();
-    if (!bytes) {
-        return std::unexpected(bytes.error());
-    }
-    auto saved = SnapshotManager::Save(SnapshotPath(), lsn, *bytes);
-    if (!saved) {
-        return std::unexpected(saved.error());
-    }
-    // Only after the snapshot is durable is it safe to drop the WAL it replaces
-    auto reset = wal_->Reset(lsn + 1);
-    if (!reset) {
-        return std::unexpected(reset.error());
-    }
-    records_since_checkpoint_ = 0;
-    LOG_INFO("Checkpoint complete at LSN {} ({} bytes)", lsn, bytes->size());
-    return lsn;
-}
-
-Result<lsn_t> Engine::Checkpoint() {
-    std::lock_guard<std::mutex> lock(write_mutex_);
-    return CheckpointLocked();
-}
-
-Response Engine::Handle(const Request& request) {
-    const auto started = std::chrono::steady_clock::now();
-    const auto elapsed_us = [&started]() {
-        return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
-                                         std::chrono::steady_clock::now() - started)
-                                         .count());
-    };
-
-    Response response;
-    switch (request.opcode) {
-    case Opcode::Ping:
-        response.payload = ToBytes("PONG");
-        break;
-    case Opcode::SqlQuery: {
-        auto statement = DecodeStatement(request.payload);
-        if (!statement) {
-            return ErrorResponse(statement.error(), elapsed_us());
+    if (opts_.durability != DurabilityMode::Ephemeral && wal_) {
+        const lsn_t del_lsn = store_.CurrentLsn() + 1;
+        store_.SetCurrentLsn(del_lsn);
+        std::vector<uint8_t> payload;
+        WbinWriter w(payload);
+        w.WriteString(name);
+        if (auto wr = wal_->AppendRaw(del_lsn, WalRecordType::ModuleDelete, std::move(payload)); !wr) {
+            return wr;
         }
-        auto result = ExecuteSql(statement->sql, statement->params);
-        if (!result) {
-            return ErrorResponse(result.error(), elapsed_us());
+        if (opts_.durability == DurabilityMode::Strict) {
+            return wal_->WaitDurable(del_lsn);
         }
-        result->exec_us = elapsed_us();
-        EncodeQueryResult(response.payload, *result);
-        break;
     }
-    case Opcode::WhiskPublish: {
-        auto req = DecodeWhiskPublishRequest(request.payload);
-        if (!req) {
-            return ErrorResponse(req.error(), elapsed_us());
-        }
-        auto result = PublishModule(req->module_name, req->wasm_bytes);
-        if (!result) {
-            return ErrorResponse(result.error(), elapsed_us());
-        }
-        EncodeWhiskPublishResponse(response.payload, *result);
-        break;
-    }
-    case Opcode::WhiskCall: {
-        auto req = DecodeWhiskCallRequest(request.payload);
-        if (!req) {
-            return ErrorResponse(req.error(), elapsed_us());
-        }
-        auto result = CallWhisk(req->module_name, req->func_name, req->args_json);
-        if (!result) {
-            return ErrorResponse(result.error(), elapsed_us());
-        }
-        EncodeWhiskCallResponse(response.payload, *result);
-        break;
-    }
-    case Opcode::WhiskList: {
-        if (!request.payload.empty()) {
-            return ErrorResponse(Error(ErrorCode::ProtocolError, "WhiskList request payload must be empty"),
-                                 elapsed_us());
-        }
-        auto result = ListModules();
-        if (!result) {
-            return ErrorResponse(result.error(), elapsed_us());
-        }
-        EncodeWhiskListResponse(response.payload, *result);
-        break;
-    }
-    case Opcode::Logs: {
-        auto req = DecodeLogsRequest(request.payload);
-        if (!req) {
-            return ErrorResponse(req.error(), elapsed_us());
-        }
-        std::string text;
-        for (const auto& line : Logger::GetRecentLogs(req->limit)) {
-            text += line;
-            text += '\n';
-        }
-        response.payload = ToBytes(text);
-        break;
-    }
-    case Opcode::Snapshot: {
-        auto lsn = Checkpoint();
-        if (!lsn) {
-            return ErrorResponse(lsn.error(), elapsed_us());
-        }
-        response.payload = ToBytes(std::format("snapshot saved at LSN {}", *lsn));
-        break;
-    }
-    case Opcode::WhiskDelete: {
-        auto req = DecodeWhiskDeleteRequest(request.payload);
-        if (!req) {
-            return ErrorResponse(req.error(), elapsed_us());
-        }
-        auto result = DeleteModule(req->module_name);
-        if (!result) {
-            return ErrorResponse(result.error(), elapsed_us());
-        }
-        EncodeWhiskDeleteResponse(response.payload, *result);
-        break;
-    }
-    case Opcode::Stats: {
-        if (!request.payload.empty()) {
-            return ErrorResponse(Error(ErrorCode::ProtocolError, "Stats request payload must be empty"),
-                                 elapsed_us());
-        }
-        response.payload = ToBytes(GetStatsJson());
-        break;
-    }
-    default:
-        return ErrorResponse(Error(ErrorCode::NotImplemented, "opcode not available in this version"),
-                             elapsed_us());
-    }
-    response.exec_us = elapsed_us();
-    return response;
-}
-
-Result<void> Engine::StartServer() {
-    if (server_) {
-        return MAKE_ERROR(ErrorCode::AlreadyExists, "server already running");
-    }
-    server_ = std::make_unique<Server>(
-        options_.host, options_.port, [this](const Request& request) { return Handle(request); },
-        options_.io_threads);
-    auto started = server_->Start();
-    if (!started) {
-        server_.reset();
-        return started;
-    }
-    LOG_INFO("WhiskDB listening on {}:{}", options_.host, server_->Port());
     return {};
 }
 
-void Engine::StopServer() {
-    if (server_) {
-        server_->Stop();
-        server_.reset();
-    }
+std::vector<ModuleInfo> Engine::ListModules() const {
+    if (!module_registry_) return {};
+    return module_registry_->List();
 }
 
-uint16_t Engine::Port() const {
-    return server_ ? server_->Port() : options_.port;
+std::vector<PersistedModuleRecord> Engine::CollectPersistedModules() const {
+    std::vector<PersistedModuleRecord> out;
+    if (!module_registry_) return out;
+    for (const auto& info : module_registry_->List()) {
+        if (const PersistentModule* m = module_registry_->Find(info.name)) {
+            out.push_back(PersistedModuleRecord{
+                .name = m->name,
+                .version = m->version,
+                .sha256 = m->sha256,
+                .wasm_bytes = m->wasm_bytes,
+                .updated_at_us = m->updated_at_us,
+            });
+        }
+    }
+    return out;
+}
+
+Result<lsn_t> Engine::Checkpoint() {
+    if (opts_.durability == DurabilityMode::Ephemeral || !snapshots_) {
+        return store_.CurrentLsn();
+    }
+    if (wal_) {
+        if (auto r = wal_->FlushAndSync(); !r) return std::unexpected(r.error());
+    }
+    auto snap_lsn = snapshots_->SaveSnapshot(store_, CollectPersistedModules());
+    if (!snap_lsn) return snap_lsn;
+    if (wal_) {
+        if (auto r = wal_->PruneUpTo(*snap_lsn); !r) return std::unexpected(r.error());
+    }
+    (void)snapshots_->PruneOlderThan(*snap_lsn);
+    return *snap_lsn;
+}
+
+EngineStats Engine::Stats() const noexcept {
+    return EngineStats{
+        .current_lsn = store_.CurrentLsn(),
+        .durable_lsn = wal_ ? wal_->DurableLsn() : store_.CurrentLsn(),
+        .table_count = static_cast<uint32_t>(store_.TableCount()),
+        .module_count = module_registry_ ? static_cast<uint32_t>(module_registry_->Size()) : 0,
+        .active_subscriptions = static_cast<uint32_t>(sub_hub_.TotalSubscriptions()),
+        .durability = opts_.durability,
+        .wal_records_since_checkpoint = wal_ ? wal_->RecordsSinceCheckpoint() : 0,
+    };
+}
+
+void Engine::OnSessionClosed(SessionId session_id) {
+    sub_hub_.UnsubscribeSession(session_id);
+}
+
+// -----------------------------------------------------------------------------
+// Wire Protocol v2 Dispatcher
+// -----------------------------------------------------------------------------
+HandledResult Engine::HandleInstallPreparedModule(
+    uint32_t req_id,
+    Result<PreparedModule> prepared_res,
+    std::chrono::steady_clock::time_point started_at) {
+    HandledResult out;
+    out.response.req_id = req_id;
+    out.response.status = ErrorCode::Ok;
+
+    auto fail = [&](const Error& err) -> HandledResult {
+        out.response.status = err.Code();
+        out.response.exec_us = ElapsedUs(started_at);
+        out.response.payload.clear();
+        EncodeErrorPayload(out.response.payload, err);
+        return out;
+    };
+
+    if (!prepared_res) {
+        return fail(prepared_res.error());
+    }
+
+    lsn_t wait_lsn = 0;
+    auto pub_res = InstallPreparedModule(std::move(*prepared_res), true, &out.pending_pushes, &wait_lsn);
+    if (!pub_res) {
+        return fail(pub_res.error());
+    }
+    if (wait_lsn > 0) {
+        out.wait_lsn = wait_lsn;
+    } else {
+        ApplyStrictReadWait(out);
+    }
+
+    EncodePublishReply(*pub_res, out.response.payload);
+    out.response.exec_us = ElapsedUs(started_at);
+    return out;
+}
+
+HandledResult Engine::HandleRequest(SessionId session_id, const Request& req, const PushSink& session_sink) {
+    const auto t0 = std::chrono::steady_clock::now();
+    HandledResult out;
+    out.response.req_id = req.req_id;
+    out.response.status = ErrorCode::Ok;
+
+    auto fail = [&](const Error& err) -> HandledResult {
+        out.response.status = err.Code();
+        out.response.exec_us = ElapsedUs(t0);
+        out.response.payload.clear();
+        EncodeErrorPayload(out.response.payload, err);
+        return out;
+    };
+
+    WbinReader r(req.payload);
+
+    switch (req.opcode) {
+        case Opcode::Ping: {
+            out.response.payload = {'P', 'O', 'N', 'G'};
+            out.response.exec_us = ElapsedUs(t0);
+            return out;
+        }
+
+        case Opcode::Stats: {
+            const EngineStats st = Stats();
+            WbinWriter w(out.response.payload);
+            w.WriteU64(st.current_lsn);
+            w.WriteU64(st.durable_lsn);
+            w.WriteU32(st.table_count);
+            w.WriteU32(st.module_count);
+            w.WriteU32(st.active_subscriptions);
+            w.WriteU8(static_cast<uint8_t>(st.durability));
+            w.WriteU64(st.wal_records_since_checkpoint);
+            out.response.exec_us = ElapsedUs(t0);
+            return out;
+        }
+
+        case Opcode::ListSchema: {
+            auto schemas = store_.ListSchemas();
+            WbinWriter w(out.response.payload);
+            w.WriteU32(static_cast<uint32_t>(schemas.size()));
+            for (const TableSchema* s : schemas) {
+                s->Encode(out.response.payload);
+            }
+            ApplyStrictReadWait(out);
+            out.response.exec_us = ElapsedUs(t0);
+            return out;
+        }
+
+        case Opcode::CreateTable: {
+            std::string_view tname;
+            uint16_t col_count = 0;
+            if (!r.ReadStringView(tname) || !r.ReadU16(col_count)) {
+                return fail(Error(ErrorCode::ProtocolError, "Malformed CreateTable payload"));
+            }
+            std::vector<ColumnDef> cols;
+            cols.reserve(col_count);
+            for (uint16_t i = 0; i < col_count; ++i) {
+                std::string_view cname;
+                uint8_t ctype = 0, flags = 0;
+                if (!r.ReadStringView(cname) || !r.ReadU8(ctype) || !r.ReadU8(flags)) {
+                    return fail(Error(ErrorCode::ProtocolError, "Truncated ColumnDef"));
+                }
+                if (!IsValidColumnTypeU8(ctype)) {
+                    return fail(Error(ErrorCode::ProtocolError, "Invalid ColumnType in CreateTable"));
+                }
+                cols.push_back(ColumnDef{
+                    .name = std::string(cname),
+                    .type = static_cast<ColumnType>(ctype),
+                    .nullable = (flags & 0x01) != 0,
+                    .primary_key = (flags & 0x02) != 0,
+                    .auto_inc = (flags & 0x04) != 0,
+                });
+            }
+            uint16_t extra_idx = 0;
+            std::vector<IndexDef> idxs;
+            if (r.Remaining() >= 2 && r.ReadU16(extra_idx)) {
+                idxs.reserve(extra_idx);
+                for (uint16_t i = 0; i < extra_idx; ++i) {
+                    std::string_view iname;
+                    ColId cid = 0;
+                    uint8_t ikind = 0;
+                    if (!r.ReadStringView(iname) || !r.ReadU16(cid) || !r.ReadU8(ikind)) {
+                        return fail(Error(ErrorCode::ProtocolError, "Truncated IndexDef"));
+                    }
+                    idxs.push_back(IndexDef{kInvalidIndexId, std::string(iname), cid, static_cast<IndexKind>(ikind)});
+                }
+            }
+
+            store_.BeginTx();
+            auto tid_res = store_.CreateTable(std::string(tname), std::move(cols), std::move(idxs));
+            if (!tid_res) {
+                store_.RollbackTx();
+                return fail(tid_res.error());
+            }
+            auto lsn_res = FinishCommit(true, &out.pending_pushes);
+            if (!lsn_res) return fail(lsn_res.error());
+            out.wait_lsn = *lsn_res;
+
+            WbinWriter w(out.response.payload);
+            w.WriteU32(*tid_res);
+            store_.GetTable(*tid_res)->Schema().Encode(out.response.payload);
+            out.response.exec_us = ElapsedUs(t0);
+            return out;
+        }
+
+        case Opcode::DropTable: {
+            TableId tid = 0;
+            if (!r.ReadU32(tid)) return fail(Error(ErrorCode::ProtocolError, "Missing table_id"));
+            store_.BeginTx();
+            auto res = store_.DropTable(tid);
+            if (!res) { store_.RollbackTx(); return fail(res.error()); }
+            auto lsn_res = FinishCommit(true, &out.pending_pushes);
+            if (!lsn_res) return fail(lsn_res.error());
+            sub_hub_.RemoveTable(tid);
+            out.wait_lsn = *lsn_res;
+            out.response.exec_us = ElapsedUs(t0);
+            return out;
+        }
+
+        case Opcode::CreateIndex: {
+            TableId tid = 0;
+            std::string_view iname;
+            ColId cid = 0;
+            uint8_t ikind = 0;
+            if (!r.ReadU32(tid) || !r.ReadStringView(iname) || !r.ReadU16(cid) || !r.ReadU8(ikind)) {
+                return fail(Error(ErrorCode::ProtocolError, "Malformed CreateIndex payload"));
+            }
+            store_.BeginTx();
+            auto res = store_.CreateIndex(tid, std::string(iname), cid, static_cast<IndexKind>(ikind));
+            if (!res) { store_.RollbackTx(); return fail(res.error()); }
+            auto lsn_res = FinishCommit(true, &out.pending_pushes);
+            if (!lsn_res) return fail(lsn_res.error());
+            out.wait_lsn = *lsn_res;
+            WbinWriter w(out.response.payload);
+            w.WriteU32(*res);
+            out.response.exec_us = ElapsedUs(t0);
+            return out;
+        }
+
+        case Opcode::DropIndex: {
+            TableId tid = 0;
+            IndexId iid = 0;
+            if (!r.ReadU32(tid) || !r.ReadU32(iid)) {
+                return fail(Error(ErrorCode::ProtocolError, "Malformed DropIndex payload"));
+            }
+            store_.BeginTx();
+            auto res = store_.DropIndex(tid, iid);
+            if (!res) { store_.RollbackTx(); return fail(res.error()); }
+            auto lsn_res = FinishCommit(true, &out.pending_pushes);
+            if (!lsn_res) return fail(lsn_res.error());
+            out.wait_lsn = *lsn_res;
+            out.response.exec_us = ElapsedUs(t0);
+            return out;
+        }
+
+        case Opcode::AlterTable: {
+            TableId tid = 0;
+            uint8_t op = 0;
+            if (!r.ReadU32(tid) || !r.ReadU8(op)) {
+                return fail(Error(ErrorCode::ProtocolError, "Malformed AlterTable payload"));
+            }
+            store_.BeginTx();
+            Result<void> alter_res{};
+            switch (op) {
+                case 1: { // AddColumn
+                    std::string_view cname;
+                    uint8_t ctype_u8 = 0, flags = 0, has_default = 0;
+                    if (!r.ReadStringView(cname) || !r.ReadU8(ctype_u8) ||
+                        !r.ReadU8(flags) || !r.ReadU8(has_default)) {
+                        store_.RollbackTx();
+                        return fail(Error(ErrorCode::ProtocolError, "Truncated AlterTable AddColumn payload"));
+                    }
+                    if (!IsValidColumnTypeU8(ctype_u8)) {
+                        store_.RollbackTx();
+                        return fail(Error(ErrorCode::ProtocolError, "Invalid ColumnType in AlterTable AddColumn"));
+                    }
+                    const auto ctype = static_cast<ColumnType>(ctype_u8);
+                    Value default_val{std::monostate{}};
+                    if (has_default != 0) {
+                        auto dv = ReadTypedWbinValue(r, ctype);
+                        if (!dv) {
+                            store_.RollbackTx();
+                            return fail(dv.error());
+                        }
+                        default_val = std::move(*dv);
+                    }
+                    ColumnDef col{
+                        .name = std::string(cname),
+                        .type = ctype,
+                        .nullable = (flags & 0x01) != 0,
+                        .primary_key = (flags & 0x02) != 0,
+                        .auto_inc = (flags & 0x04) != 0,
+                    };
+                    alter_res = store_.AlterTableAddColumn(tid, std::move(col), std::move(default_val));
+                    break;
+                }
+                case 2: { // DropColumn
+                    ColId col_id = 0;
+                    if (!r.ReadU16(col_id)) {
+                        store_.RollbackTx();
+                        return fail(Error(ErrorCode::ProtocolError, "Truncated AlterTable DropColumn payload"));
+                    }
+                    alter_res = store_.AlterTableDropColumn(tid, col_id);
+                    break;
+                }
+                case 3: { // RenameTable
+                    std::string_view new_name;
+                    if (!r.ReadStringView(new_name)) {
+                        store_.RollbackTx();
+                        return fail(Error(ErrorCode::ProtocolError, "Truncated AlterTable RenameTable payload"));
+                    }
+                    alter_res = store_.AlterTableRenameTable(tid, std::string(new_name));
+                    break;
+                }
+                case 4: { // RenameColumn
+                    ColId col_id = 0;
+                    std::string_view new_name;
+                    if (!r.ReadU16(col_id) || !r.ReadStringView(new_name)) {
+                        store_.RollbackTx();
+                        return fail(Error(ErrorCode::ProtocolError, "Truncated AlterTable RenameColumn payload"));
+                    }
+                    alter_res = store_.AlterTableRenameColumn(tid, col_id, std::string(new_name));
+                    break;
+                }
+                default:
+                    store_.RollbackTx();
+                    return fail(Error(ErrorCode::ProtocolError, "Unknown AlterTable operation"));
+            }
+            if (!alter_res) {
+                store_.RollbackTx();
+                return fail(alter_res.error());
+            }
+            auto lsn_res = FinishCommit(true, &out.pending_pushes);
+            if (!lsn_res) return fail(lsn_res.error());
+            if (*lsn_res > 0) {
+                out.wait_lsn = *lsn_res;
+            } else {
+                ApplyStrictReadWait(out);
+            }
+            const Table* tbl = store_.GetTable(tid);
+            if (!tbl) return fail(Error(ErrorCode::Internal, "Altered table missing after commit"));
+            tbl->Schema().Encode(out.response.payload);
+            out.response.exec_us = ElapsedUs(t0);
+            return out;
+        }
+
+        case Opcode::Snapshot: {
+            auto res = Checkpoint();
+            if (!res) return fail(res.error());
+            WbinWriter w(out.response.payload);
+            w.WriteU64(*res);
+            out.response.exec_us = ElapsedUs(t0);
+            return out;
+        }
+
+        case Opcode::SqlQuery: {
+#ifndef WHISKDB_DISABLE_SQL
+            std::string_view sql;
+            if (!r.ReadStringView(sql)) {
+                return fail(Error(ErrorCode::ProtocolError, "Malformed SqlQuery payload"));
+            }
+            store_.BeginTx();
+            auto res = SqlFrontend::Execute(store_, sql);
+            if (!res) {
+                store_.RollbackTx();
+                return fail(res.error());
+            }
+            auto lsn_res = FinishCommit(true, &out.pending_pushes);
+            if (!lsn_res) return fail(lsn_res.error());
+            if (*lsn_res > 0) {
+                out.wait_lsn = *lsn_res;
+            } else {
+                ApplyStrictReadWait(out);
+            }
+            res->Encode(out.response.payload);
+            out.response.exec_us = ElapsedUs(t0);
+            return out;
+#else
+            return fail(Error(ErrorCode::NotImplemented, "SQL frontend is disabled in this build"));
+#endif
+        }
+
+        case Opcode::TableScan: {
+            TableId tid = 0;
+            if (!r.ReadU32(tid)) return fail(Error(ErrorCode::ProtocolError, "Missing table_id"));
+            out.response.payload.resize(4, 0);
+            auto cnt = store_.ScanTableToWbin(tid, out.response.payload);
+            if (!cnt) return fail(cnt.error());
+            std::memcpy(out.response.payload.data(), &*cnt, 4);
+            ApplyStrictReadWait(out);
+            out.response.exec_us = ElapsedUs(t0);
+            return out;
+        }
+
+        case Opcode::RowGet: {
+            TableId tid = 0;
+            uint64_t pk = 0;
+            if (!r.ReadU32(tid) || !r.ReadU64(pk)) {
+                return fail(Error(ErrorCode::ProtocolError, "Malformed RowGet payload"));
+            }
+            const Table* tbl = store_.GetTable(tid);
+            if (!tbl) return fail(Error(ErrorCode::TableDoesNotExist, "Table not found"));
+            std::vector<uint8_t> row_buf;
+            const bool found = store_.GetRowByPkU64Vec(tid, pk, row_buf);
+            WbinWriter w(out.response.payload);
+            if (!found) {
+                w.WriteBool(false);
+            } else {
+                w.WriteBool(true);
+                w.WriteRaw(row_buf);
+            }
+            ApplyStrictReadWait(out);
+            out.response.exec_us = ElapsedUs(t0);
+            return out;
+        }
+
+        case Opcode::RowInsert: {
+            TableId tid = 0;
+            std::span<const uint8_t> row_bytes;
+            if (!r.ReadU32(tid) || !r.ReadBytesSpan(row_bytes)) {
+                return fail(Error(ErrorCode::ProtocolError, "Malformed RowInsert payload"));
+            }
+            std::vector<uint8_t> row_mut(row_bytes.begin(), row_bytes.end());
+            store_.BeginTx();
+            auto res = store_.InsertRowMut(tid, row_mut);
+            if (!res) { store_.RollbackTx(); return fail(res.error()); }
+            auto lsn_res = FinishCommit(true, &out.pending_pushes);
+            if (!lsn_res) return fail(lsn_res.error());
+            out.wait_lsn = *lsn_res;
+            WbinWriter w(out.response.payload);
+            w.WriteBytes(row_mut);
+            out.response.exec_us = ElapsedUs(t0);
+            return out;
+        }
+
+        case Opcode::RowUpdate: {
+            TableId tid = 0;
+            IndexId iid = 0;
+            std::span<const uint8_t> row_bytes;
+            if (!r.ReadU32(tid) || !r.ReadU32(iid) || !r.ReadBytesSpan(row_bytes)) {
+                return fail(Error(ErrorCode::ProtocolError, "Malformed RowUpdate payload"));
+            }
+            store_.BeginTx();
+            auto res = store_.UpdateByUniqueIndex(tid, iid, row_bytes);
+            if (!res) { store_.RollbackTx(); return fail(res.error()); }
+            auto lsn_res = FinishCommit(true, &out.pending_pushes);
+            if (!lsn_res) return fail(lsn_res.error());
+            if (*lsn_res > 0) {
+                out.wait_lsn = *lsn_res;
+            } else {
+                ApplyStrictReadWait(out);
+            }
+            WbinWriter w(out.response.payload);
+            w.WriteBool(*res);
+            out.response.exec_us = ElapsedUs(t0);
+            return out;
+        }
+
+        case Opcode::RowDelete: {
+            TableId tid = 0;
+            IndexId iid = 0;
+            std::span<const uint8_t> key_bytes;
+            if (!r.ReadU32(tid) || !r.ReadU32(iid) || !r.ReadBytesSpan(key_bytes)) {
+                return fail(Error(ErrorCode::ProtocolError, "Malformed RowDelete payload"));
+            }
+            const Table* tbl = store_.GetTable(tid);
+            if (!tbl) return fail(Error(ErrorCode::TableDoesNotExist, "Table not found"));
+            const TypedIndex* idx = tbl->GetIndexById(iid);
+            if (!idx) return fail(Error(ErrorCode::NotFound, "Index not found"));
+            auto kr = DecodeWbinKey(idx->ColType(), key_bytes);
+            if (!kr) return fail(kr.error());
+            store_.BeginTx();
+            auto res = store_.DeleteByIndexPoint(tid, iid, *kr);
+            if (!res) { store_.RollbackTx(); return fail(res.error()); }
+            auto lsn_res = FinishCommit(true, &out.pending_pushes);
+            if (!lsn_res) return fail(lsn_res.error());
+            if (*lsn_res > 0) {
+                out.wait_lsn = *lsn_res;
+            } else {
+                ApplyStrictReadWait(out);
+            }
+            WbinWriter w(out.response.payload);
+            w.WriteU32(*res);
+            out.response.exec_us = ElapsedUs(t0);
+            return out;
+        }
+
+        case Opcode::RowsInsertBatch: {
+            TableId tid = 0;
+            std::span<const uint8_t> batch;
+            if (!r.ReadU32(tid) || !r.ReadBytesSpan(batch)) {
+                return fail(Error(ErrorCode::ProtocolError, "Malformed RowsInsertBatch payload"));
+            }
+            store_.BeginTx();
+            auto res = store_.InsertBatch(tid, batch);
+            if (!res) { store_.RollbackTx(); return fail(res.error()); }
+            auto lsn_res = FinishCommit(true, &out.pending_pushes);
+            if (!lsn_res) return fail(lsn_res.error());
+            if (*lsn_res > 0) {
+                out.wait_lsn = *lsn_res;
+            } else {
+                ApplyStrictReadWait(out);
+            }
+            WbinWriter w(out.response.payload);
+            w.WriteU32(*res);
+            out.response.exec_us = ElapsedUs(t0);
+            return out;
+        }
+
+        case Opcode::RowsUpdateBatch: {
+            TableId tid = 0;
+            IndexId iid = 0;
+            std::span<const uint8_t> batch;
+            if (!r.ReadU32(tid) || !r.ReadU32(iid) || !r.ReadBytesSpan(batch)) {
+                return fail(Error(ErrorCode::ProtocolError, "Malformed RowsUpdateBatch payload"));
+            }
+            store_.BeginTx();
+            auto res = store_.UpdateBatchByUniqueIndex(tid, iid, batch);
+            if (!res) { store_.RollbackTx(); return fail(res.error()); }
+            auto lsn_res = FinishCommit(true, &out.pending_pushes);
+            if (!lsn_res) return fail(lsn_res.error());
+            if (*lsn_res > 0) {
+                out.wait_lsn = *lsn_res;
+            } else {
+                ApplyStrictReadWait(out);
+            }
+            WbinWriter w(out.response.payload);
+            w.WriteU32(*res);
+            out.response.exec_us = ElapsedUs(t0);
+            return out;
+        }
+
+        case Opcode::TableClear: {
+            TableId tid = 0;
+            if (!r.ReadU32(tid)) return fail(Error(ErrorCode::ProtocolError, "Missing table_id"));
+            store_.BeginTx();
+            auto res = store_.ClearTable(tid);
+            if (!res) { store_.RollbackTx(); return fail(res.error()); }
+            auto lsn_res = FinishCommit(true, &out.pending_pushes);
+            if (!lsn_res) return fail(lsn_res.error());
+            if (*lsn_res > 0) {
+                out.wait_lsn = *lsn_res;
+            } else {
+                ApplyStrictReadWait(out);
+            }
+            out.response.exec_us = ElapsedUs(t0);
+            return out;
+        }
+
+        case Opcode::WhiskPublish: {
+            std::string_view mname;
+            std::span<const uint8_t> wbytes;
+            if (!r.ReadStringView(mname) || !r.ReadBytesSpan(wbytes)) {
+                return fail(Error(ErrorCode::ProtocolError, "Malformed WhiskPublish payload"));
+            }
+            auto prep = PreparePublishOffActor(mname, wbytes);
+            return HandleInstallPreparedModule(req.req_id, std::move(prep), t0);
+        }
+
+        case Opcode::WhiskCall: {
+            std::string_view mname, fname;
+            std::span<const uint8_t> args;
+            if (!r.ReadStringView(mname) || !r.ReadStringView(fname) || !r.ReadBytesSpan(args)) {
+                return fail(Error(ErrorCode::ProtocolError, "Malformed WhiskCall payload"));
+            }
+            if (!module_registry_) {
+                return fail(Error(ErrorCode::NotFound, "Module not found"));
+            }
+            store_.BeginTx();
+            auto call_res = module_registry_->Call(store_, mname, fname, args, out.response.payload);
+            if (!call_res) {
+                store_.RollbackTx();
+                return fail(call_res.error());
+            }
+            auto lsn_res = FinishCommit(true, &out.pending_pushes);
+            if (!lsn_res) return fail(lsn_res.error());
+            if (*lsn_res > 0) {
+                out.wait_lsn = *lsn_res;
+            } else {
+                ApplyStrictReadWait(out);
+            }
+            out.response.exec_us = ElapsedUs(t0);
+            return out;
+        }
+
+        case Opcode::WhiskList: {
+            auto mods = ListModules();
+            WbinWriter w(out.response.payload);
+            w.WriteU32(static_cast<uint32_t>(mods.size()));
+            for (const auto& m : mods) {
+                w.WriteString(m.name);
+                w.WriteI64(m.version);
+                w.WriteString(m.sha256);
+                w.WriteI64(m.updated_at_us);
+                w.WriteU32(static_cast<uint32_t>(m.exported_funcs.size()));
+                for (const auto& fn : m.exported_funcs) w.WriteString(fn);
+            }
+            ApplyStrictReadWait(out);
+            out.response.exec_us = ElapsedUs(t0);
+            return out;
+        }
+
+        case Opcode::WhiskDelete: {
+            std::string_view mname;
+            if (!r.ReadStringView(mname)) return fail(Error(ErrorCode::ProtocolError, "Missing module name"));
+            if (!module_registry_ || !module_registry_->Remove(mname)) {
+                return fail(Error(ErrorCode::NotFound, std::format("Whisk module '{}' not found", mname)));
+            }
+            if (opts_.durability != DurabilityMode::Ephemeral && wal_) {
+                const lsn_t del_lsn = store_.CurrentLsn() + 1;
+                store_.SetCurrentLsn(del_lsn);
+                std::vector<uint8_t> payload;
+                WbinWriter w(payload);
+                w.WriteString(mname);
+                if (auto wr = wal_->AppendRaw(del_lsn, WalRecordType::ModuleDelete, std::move(payload)); !wr) {
+                    return fail(wr.error());
+                }
+                out.wait_lsn = del_lsn;
+            }
+            out.response.exec_us = ElapsedUs(t0);
+            return out;
+        }
+
+        case Opcode::WhiskMeta: {
+            std::string_view mname;
+            if (!r.ReadStringView(mname)) {
+                return fail(Error(ErrorCode::ProtocolError, "Missing module name"));
+            }
+            auto meta_res = GetModuleFuncMeta(mname);
+            if (!meta_res) return fail(meta_res.error());
+            WbinWriter w(out.response.payload);
+            w.WriteU32(static_cast<uint32_t>(meta_res->size()));
+            for (const auto& fm : *meta_res) {
+                w.WriteString(fm.name);
+                w.WriteU8(static_cast<uint8_t>(fm.args.size()));
+                for (const auto& a : fm.args) {
+                    w.WriteString(a.name);
+                    w.WriteU8(static_cast<uint8_t>(a.type));
+                }
+                if (fm.return_type.has_value()) {
+                    w.WriteU8(1);
+                    w.WriteU8(static_cast<uint8_t>(*fm.return_type));
+                } else {
+                    w.WriteU8(0);
+                }
+            }
+            ApplyStrictReadWait(out);
+            out.response.exec_us = ElapsedUs(t0);
+            return out;
+        }
+
+        case Opcode::Subscribe: {
+            uint8_t flags = 0, by_name = 0;
+            if (!r.ReadU8(flags) || !r.ReadU8(by_name)) {
+                return fail(Error(ErrorCode::ProtocolError, "Malformed Subscribe payload"));
+            }
+            TableId tid = kInvalidTableId;
+            if (by_name) {
+                std::string_view tname;
+                if (!r.ReadStringView(tname)) return fail(Error(ErrorCode::ProtocolError, "Missing table name"));
+                auto found = store_.FindTableId(tname);
+                if (!found) return fail(Error(ErrorCode::TableDoesNotExist, std::format("Table '{}' not found", tname)));
+                tid = *found;
+            } else {
+                if (!r.ReadU32(tid)) return fail(Error(ErrorCode::ProtocolError, "Missing table_id"));
+                if (!store_.GetTable(tid)) return fail(Error(ErrorCode::TableDoesNotExist, "Table not found"));
+            }
+
+            const lsn_t snap_lsn = store_.CurrentLsn();
+            sub_hub_.Subscribe(session_id, tid, session_sink);
+
+            // Queue atomic initial snapshot at exact `snap_lsn` right AFTER the Subscribe reply,
+            // strictly before any subsequent delta at LSN + 1!
+            if ((flags & 0x01) != 0 && session_sink) {
+                std::vector<uint8_t> rows_buf;
+                auto cnt = store_.ScanTableToWbin(tid, rows_buf);
+                if (cnt) {
+                    auto snap_body = SubscriptionHub::BuildSnapshotPushBody(snap_lsn, tid, *cnt, rows_buf);
+                    out.post_reply_pushes.push_back(SubscriptionHub::PendingPush{session_sink, std::move(snap_body)});
+                }
+            }
+
+            WbinWriter w(out.response.payload);
+            w.WriteU32(tid);
+            w.WriteU64(snap_lsn);
+            ApplyStrictReadWait(out);
+            out.response.exec_us = ElapsedUs(t0);
+            return out;
+        }
+
+        case Opcode::Unsubscribe: {
+            TableId tid = 0;
+            if (!r.ReadU32(tid)) return fail(Error(ErrorCode::ProtocolError, "Missing table_id"));
+            sub_hub_.Unsubscribe(session_id, tid);
+            out.response.exec_us = ElapsedUs(t0);
+            return out;
+        }
+    }
+
+    return fail(Error(ErrorCode::UnknownOpcode, "Unknown opcode"));
 }
 
 } // namespace database

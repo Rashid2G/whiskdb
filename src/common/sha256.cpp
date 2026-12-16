@@ -189,11 +189,13 @@ private:
 
 } // namespace
 
-std::string Sha256Hex(std::span<const uint8_t> data) {
+Sha256Digest Sha256Raw(std::span<const uint8_t> data) {
     Sha256Context ctx;
     ctx.Update(data);
-    auto digest = ctx.Finalize();
+    return ctx.Finalize();
+}
 
+std::string DigestToHex(const Sha256Digest& digest) {
     static constexpr char kHexDigits[] = "0123456789abcdef";
     std::string hex;
     hex.resize(64);
@@ -202,6 +204,10 @@ std::string Sha256Hex(std::span<const uint8_t> data) {
         hex[i * 2 + 1] = kHexDigits[digest[i] & 0x0FU];
     }
     return hex;
+}
+
+std::string Sha256Hex(std::span<const uint8_t> data) {
+    return DigestToHex(Sha256Raw(data));
 }
 
 std::string Sha256Hex(std::string_view text) {

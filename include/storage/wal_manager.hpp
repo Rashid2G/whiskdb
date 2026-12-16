@@ -4,126 +4,122 @@
 #include "common/types.hpp"
 #include "errors.hpp"
 #include "storage/durability.hpp"
+#include "store/datastore.hpp"
 
-#include <chrono>
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
-#include <optional>
 #include <span>
+#include <string>
 #include <thread>
 #include <vector>
 
 namespace database {
 
+inline constexpr uint8_t  kWalMagic[8] = {'W', 'H', 'S', 'K', 'L', 'O', 'G', '2'};
+inline constexpr uint16_t kWalVersion  = 2;
+inline constexpr size_t   kWalSegmentHeaderSize = 16; // [magic 8B][version u16][flags u16][reserved u32]
+inline constexpr size_t   kWalFrameHeaderSize   = 13; // [lsn u64][type u8][payload_len u32]
+inline constexpr size_t   kWalFrameTrailerSize  = 4;  // [crc32c u32]
+
 struct WalOptions {
-    std::filesystem::path path;
-    DurabilityMode mode = DurabilityMode::GroupCommit;
-    idx_t group_commit_max_records = 64;
-    uint32_t group_commit_interval_us = 2000;
+    DurabilityMode mode{DurabilityMode::Relaxed};
+    size_t max_segment_bytes{256ULL * 1024ULL * 1024ULL}; // 256 MiB
+    size_t write_buffer_bytes{128ULL * 1024ULL};          // 128 KiB
 };
 
 /**
- * @brief Append-only write-ahead log with four durability modes.
+ * @brief Non-blocking physical WAL manager (modeled on SpacetimeDB commitlog + durability::Local).
  *
- * Thread-safe. LSNs are assigned in the order AppendNoWait/Append acquire the
- * internal lock and records reach the file in exactly that order.
- *
- * Open() does not scan or repair the file: run ReplayWal() (which truncates a
- * torn tail) before opening an existing WAL for appending.
+ * - Ephemeral: zero files opened, zero background threads, all appends are no-ops.
+ * - Relaxed:   background durability thread batches & writes to OS page cache; replies don't block.
+ * - Strict:    background durability thread drains all queued records, writes + fdatasync()s once,
+ *              and advances `durable_lsn_`, waking clients waiting on `WaitDurable(lsn)` without
+ *              stalling the single-writer Engine Actor.
  */
 class WalManager {
-private:
-    struct PrivateTag {
-        explicit PrivateTag() = default;
-    };
-
 public:
-    struct Stats {
-        uint64_t appended = 0;
-        uint64_t fsync_calls = 0;
-        uint64_t bytes_written = 0;
-    };
+    static Result<std::unique_ptr<WalManager>> Open(const std::filesystem::path& data_dir,
+                                                    lsn_t start_lsn,
+                                                    WalOptions opts = {});
 
-    WalManager(PrivateTag, WalOptions options, lsn_t next_lsn);
     ~WalManager();
+
     WalManager(const WalManager&) = delete;
     WalManager& operator=(const WalManager&) = delete;
 
-public:
-    /// Opens/creates the file (append mode). `next_lsn` is the first LSN to assign.
-    /// MemoryOnly: no file is created or touched, LSNs are still assigned.
-    static Result<std::unique_ptr<WalManager>> Open(WalOptions options, lsn_t next_lsn = 1);
+    DurabilityMode Mode() const noexcept { return opts_.mode; }
+    lsn_t DurableLsn() const noexcept { return durable_lsn_.load(std::memory_order_acquire); }
+    uint64_t RecordsSinceCheckpoint() const noexcept { return records_since_checkpoint_.load(std::memory_order_relaxed); }
 
-    /// AppendNoWait() followed by WaitDurable(): returns the LSN once the mode's
-    /// durability guarantee holds for the record.
-    Result<lsn_t> Append(WalRecordType type, std::span<const uint8_t> payload);
+    /// Enqueues a physical TxDiff record (non-blocking for Engine Actor).
+    Result<void> AppendTxDiff(const TxDiff& diff);
 
-    /// Assigns the next LSN and hands the record to the write path without
-    /// waiting for durability. Cheap (one short critical section, no fsync), so it
-    /// is safe to call while holding a caller-side mutex to make LSN order equal
-    /// the caller's order. Pair it with WaitDurable() outside that mutex.
-    Result<lsn_t> AppendNoWait(WalRecordType type, std::span<const uint8_t> payload);
+    /// Enqueues a raw WAL record (ModulePublish / ModuleDelete / Checkpoint).
+    Result<void> AppendRaw(lsn_t lsn, WalRecordType type, std::vector<uint8_t> payload);
 
-    /// Blocks until the mode's guarantee holds for every record <= lsn.
-    /// Strict: fdatasync (concurrent waiters coalesce into one). GroupCommit: waits
-    /// for the flush thread. Relaxed/MemoryOnly: returns immediately.
-    Result<void> WaitDurable(lsn_t lsn);
+    /// Blocks until `durable_lsn >= target_lsn` (instant return in Ephemeral/Relaxed modes).
+    Result<void> WaitDurable(lsn_t target_lsn);
 
-    /// Forces write + fdatasync of everything pending.
-    Result<void> Flush();
+    /// Forces flush + fdatasync of all pending records (used before checkpoint / clean shutdown).
+    Result<void> FlushAndSync();
 
-    /// Last assigned LSN (next_lsn-1 if none).
-    lsn_t LastLsn() const;
+    /// Prunes old WAL segments strictly older than `checkpoint_lsn` and starts a fresh segment.
+    Result<void> PruneUpTo(lsn_t checkpoint_lsn);
 
-    /// Atomically truncates the WAL to empty (after a snapshot checkpoint) and
-    /// continues numbering at `next_lsn`. Pending records are flushed first; callers
-    /// must not append concurrently with Reset.
-    Result<void> Reset(lsn_t next_lsn);
+    /// Callback invoked on the durability thread whenever `durable_lsn` advances (for async Strict acks).
+    void SetDurableCallback(std::function<void(lsn_t)> cb);
 
-    Stats GetStats() const;
+    static std::filesystem::path SegmentPath(const std::filesystem::path& wal_dir, lsn_t start_lsn);
 
 private:
-    Result<void> OpenFile();
-    void StartThreads();
-    void FlushLoop();
-    void RelaxedSyncLoop();
+    struct PendingRecord {
+        lsn_t lsn{0};
+        WalRecordType type{WalRecordType::TxDiff};
+        std::vector<uint8_t> payload;
+    };
 
-    // Callers hold `lock` (on mu_). Ensures all records <= lsn are fdatasynced
-    // (Strict/Relaxed write path). One caller becomes the sync leader; the rest wait.
-    Result<void> WaitSyncedLocked(std::unique_lock<std::mutex>& lock, lsn_t lsn);
+    WalManager(std::filesystem::path wal_dir, lsn_t start_lsn, WalOptions opts);
 
-    // Serializes one record onto the end of buffer_. Caller holds mu_.
-    void EncodeRecordLocked(lsn_t lsn, WalRecordType type, std::span<const uint8_t> payload);
+    /// Caller must hold `io_mu_` (or be inside `Open()` before `worker_` starts).
+    Result<void> OpenOrCreateActiveSegmentLocked(lsn_t segment_lsn);
+    Result<void> OpenOrCreateActiveSegmentLocked(lsn_t segment_lsn, const std::filesystem::path& path);
+    void WorkerLoop();
+    Result<void> WriteBatchLocked(const std::vector<PendingRecord>& batch, bool force_sync);
 
-private:
-    WalOptions options_;
-    int fd_ = -1;  // append-mode WAL file descriptor (-1 for MemoryOnly)
+    std::filesystem::path wal_dir_;
+    WalOptions opts_;
 
-    mutable std::mutex mu_;
-    std::condition_variable cv_work_;     // wakes the flush / sync thread
-    std::condition_variable cv_durable_;  // wakes threads waiting for durability / idle I/O
+    // Protects active segment I/O state below; never acquired while holding `queue_mu_`.
+    std::mutex io_mu_;
+    int active_fd_{-1};
+    std::filesystem::path active_path_;
+    lsn_t active_segment_start_lsn_{0};
+    size_t active_segment_bytes_{0};
+    std::vector<uint8_t> encode_buf_;
 
-    // All members below are guarded by mu_.
-    lsn_t next_lsn_;
-    lsn_t written_lsn_;       // highest LSN handed to write() (Strict/Relaxed) or flushed (Group)
-    lsn_t durable_lsn_;       // highest LSN known fdatasynced
-    std::vector<uint8_t> buffer_;     // serialization buffer / pending group-commit batch
-    std::vector<uint8_t> io_buf_;     // batch currently owned by the flush thread
-    idx_t pending_records_ = 0;
-    idx_t last_batch_records_ = 1;    // adaptive hint: lone writers skip the batching delay
-    std::chrono::steady_clock::time_point first_pending_time_;
-    bool sync_active_ = false;        // a thread is inside write/fdatasync outside the lock
-    bool flush_requested_ = false;
-    bool stop_ = false;
-    std::optional<Error> io_error_;   // sticky: once I/O fails the log accepts no more records
-    Stats stats_;
+    std::atomic<lsn_t> durable_lsn_{0};
+    std::atomic<uint64_t> records_since_checkpoint_{0};
+
+    std::mutex queue_mu_;
+    std::condition_variable queue_cv_;
+    std::condition_variable durable_cv_;
+    std::deque<PendingRecord> queue_;
+    bool stop_{false};
+    bool flush_requested_{false};
+    std::optional<Error> worker_error_;
+    std::function<void(lsn_t)> durable_cb_;
 
     std::thread worker_;
 };
 
 } // namespace database
+
+namespace Database = database;
 
 #endif // WHISKDB_STORAGE_WAL_MANAGER_HPP

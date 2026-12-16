@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# WhiskDB v0.1.0 End-to-End Interactive Demo
+# WhiskDB v0.2.0 End-to-End Interactive Demo
 # Usage: bash scripts/demo.sh [--interactive]
 
 set -euo pipefail
@@ -57,7 +57,8 @@ elif [ -x "$REPO_ROOT/build/debug/whiskdb" ] && [ -x "$REPO_ROOT/build/debug/whi
     BIN_DIR="$REPO_ROOT/build/debug"
 else
     echo "${YELLOW}Binaries not found in build/release or build/debug; building release...${RESET}"
-    "$REPO_ROOT/scripts/macro.sh" build-release --target whiskdb whisk whisk_bench
+    cmake -S "$REPO_ROOT" -B "$REPO_ROOT/build/release" -G Ninja -DCMAKE_BUILD_TYPE=Release
+    cmake --build "$REPO_ROOT/build/release" --target whiskdb whisk whisk_bench -j"$(nproc)"
     BIN_DIR="$REPO_ROOT/build/release"
 fi
 
@@ -97,14 +98,14 @@ wait_for_server() {
 }
 
 start_server() {
-    "$WHISKDB" --host 127.0.0.1 --port "$PORT" --data-dir "$DATA_DIR" --durability group_commit \
+    "$WHISKDB" --host 127.0.0.1 --port "$PORT" --data-dir "$DATA_DIR" --durability strict \
         >>"$SERVER_LOG" 2>&1 &
     SERVER_PID=$!
     wait_for_server
 }
 
 # ------------------------------------------------------------------------------
-step 1 "Start WhiskDB Server (group_commit durability)"
+step 1 "Start WhiskDB v0.2.0 Server (strict durability)"
 # ------------------------------------------------------------------------------
 echo "Binaries : $BIN_DIR"
 echo "Endpoint : 127.0.0.1:$PORT"
@@ -115,69 +116,69 @@ echo "${GREEN}[OK] WhiskDB server is up (PID $SERVER_PID).${RESET}"
 pause_if_interactive
 
 # ------------------------------------------------------------------------------
-step 2 "Compile examples/ledger_whisk.cpp -> ledger.wasm & Publish"
+step 2 "Build examples/drone_swarm_whisk.cpp & Publish"
 # ------------------------------------------------------------------------------
-WASM_CLANG=""
-if [ -x "$HOME/.whisk-tools/bin/clang++" ]; then
-    WASM_CLANG="$HOME/.whisk-tools/bin/clang++"
-elif command -v clang++ >/dev/null 2>&1; then
-    WASM_CLANG="$(command -v clang++)"
-else
-    echo "${RED}clang++ not found (install via scripts/setup-dev.sh)${RESET}" >&2
-    exit 1
-fi
-
-WASM_OUT="$WORK_DIR/ledger.wasm"
-"$WASM_CLANG" --target=wasm32 -O3 -std=c++23 -nostdlib -fno-exceptions -fno-rtti \
-    -I"$REPO_ROOT/include/sdk" \
-    -Wl,--no-entry -Wl,--export-dynamic \
-    "$REPO_ROOT/examples/ledger_whisk.cpp" -o "$WASM_OUT"
+cp "$REPO_ROOT/examples/drone_swarm_whisk.cpp" "$WORK_DIR/drone_swarm_whisk.cpp"
+"$WHISK" build "$WORK_DIR/drone_swarm_whisk.cpp" --sdk-include "$REPO_ROOT/include/sdk"
+WASM_OUT="$WORK_DIR/drone_swarm_whisk.wasm"
 echo "Compiled $WASM_OUT ($(wc -c < "$WASM_OUT") bytes)"
 
-"$WHISK" --host 127.0.0.1 --port "$PORT" publish ledger "$WASM_OUT"
+"$WHISK" --host 127.0.0.1 --port "$PORT" publish drone_swarm "$WASM_OUT"
 "$WHISK" --host 127.0.0.1 --port "$PORT" list
-echo "${GREEN}[OK] Module 'ledger' published and __init__ auto-created accounts & transfers.${RESET}"
+echo "${GREEN}[OK] Module 'drone_swarm' published and __init__ auto-created drones & alerts.${RESET}"
 pause_if_interactive
 
 # ------------------------------------------------------------------------------
-step 3 "Seed Accounts & Execute Atomic Fund Transfer"
+step 3 "Seed Drones, Run Co-Located Tick, Query, EXPLAIN & ALTER TABLE"
 # ------------------------------------------------------------------------------
-"$WHISK" --host 127.0.0.1 --port "$PORT" call ledger create_account '{"id":1,"owner":"Alice","balance":1000}'
-"$WHISK" --host 127.0.0.1 --port "$PORT" call ledger create_account '{"id":2,"owner":"Bob","balance":500}'
-"$WHISK" --host 127.0.0.1 --port "$PORT" call ledger transfer_funds '{"from":1,"to":2,"amount":250}'
+"$WHISK" --host 127.0.0.1 --port "$PORT" call drone_swarm update_telemetry \
+    '{"id":1,"x":99.0,"y":0.0,"vx":2.5,"vy":0.0,"battery":18.0}'
+"$WHISK" --host 127.0.0.1 --port "$PORT" call drone_swarm update_telemetry \
+    '{"id":2,"x":10.0,"y":20.0,"vx":1.0,"vy":-0.5,"battery":95.0}'
+"$WHISK" --host 127.0.0.1 --port "$PORT" sql \
+    "INSERT INTO drones (id, x, y, vx, vy, battery) VALUES (3, 100.5, 0.2, 0.0, 0.0, 80.0);"
+
+echo "Running co-located tick_swarm(dt=1.0)..."
+"$WHISK" --host 127.0.0.1 --port "$PORT" call drone_swarm tick_swarm '{"dt":1.0}'
 
 echo ""
-echo "${BOLD}Accounts table:${RESET}"
-"$WHISK" --host 127.0.0.1 --port "$PORT" sql "SELECT id, owner, balance FROM accounts ORDER BY id;"
-echo "${BOLD}Transfers audit trail:${RESET}"
-"$WHISK" --host 127.0.0.1 --port "$PORT" sql "SELECT id, from_id, to_id, amount FROM transfers ORDER BY id;"
-echo "${GREEN}[OK] Atomic transfer committed (Alice=750, Bob=750).${RESET}"
+echo "${BOLD}Drones table:${RESET}"
+"$WHISK" --host 127.0.0.1 --port "$PORT" sql "SELECT id, x, y, battery FROM drones ORDER BY id;"
+echo "${BOLD}Generated alerts:${RESET}"
+"$WHISK" --host 127.0.0.1 --port "$PORT" sql "SELECT id, drone_id, kind, message FROM alerts ORDER BY id;"
+
+echo "${BOLD}Query plan (EXPLAIN):${RESET}"
+"$WHISK" --host 127.0.0.1 --port "$PORT" sql "EXPLAIN SELECT id, x, y, battery FROM drones WHERE id = 1;"
+
+echo "${BOLD}Online schema migration (ALTER TABLE ADD/DROP COLUMN):${RESET}"
+"$WHISK" --host 127.0.0.1 --port "$PORT" sql "ALTER TABLE drones ADD COLUMN status TEXT;"
+"$WHISK" --host 127.0.0.1 --port "$PORT" schema drones
+"$WHISK" --host 127.0.0.1 --port "$PORT" sql "ALTER TABLE drones DROP COLUMN status;"
+echo "${GREEN}[OK] Co-located WASM tick, SQL queries, EXPLAIN, and ALTER TABLE succeeded.${RESET}"
 pause_if_interactive
 
 # ------------------------------------------------------------------------------
-step 4 "Sandbox Safety & ACID Rollback (Trap & Fuel Exhaustion)"
+step 4 "Sandbox Safety & ACID Rollback (Trap & Infinite Loop)"
 # ------------------------------------------------------------------------------
-echo "Invoking buggy_transfer_trap (debits Alice by 100 then executes __builtin_trap)..."
-if "$WHISK" --host 127.0.0.1 --port "$PORT" call ledger buggy_transfer_trap '{"from":1,"amount":100}'; then
-    echo "${RED}ERROR: buggy_transfer_trap unexpectedly succeeded!${RESET}" >&2
+echo "Invoking buggy_trap (zeroes drone 2 battery then executes __builtin_trap)..."
+if "$WHISK" --host 127.0.0.1 --port "$PORT" call drone_swarm buggy_trap '{"id":2}'; then
+    echo "${RED}ERROR: buggy_trap unexpectedly succeeded!${RESET}" >&2
     exit 1
 else
-    echo "${YELLOW}[EXPECTED] buggy_transfer_trap failed and rolled back.${RESET}"
+    echo "${YELLOW}[EXPECTED] buggy_trap trapped and rolled back.${RESET}"
 fi
 
-echo "Invoking infinite_loop (debits Alice by 100 then exhausts WASM fuel)..."
-if "$WHISK" --host 127.0.0.1 --port "$PORT" call ledger infinite_loop '{"from":1,"amount":100}'; then
+echo "Invoking infinite_loop (zeroes drone 2 battery then spins until timeout/fuel)..."
+if "$WHISK" --host 127.0.0.1 --port "$PORT" call drone_swarm infinite_loop '{"id":2}'; then
     echo "${RED}ERROR: infinite_loop unexpectedly succeeded!${RESET}" >&2
     exit 1
 else
-    echo "${YELLOW}[EXPECTED] infinite_loop terminated by fuel metering and rolled back.${RESET}"
+    echo "${YELLOW}[EXPECTED] infinite_loop terminated and rolled back.${RESET}"
 fi
 
 echo ""
-echo "${BOLD}Verifying 0 partial writes via SQL:${RESET}"
-"$WHISK" --host 127.0.0.1 --port "$PORT" sql "SELECT id, owner, balance FROM accounts ORDER BY id;"
-echo "${BOLD}Verifying server liveness via get_balance:${RESET}"
-"$WHISK" --host 127.0.0.1 --port "$PORT" call ledger get_balance '{"id":1}'
+echo "${BOLD}Verifying 0 partial writes on drone 2 via SQL:${RESET}"
+"$WHISK" --host 127.0.0.1 --port "$PORT" sql "SELECT id, battery FROM drones WHERE id = 2;"
 echo "${GREEN}[OK] Sandbox contained both faults with zero partial writes.${RESET}"
 pause_if_interactive
 
@@ -192,20 +193,19 @@ SERVER_PID=""
 echo "Restarting WhiskDB on the same data_dir ($DATA_DIR) and port ($PORT)..."
 start_server
 
-echo "${BOLD}Recovered accounts:${RESET}"
-"$WHISK" --host 127.0.0.1 --port "$PORT" sql "SELECT id, owner, balance FROM accounts ORDER BY id;"
+echo "${BOLD}Recovered drones:${RESET}"
+"$WHISK" --host 127.0.0.1 --port "$PORT" sql "SELECT id, x, y, battery FROM drones ORDER BY id;"
 echo "${BOLD}Recovered _whisk_modules:${RESET}"
 "$WHISK" --host 127.0.0.1 --port "$PORT" list
-echo "${BOLD}Invoking transfer_funds immediately without republishing:${RESET}"
-"$WHISK" --host 127.0.0.1 --port "$PORT" call ledger transfer_funds '{"from":2,"to":1,"amount":50}'
-"$WHISK" --host 127.0.0.1 --port "$PORT" sql "SELECT id, owner, balance FROM accounts ORDER BY id;"
-echo "${GREEN}[OK] WAL replay restored SQL state and WASM modules cleanly.${RESET}"
+echo "${BOLD}Invoking tick_swarm immediately without republishing:${RESET}"
+"$WHISK" --host 127.0.0.1 --port "$PORT" call drone_swarm tick_swarm '{"dt":0.5}'
+echo "${GREEN}[OK] WAL replay restored state and WASM modules cleanly.${RESET}"
 pause_if_interactive
 
 # ------------------------------------------------------------------------------
-step 6 "Co-Location Benchmark (4-RTT SQL vs 1-RTT WHISK_CALL)"
+step 6 "WhiskDB v0.2.0 Benchmark Suite (--quick)"
 # ------------------------------------------------------------------------------
-"$WHISK_BENCH" --colocation --iterations 100 --markdown
+"$WHISK_BENCH" --quick
 
 echo ""
-echo "${GREEN}${BOLD}WhiskDB v0.1.0 end-to-end demo completed successfully!${RESET}"
+echo "${GREEN}${BOLD}WhiskDB v0.2.0 end-to-end demo completed successfully!${RESET}"

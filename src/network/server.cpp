@@ -1,31 +1,24 @@
 #include "network/server.hpp"
+#include "logger.hpp"
+#include "network/framing.hpp"
+#include "network/ws_codec.hpp"
+#include "store/wbin.hpp"
 
-#include <chrono>
 #include <cstring>
-#include <deque>
-#include <optional>
 
 namespace database {
 
-namespace {
-constexpr size_t kInitialReadBufferSize = 64 * 1024;
-constexpr size_t kShrinkReadBufferThreshold = 256 * 1024;
-constexpr size_t kMaxPendingRequests = 1024;
-} // namespace
-
-class TcpSession : public std::enable_shared_from_this<TcpSession> {
+class ClientSession : public std::enable_shared_from_this<ClientSession> {
 public:
-    TcpSession(asio::ip::tcp::socket socket, Server& server, RequestHandler& handler)
-        : socket_(std::move(socket)),
-          strand_(asio::make_strand(socket_.get_executor())),
-          server_(server),
-          handler_(handler) {
-        read_buffer_.resize(kInitialReadBufferSize);
+    enum class Transport : uint8_t { Detecting, RawTcp, WebSocket };
+
+    ClientSession(SessionId id, asio::ip::tcp::socket socket, Server& server)
+        : id_(id), socket_(std::move(socket)), server_(server) {
+        read_buf_.reserve(8192);
+        write_scratch_.reserve(8192);
     }
 
-    ~TcpSession() {
-        Close();
-    }
+    SessionId Id() const noexcept { return id_; }
 
     void Start() {
         asio::error_code ec;
@@ -33,409 +26,572 @@ public:
         DoRead();
     }
 
-    void PostClose() {
+    void Close() {
         auto self = shared_from_this();
-        asio::post(strand_, [self]() {
-            self->Close();
+        asio::post(server_.io_context_, [self]() { self->CloseOnIo(); });
+    }
+
+    /// Thread-safe: enqueues an encoded protocol body (reply or push) onto this session's outbound queue.
+    void SendBody(SharedPayload body) {
+        auto self = shared_from_this();
+        asio::post(server_.io_context_, [self, body = std::move(body)]() mutable {
+            self->EnqueueOutboundOnIo(OutboundItem{OutboundKind::ProtocolBody, std::move(body), {}});
         });
     }
 
-    void Close() {
-        bool expected = false;
-        if (!is_closed_.compare_exchange_strong(expected, true)) {
+    void SendRawBytes(std::string bytes) {
+        auto self = shared_from_this();
+        asio::post(server_.io_context_, [self, bytes = std::move(bytes)]() mutable {
+            self->EnqueueOutboundOnIo(OutboundItem{OutboundKind::RawBytes, nullptr, std::move(bytes)});
+        });
+    }
+
+private:
+    static constexpr size_t kMaxOutboundQueue = 4096;
+
+    enum class OutboundKind : uint8_t { ProtocolBody, RawBytes, WsPong };
+    struct OutboundItem {
+        OutboundKind kind{OutboundKind::ProtocolBody};
+        SharedPayload body;
+        std::string raw;
+    };
+
+    void EnqueueOutboundOnIo(OutboundItem item) {
+        if (closed_) return;
+        if (outbound_.size() >= kMaxOutboundQueue) {
+            LOG_WARN("Session {} outbound queue full; closing slow consumer", id_);
+            CloseOnIo();
             return;
         }
+        const bool idle = outbound_.empty();
+        outbound_.push_back(std::move(item));
+        if (idle) DoWrite();
+    }
 
-        pending_requests_.clear();
-        write_queue_.clear();
+    void SendRawBytesOnIo(std::string bytes) {
+        EnqueueOutboundOnIo(OutboundItem{OutboundKind::RawBytes, nullptr, std::move(bytes)});
+    }
 
+    void SendWsPongOnIo(std::span<const uint8_t> payload) {
+        EnqueueOutboundOnIo(OutboundItem{
+            OutboundKind::WsPong,
+            nullptr,
+            std::string(reinterpret_cast<const char*>(payload.data()), payload.size()),
+        });
+    }
+
+    bool DispatchWsBinaryMessage(std::span<const uint8_t> payload) {
+        auto req_res = Protocol::DecodeRequestBody(payload);
+        if (!req_res) return false;
+        server_.DispatchClientRequest(id_, weak_from_this(), std::move(*req_res));
+        return true;
+    }
+
+    void CloseOnIo() {
+        if (closed_) return;
+        closed_ = true;
         asio::error_code ec;
         socket_.shutdown(asio::ip::tcp::socket::shutdown_both, ec);
         socket_.close(ec);
-
-        if (auto self = weak_from_this().lock()) {
-            server_.UnregisterSession(self);
-        }
+        server_.UnregisterSession(id_);
     }
-
-private:
-    struct PendingItem {
-        std::optional<Request> req;
-        std::optional<Response> immediate_err;
-    };
 
     void DoRead() {
-        if (is_closed_ || stop_reading_ || read_in_flight_ ||
-            pending_requests_.size() >= kMaxPendingRequests) {
-            return;
-        }
-
-        // Compact buffer if needed
-        if (read_offset_ > 0) {
-            if (read_offset_ == write_offset_) {
-                read_offset_ = 0;
-                write_offset_ = 0;
-            } else if (read_buffer_.size() - write_offset_ < 4096) {
-                size_t remaining = write_offset_ - read_offset_;
-                std::memmove(read_buffer_.data(), read_buffer_.data() + read_offset_, remaining);
-                read_offset_ = 0;
-                write_offset_ = remaining;
-            }
-        }
-
-        // Shrink oversized buffer once fully drained
-        if (read_offset_ == write_offset_ && read_buffer_.capacity() > kShrinkReadBufferThreshold) {
-            std::vector<uint8_t>(kInitialReadBufferSize).swap(read_buffer_);
-            read_offset_ = 0;
-            write_offset_ = 0;
-        }
-
-        // Ensure sufficient capacity for reading
-        if (read_buffer_.size() - write_offset_ < 4096) {
-            read_buffer_.resize(read_buffer_.size() * 2);
-        }
-
-        read_in_flight_ = true;
         auto self = shared_from_this();
-        socket_.async_read_some(
-            asio::buffer(read_buffer_.data() + write_offset_, read_buffer_.size() - write_offset_),
-            asio::bind_executor(strand_, [this, self](const asio::error_code& ec, size_t bytes_transferred) {
-                read_in_flight_ = false;
-                if (ec || is_closed_) {
-                    Close();
+        socket_.async_read_some(asio::buffer(temp_chunk_),
+            [self](const asio::error_code& ec, size_t n) {
+                if (ec) {
+                    self->CloseOnIo();
                     return;
                 }
-                write_offset_ += bytes_transferred;
-                ProcessIncoming();
-            })
-        );
-    }
-
-    void ProcessIncoming() {
-        while (write_offset_ - read_offset_ >= Framing::HEADER_SIZE) {
-            std::span<const uint8_t, 4> hdr(read_buffer_.data() + read_offset_, 4);
-            auto len_res = Framing::DecodeHeader(hdr);
-            if (!len_res) {
-                // Oversized frame error: queue PayloadTooLarge, stop reading, close once drained
-                Response err_resp;
-                err_resp.status = ErrorCode::PayloadTooLarge;
-                std::string msg = "Payload length exceeds maximum allowed";
-                err_resp.payload.assign(msg.begin(), msg.end());
-                err_resp.exec_us = 0;
-
-                stop_reading_ = true;
-                close_after_drain_ = true;
-                pending_requests_.push_back(PendingItem{std::nullopt, std::move(err_resp)});
-                break;
-            }
-
-            uint32_t payload_len = *len_res;
-            size_t total_frame_len = Framing::HEADER_SIZE + payload_len;
-
-            if (total_frame_len > read_buffer_.size()) {
-                size_t remaining = write_offset_ - read_offset_;
-                std::vector<uint8_t> new_buf(std::max(read_buffer_.size() * 2, total_frame_len + 8192));
-                if (remaining > 0) {
-                    std::memcpy(new_buf.data(), read_buffer_.data() + read_offset_, remaining);
-                }
-                read_buffer_ = std::move(new_buf);
-                read_offset_ = 0;
-                write_offset_ = remaining;
-            }
-
-            if (write_offset_ - read_offset_ < total_frame_len) {
-                // Incomplete frame, wait for more data
-                break;
-            }
-
-            std::span<const uint8_t> frame_payload(read_buffer_.data() + read_offset_ + Framing::HEADER_SIZE, payload_len);
-            read_offset_ += total_frame_len;
-
-            auto req_res = Protocol::DecodeRequestBody(frame_payload);
-            if (!req_res) {
-                Response err_resp;
-                err_resp.status = req_res.error().Code();
-                std::string msg = req_res.error().Message();
-                err_resp.payload.assign(msg.begin(), msg.end());
-                err_resp.exec_us = 0;
-
-                // Unknown opcode or protocol error: keep connection open, preserve FIFO order
-                pending_requests_.push_back(PendingItem{std::nullopt, std::move(err_resp)});
-                continue;
-            }
-
-            pending_requests_.push_back(PendingItem{std::move(*req_res), std::nullopt});
-        }
-
-        if (read_offset_ == write_offset_ && read_buffer_.capacity() > kShrinkReadBufferThreshold) {
-            std::vector<uint8_t>(kInitialReadBufferSize).swap(read_buffer_);
-            read_offset_ = 0;
-            write_offset_ = 0;
-        }
-
-        DispatchNext();
-        DoRead();
-    }
-
-    void DispatchNext() {
-        while (!is_dispatching_ && !pending_requests_.empty() && !is_closed_) {
-            PendingItem item = std::move(pending_requests_.front());
-            pending_requests_.pop_front();
-
-            if (item.immediate_err.has_value()) {
-                const bool close_now = close_after_drain_ && pending_requests_.empty();
-                SendResponse(*item.immediate_err, close_now);
-                continue;
-            }
-
-            is_dispatching_ = true;
-            auto self = shared_from_this();
-            Request req = std::move(*item.req);
-            asio::post(server_.WorkerExecutor(), [this, self, req = std::move(req)]() mutable {
-                if (is_closed_) {
+                const size_t old = self->read_buf_.size();
+                self->read_buf_.resize(old + n);
+                std::memcpy(self->read_buf_.data() + old, self->temp_chunk_.data(), n);
+                if (!self->ProcessBuffer()) {
+                    self->CloseOnIo();
                     return;
                 }
-                auto start_time = std::chrono::steady_clock::now();
-                Response resp = handler_(req);
-                auto end_time = std::chrono::steady_clock::now();
-                if (resp.exec_us == 0) {
-                    resp.exec_us = static_cast<uint64_t>(
-                        std::chrono::duration_cast<std::chrono::microseconds>(end_time - start_time).count());
-                }
-
-                asio::post(strand_, [this, self, resp = std::move(resp)]() mutable {
-                    is_dispatching_ = false;
-                    if (is_closed_) {
-                        return;
-                    }
-                    const bool close_now = close_after_drain_ && pending_requests_.empty();
-                    SendResponse(resp, close_now);
-                    DispatchNext();
-                    DoRead();
-                });
+                self->DoRead();
             });
-            break;
-        }
     }
 
-    void SendResponse(const Response& resp, bool close_after) {
-        if (close_after) {
-            should_close_after_write_ = true;
+    bool ProcessBuffer() {
+        if (transport_ == Transport::Detecting) {
+            if (read_buf_.size() < 4) return true;
+            if (std::memcmp(read_buf_.data(), "GET ", 4) == 0) {
+                // Wait for end of HTTP headers "\r\n\r\n"
+                std::string_view sv(reinterpret_cast<const char*>(read_buf_.data()), read_buf_.size());
+                const size_t hdr_end = sv.find("\r\n\r\n");
+                if (hdr_end == std::string_view::npos) {
+                    return read_buf_.size() < 16384; // cap header size
+                }
+                auto hs = WsCodec::BuildHandshakeResponse(sv.substr(0, hdr_end + 4));
+                if (!hs) {
+                    LOG_WARN("Session {} invalid WebSocket handshake: {}", id_, hs.error().Message());
+                    return false;
+                }
+                read_buf_.erase(read_buf_.begin(), read_buf_.begin() + static_cast<ptrdiff_t>(hdr_end + 4));
+                transport_ = Transport::WebSocket;
+                // Enqueue synchronously on the I/O thread so HTTP 101 strictly precedes any pipelined Pong/frames.
+                SendRawBytesOnIo(std::move(*hs));
+            } else {
+                transport_ = Transport::RawTcp;
+            }
         }
 
-        std::vector<uint8_t> encoded;
-        Protocol::EncodeResponse(encoded, resp);
-        write_queue_.push_back(std::move(encoded));
+        if (transport_ == Transport::RawTcp) {
+            size_t offset = 0;
+            while (read_buf_.size() - offset >= Framing::HEADER_SIZE) {
+                const uint32_t body_len = Framing::ReadBe32(read_buf_.data() + offset);
+                if (body_len == 0 || body_len > Framing::MAX_PAYLOAD_SIZE) {
+                    LOG_WARN("Session {} invalid TCP frame length {}", id_, body_len);
+                    return false;
+                }
+                if (read_buf_.size() - offset < Framing::HEADER_SIZE + body_len) break;
 
-        if (!is_writing_) {
-            DoWrite();
+                auto body = std::span<const uint8_t>(read_buf_.data() + offset + Framing::HEADER_SIZE, body_len);
+                offset += Framing::HEADER_SIZE + body_len;
+
+                auto req_res = Protocol::DecodeRequestBody(body);
+                if (!req_res) {
+                    Response err_resp;
+                    err_resp.req_id = 0;
+                    err_resp.status = req_res.error().Code();
+                    auto err_body = std::make_shared<std::vector<uint8_t>>();
+                    Protocol::EncodeResponseBody(*err_body, err_resp);
+                    EnqueueOutboundOnIo(OutboundItem{OutboundKind::ProtocolBody, std::move(err_body), {}});
+                    return false;
+                }
+                server_.DispatchClientRequest(id_, weak_from_this(), std::move(*req_res));
+            }
+            if (offset > 0) {
+                read_buf_.erase(read_buf_.begin(), read_buf_.begin() + static_cast<ptrdiff_t>(offset));
+            }
+            return true;
         }
+
+        // Binary WebSocket transport (RFC 6455 §5.4 fragmentation + interleaved control frames)
+        size_t offset = 0;
+        while (offset < read_buf_.size()) {
+            auto dec = WsCodec::TryDecodeFrame(
+                std::span<const uint8_t>(read_buf_.data() + offset, read_buf_.size() - offset));
+            if (!dec) {
+                LOG_WARN("Session {} WS frame error: {}", id_, dec.error().Message());
+                return false;
+            }
+            const auto& [consumed, frame_opt] = *dec;
+            if (consumed == 0 || !frame_opt) break;
+            offset += consumed;
+
+            const WsFrame& f = *frame_opt;
+
+            // Control frames (0x08 Close, 0x09 Ping, 0x0A Pong): never fragmented, payload <= 125,
+            // and permitted inside an in-progress fragmented data message per RFC 6455 §5.4/§5.5.
+            if ((f.opcode & 0x08U) != 0) {
+                if (!f.fin || f.payload.size() > 125) {
+                    LOG_WARN("Session {} invalid WS control frame (opcode=0x{:x}, fin={}, len={})",
+                             id_, f.opcode, f.fin, f.payload.size());
+                    return false;
+                }
+                if (f.opcode == 0x08) { // Close
+                    return false;
+                }
+                if (f.opcode == 0x09) { // Ping -> Pong
+                    SendWsPongOnIo(f.payload);
+                    continue;
+                }
+                if (f.opcode == 0x0A) { // Pong
+                    continue;
+                }
+                LOG_WARN("Session {} unsupported WS control opcode 0x{:x}", id_, f.opcode);
+                return false;
+            }
+
+            if (f.opcode == 0x00) { // Continuation frame
+                if (!ws_in_frag_) {
+                    LOG_WARN("Session {} unexpected WS continuation frame", id_);
+                    return false;
+                }
+                if (f.payload.size() > Framing::MAX_PAYLOAD_SIZE - ws_frag_buf_.size()) {
+                    LOG_WARN("Session {} fragmented WS message exceeds max payload size", id_);
+                    return false;
+                }
+                ws_frag_buf_.insert(ws_frag_buf_.end(), f.payload.begin(), f.payload.end());
+                if (f.fin) {
+                    const uint8_t msg_opcode = ws_frag_opcode_;
+                    ws_in_frag_ = false;
+                    ws_frag_opcode_ = 0;
+                    const bool ok = (msg_opcode != 0x02) || DispatchWsBinaryMessage(ws_frag_buf_);
+                    ws_frag_buf_.clear();
+                    if (ws_frag_buf_.capacity() > 65536) {
+                        ws_frag_buf_.shrink_to_fit();
+                    }
+                    if (!ok) return false;
+                }
+                continue;
+            }
+
+            if (f.opcode == 0x01 || f.opcode == 0x02) { // Text or Binary data frame
+                if (ws_in_frag_) {
+                    LOG_WARN("Session {} new WS data frame while fragmented message in progress", id_);
+                    return false;
+                }
+                if (f.payload.size() > Framing::MAX_PAYLOAD_SIZE) {
+                    LOG_WARN("Session {} WS frame exceeds max payload size", id_);
+                    return false;
+                }
+                if (f.fin) {
+                    if (f.opcode == 0x02 && !DispatchWsBinaryMessage(f.payload)) {
+                        return false;
+                    }
+                } else {
+                    ws_in_frag_ = true;
+                    ws_frag_opcode_ = f.opcode;
+                    ws_frag_buf_.assign(f.payload.begin(), f.payload.end());
+                }
+                continue;
+            }
+
+            LOG_WARN("Session {} unsupported WS data opcode 0x{:x}", id_, f.opcode);
+            return false;
+        }
+        if (offset > 0) {
+            read_buf_.erase(read_buf_.begin(), read_buf_.begin() + static_cast<ptrdiff_t>(offset));
+        }
+        return true;
     }
 
     void DoWrite() {
-        if (write_queue_.empty()) {
-            if (should_close_after_write_) {
-                Close();
-            }
-            return;
-        }
+        if (closed_ || outbound_.empty()) return;
 
-        is_writing_ = true;
-        write_buffer_.clear();
-        while (!write_queue_.empty()) {
-            const auto& chunk = write_queue_.front();
-            write_buffer_.insert(write_buffer_.end(), chunk.begin(), chunk.end());
-            write_queue_.pop_front();
+        // Batch contiguous outbound items into one reusable write_scratch_ syscall!
+        write_scratch_.clear();
+        size_t batched = 0;
+        while (!outbound_.empty() && write_scratch_.size() < 65536 && batched < 64) {
+            const auto& item = outbound_.front();
+            if (item.kind == OutboundKind::RawBytes) {
+                const size_t old = write_scratch_.size();
+                write_scratch_.resize(old + item.raw.size());
+                std::memcpy(write_scratch_.data() + old, item.raw.data(), item.raw.size());
+            } else if (item.kind == OutboundKind::WsPong) {
+                WsCodec::EncodeServerFrame(
+                    write_scratch_, 0x0A,
+                    std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(item.raw.data()), item.raw.size()));
+            } else if (item.body) {
+                if (transport_ == Transport::WebSocket) {
+                    WsCodec::EncodeServerFrame(write_scratch_, 0x02, *item.body);
+                } else {
+                    const uint32_t len = static_cast<uint32_t>(item.body->size());
+                    const size_t old = write_scratch_.size();
+                    write_scratch_.resize(old + 4 + len);
+                    Framing::WriteBe32(write_scratch_.data() + old, len);
+                    if (len > 0) std::memcpy(write_scratch_.data() + old + 4, item.body->data(), len);
+                }
+            }
+            outbound_.pop_front();
+            ++batched;
         }
 
         auto self = shared_from_this();
-        asio::async_write(
-            socket_,
-            asio::buffer(write_buffer_),
-            asio::bind_executor(strand_, [this, self](const asio::error_code& ec, size_t /*bytes_transferred*/) {
-                is_writing_ = false;
-                if (ec || is_closed_) {
-                    Close();
+        asio::async_write(socket_, asio::buffer(write_scratch_),
+            [self](const asio::error_code& ec, size_t) {
+                if (ec) {
+                    self->CloseOnIo();
                     return;
                 }
-                if (!write_queue_.empty()) {
-                    DoWrite();
-                } else if (should_close_after_write_) {
-                    Close();
+                if (!self->outbound_.empty()) {
+                    self->DoWrite();
                 }
-            })
-        );
+            });
     }
 
-private:
+    SessionId id_;
     asio::ip::tcp::socket socket_;
-    asio::strand<asio::any_io_executor> strand_;
     Server& server_;
-    RequestHandler& handler_;
+    Transport transport_{Transport::Detecting};
+    bool closed_{false};
 
-    std::vector<uint8_t> read_buffer_;
-    size_t read_offset_{0};
-    size_t write_offset_{0};
-    bool read_in_flight_{false};
-    bool stop_reading_{false};
-    bool close_after_drain_{false};
+    std::vector<uint8_t> ws_frag_buf_;
+    uint8_t ws_frag_opcode_{0};
+    bool ws_in_frag_{false};
 
-    std::deque<PendingItem> pending_requests_;
-    bool is_dispatching_{false};
-
-    std::vector<uint8_t> write_buffer_;
-    std::deque<std::vector<uint8_t>> write_queue_;
-    bool is_writing_{false};
-    bool should_close_after_write_{false};
-    std::atomic<bool> is_closed_{false};
+    std::array<uint8_t, 8192> temp_chunk_{};
+    std::vector<uint8_t> read_buf_;
+    std::vector<uint8_t> write_scratch_;
+    std::deque<OutboundItem> outbound_;
 };
 
-Server::Server(std::string host, uint16_t port, RequestHandler handler, idx_t io_threads,
-               idx_t worker_threads)
-    : host_(std::move(host)),
-      port_(port),
-      handler_(std::move(handler)),
-      io_threads_count_(io_threads > 0 ? io_threads : 1),
-      request_pool_(worker_threads > 0 ? worker_threads : 16) {}
+// -----------------------------------------------------------------------------
+// Server Implementation
+// -----------------------------------------------------------------------------
+Server::Server(std::string host, uint16_t port, Engine& engine)
+    : host_(std::move(host)), port_(port), engine_(engine) {}
 
 Server::~Server() {
     Stop();
 }
 
 Result<void> Server::Start() {
-    if (is_running_) {
-        return {};
+    if (running_.exchange(true)) return {};
+
+    io_context_.restart();
+
+    try {
+        asio::ip::tcp::endpoint ep(asio::ip::make_address(host_), port_);
+        acceptor_ = std::make_unique<asio::ip::tcp::acceptor>(io_context_);
+        acceptor_->open(ep.protocol());
+        acceptor_->set_option(asio::ip::tcp::acceptor::reuse_address(true));
+        acceptor_->bind(ep);
+        acceptor_->listen(asio::socket_base::max_listen_connections);
+        bound_port_ = acceptor_->local_endpoint().port();
+    } catch (const std::exception& e) {
+        running_.store(false);
+        return MAKE_ERROR(ErrorCode::IoError, "Failed to bind {}:{}: {}", host_, port_, e.what());
     }
 
-    asio::error_code ec;
-    asio::ip::tcp::endpoint endpoint;
-
-    asio::ip::tcp::resolver resolver(io_context_);
-    auto endpoints = resolver.resolve(host_, std::to_string(port_), ec);
-    if (ec) {
-        return MakeError(ErrorCode::Internal, "Failed to resolve host: " + ec.message());
-    }
-    endpoint = *endpoints.begin();
-
-    acceptor_ = std::make_unique<asio::ip::tcp::acceptor>(io_context_);
-    acceptor_->open(endpoint.protocol(), ec);
-    if (ec) {
-        return MakeError(ErrorCode::Internal, "Failed to open acceptor: " + ec.message());
+    if (engine_.Wal() && engine_.Durability() == DurabilityMode::Strict) {
+        engine_.Wal()->SetDurableCallback([this](lsn_t new_lsn) { OnDurableLsnAdvanced(new_lsn); });
     }
 
-    acceptor_->set_option(asio::ip::tcp::acceptor::reuse_address(true), ec);
-    acceptor_->bind(endpoint, ec);
-    if (ec) {
-        return MakeError(ErrorCode::Internal, "Failed to bind: " + ec.message());
-    }
-
-    acceptor_->listen(asio::socket_base::max_listen_connections, ec);
-    if (ec) {
-        return MakeError(ErrorCode::Internal, "Failed to listen: " + ec.message());
-    }
-
-    bound_port_ = acceptor_->local_endpoint(ec).port();
-    if (ec) {
-        return MakeError(ErrorCode::Internal, "Failed to get bound port: " + ec.message());
-    }
-
-    is_running_ = true;
+    compile_pool_ = std::make_unique<asio::thread_pool>(1);
+    actor_stop_ = false;
+    actor_thread_ = std::thread(&Server::ActorLoop, this);
     DoAccept();
-
-    worker_threads_.reserve(io_threads_count_);
-    for (idx_t i = 0; i < io_threads_count_; ++i) {
-        worker_threads_.emplace_back([this]() {
-            io_context_.run();
-        });
-    }
-
+    io_thread_ = std::thread([this]() { io_context_.run(); });
     return {};
 }
 
-void Server::DoAccept() {
-    if (!is_running_ || !acceptor_) {
-        return;
+void Server::Stop() {
+    if (!running_.exchange(false)) return;
+
+    if (engine_.Wal()) {
+        engine_.Wal()->SetDurableCallback(nullptr);
     }
 
-    acceptor_->async_accept([this](const asio::error_code& ec, asio::ip::tcp::socket socket) {
-        if (!ec) {
-            auto session = std::make_shared<TcpSession>(std::move(socket), *this, handler_);
-            RegisterSession(session);
-            session->Start();
+    asio::post(io_context_, [this]() {
+        asio::error_code ec;
+        if (acceptor_) acceptor_->close(ec);
+        std::vector<std::shared_ptr<ClientSession>> to_close;
+        {
+            std::lock_guard<std::mutex> lk(sessions_mu_);
+            for (auto& [_, s] : sessions_) to_close.push_back(s);
+            sessions_.clear();
         }
+        for (auto& s : to_close) s->Close();
+    });
 
-        if (is_running_) {
+    io_context_.stop();
+    if (io_thread_.joinable()) io_thread_.join();
+
+    if (compile_pool_) {
+        compile_pool_->stop();
+        compile_pool_->join();
+        compile_pool_.reset();
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(actor_mu_);
+        actor_stop_ = true;
+    }
+    actor_cv_.notify_all();
+    if (actor_thread_.joinable()) actor_thread_.join();
+
+    {
+        std::lock_guard<std::mutex> lk(hold_mu_);
+        held_items_.clear();
+    }
+}
+
+void Server::DoAccept() {
+    if (!running_.load(std::memory_order_relaxed)) return;
+    acceptor_->async_accept([this](const asio::error_code& ec, asio::ip::tcp::socket sock) {
+        if (!ec && running_.load(std::memory_order_relaxed)) {
+            const SessionId sid = next_session_id_.fetch_add(1, std::memory_order_relaxed);
+            auto sess = std::make_shared<ClientSession>(sid, std::move(sock), *this);
+            {
+                std::lock_guard<std::mutex> lk(sessions_mu_);
+                sessions_[sid] = sess;
+            }
+            active_connections_.fetch_add(1, std::memory_order_relaxed);
+            sess->Start();
+        }
+        if (running_.load(std::memory_order_relaxed)) {
             DoAccept();
         }
     });
 }
 
-void Server::Stop() {
-    bool expected = true;
-    if (!is_running_.compare_exchange_strong(expected, false)) {
+void Server::UnregisterSession(SessionId id) {
+    bool removed = false;
+    {
+        std::lock_guard<std::mutex> lk(sessions_mu_);
+        removed = (sessions_.erase(id) > 0);
+    }
+    if (removed) {
+        active_connections_.fetch_sub(1, std::memory_order_relaxed);
+        ActorTask task;
+        task.kind = ActorTask::Kind::SessionClosed;
+        task.session_id = id;
+        EnqueueActorTask(std::move(task));
+    }
+}
+
+void Server::DispatchClientRequest(SessionId session_id,
+                                   std::weak_ptr<ClientSession> session,
+                                   Request req) {
+    if (req.opcode == Opcode::WhiskPublish && compile_pool_) {
+        WbinReader r(req.payload);
+        std::string_view mname;
+        std::span<const uint8_t> wbytes;
+        if (r.ReadStringView(mname) && r.ReadBytesSpan(wbytes)) {
+            const uint32_t req_id = req.req_id;
+            const auto t0 = std::chrono::steady_clock::now();
+            std::string name_copy(mname);
+            std::vector<uint8_t> wasm_copy(wbytes.begin(), wbytes.end());
+            asio::post(*compile_pool_, [this,
+                                        session_id,
+                                        weak_session = std::move(session),
+                                        req_id,
+                                        t0,
+                                        name = std::move(name_copy),
+                                        wasm = std::move(wasm_copy)]() mutable {
+                if (!running_.load(std::memory_order_acquire)) return;
+                auto prep = engine_.PreparePublishOffActor(name, wasm);
+                if (!running_.load(std::memory_order_acquire)) return;
+                ActorTask task;
+                task.kind = ActorTask::Kind::InstallModule;
+                task.session_id = session_id;
+                task.session = std::move(weak_session);
+                task.req_id = req_id;
+                task.started_at = t0;
+                task.prepared_module.emplace(std::move(prep));
+                EnqueueActorTask(std::move(task));
+            });
+            return;
+        }
+    }
+
+    ActorTask task;
+    task.kind = ActorTask::Kind::Request;
+    task.session_id = session_id;
+    task.session = std::move(session);
+    task.request = std::move(req);
+    EnqueueActorTask(std::move(task));
+}
+
+void Server::EnqueueActorTask(ActorTask task) {
+    {
+        std::lock_guard<std::mutex> lk(actor_mu_);
+        actor_queue_.push_back(std::move(task));
+    }
+    actor_cv_.notify_one();
+}
+
+void Server::ActorLoop() {
+    std::deque<ActorTask> local_batch;
+    while (true) {
+        {
+            std::unique_lock<std::mutex> lk(actor_mu_);
+            actor_cv_.wait(lk, [&]() { return !actor_queue_.empty() || actor_stop_; });
+            if (actor_queue_.empty() && actor_stop_) break;
+            local_batch.swap(actor_queue_);
+        }
+
+        while (!local_batch.empty()) {
+            ActorTask task = std::move(local_batch.front());
+            local_batch.pop_front();
+
+            if (task.kind == ActorTask::Kind::SessionClosed) {
+                engine_.OnSessionClosed(task.session_id);
+                continue;
+            }
+
+            if (task.kind == ActorTask::Kind::InstallModule) {
+                if (task.prepared_module.has_value()) {
+                    HandledResult res = engine_.HandleInstallPreparedModule(
+                        task.req_id, std::move(*task.prepared_module), task.started_at);
+                    DeliverOrHold(std::move(task.session), std::move(res));
+                }
+                continue;
+            }
+
+            std::weak_ptr<ClientSession> weak_sess = task.session;
+            PushSink sink = [weak_sess](SharedPayload push_body) {
+                if (auto s = weak_sess.lock()) {
+                    s->SendBody(std::move(push_body));
+                }
+            };
+
+            HandledResult res = engine_.HandleRequest(task.session_id, task.request, sink);
+            DeliverOrHold(std::move(weak_sess), std::move(res));
+        }
+    }
+}
+
+void Server::DeliverItem(HeldDurableItem& item) {
+    // Strict delivery order:
+    //   1. reply_body to reply_session
+    //   2. post_reply_pushes (e.g. TableSnapshot right after Subscribe reply)
+    //   3. pending_pushes (commit TableDelta fan-out to all subscribers)
+    if (auto s = item.reply_session.lock()) {
+        s->SendBody(std::move(item.reply_body));
+    }
+    for (auto& p : item.post_reply_pushes) {
+        if (p.sink) p.sink(std::move(p.body));
+    }
+    for (auto& p : item.pending_pushes) {
+        if (p.sink) p.sink(std::move(p.body));
+    }
+}
+
+void Server::FlushHeldDurableLocked(lsn_t durable_lsn) {
+    while (!held_items_.empty() && held_items_.front().lsn <= durable_lsn) {
+        DeliverItem(held_items_.front());
+        held_items_.pop_front();
+    }
+}
+
+void Server::DeliverOrHold(std::weak_ptr<ClientSession> session, HandledResult res) {
+    auto reply_body = std::make_shared<std::vector<uint8_t>>();
+    Protocol::EncodeResponseBody(*reply_body, res.response);
+
+    HeldDurableItem item{
+        .lsn = res.wait_lsn,
+        .reply_session = std::move(session),
+        .reply_body = std::move(reply_body),
+        .post_reply_pushes = std::move(res.post_reply_pushes),
+        .pending_pushes = std::move(res.pending_pushes),
+    };
+
+    if (engine_.Durability() != DurabilityMode::Strict || engine_.Wal() == nullptr) {
+        DeliverItem(item);
         return;
     }
 
-    if (acceptor_) {
-        asio::post(io_context_, [this]() {
-            if (acceptor_) {
-                asio::error_code ec;
-                acceptor_->close(ec);
-            }
-        });
-    }
+    std::lock_guard<std::mutex> lk(hold_mu_);
+    const lsn_t cur_durable = engine_.Wal()->DurableLsn();
+    FlushHeldDurableLocked(cur_durable);
 
-    std::vector<std::shared_ptr<TcpSession>> sessions_to_close;
-    {
-        std::lock_guard<std::mutex> lock(sessions_mutex_);
-        sessions_to_close.assign(active_sessions_.begin(), active_sessions_.end());
-    }
-
-    for (auto& session : sessions_to_close) {
-        session->PostClose();
-    }
-
-    request_pool_.stop();
-    request_pool_.join();
-
-    io_context_.stop();
-
-    for (auto& th : worker_threads_) {
-        if (th.joinable()) {
-            th.join();
+    if (!held_items_.empty()) {
+        // Preserve strict FIFO ordering so pipelined client replies/pushes never overtake held items.
+        if (item.lsn < held_items_.back().lsn) {
+            item.lsn = held_items_.back().lsn;
         }
+        held_items_.push_back(std::move(item));
+        return;
     }
-    worker_threads_.clear();
 
-    // All I/O and worker threads have joined; synchronously release any sockets still open.
-    if (acceptor_) {
-        asio::error_code ec;
-        acceptor_->close(ec);
-        acceptor_.reset();
+    if (item.lsn > cur_durable) {
+        held_items_.push_back(std::move(item));
+        return;
     }
-    for (auto& session : sessions_to_close) {
-        session->Close();
-    }
+
+    DeliverItem(item);
 }
 
-uint16_t Server::Port() const {
-    return bound_port_;
-}
-
-idx_t Server::ActiveConnections() const {
-    return active_connections_.load();
-}
-
-void Server::RegisterSession(const std::shared_ptr<TcpSession>& session) {
-    std::lock_guard<std::mutex> lock(sessions_mutex_);
-    active_sessions_.insert(session);
-    active_connections_ = active_sessions_.size();
-}
-
-void Server::UnregisterSession(const std::shared_ptr<TcpSession>& session) {
-    std::lock_guard<std::mutex> lock(sessions_mutex_);
-    active_sessions_.erase(session);
-    active_connections_ = active_sessions_.size();
+void Server::OnDurableLsnAdvanced(lsn_t new_durable_lsn) {
+    std::lock_guard<std::mutex> lk(hold_mu_);
+    FlushHeldDurableLocked(new_durable_lsn);
 }
 
 } // namespace database

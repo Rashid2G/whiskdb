@@ -5,38 +5,42 @@
 #include "errors.hpp"
 #include "storage/durability.hpp"
 
+#include <cstdint>
 #include <filesystem>
 #include <functional>
-#include <span>
+#include <vector>
 
 namespace database {
 
-struct WalReplayStats {
-    idx_t records_seen = 0;     // valid records found in the file
-    idx_t records_applied = 0;  // records passed to the callback (lsn > after_lsn)
-    lsn_t last_lsn = 0;         // LSN of the last valid record (0 if none)
-    bool truncated_tail = false;
-    idx_t truncated_bytes = 0;
+struct WalRecord {
+    lsn_t lsn{0};
+    WalRecordType type{WalRecordType::TxDiff};
+    std::vector<uint8_t> payload;
 };
 
-using WalRecordCallback =
-    std::function<Result<void>(lsn_t, WalRecordType, std::span<const uint8_t>)>;
+struct WalScanStats {
+    uint64_t records_read{0};
+    lsn_t max_lsn{0};
+    bool truncated_tail{false};
+};
 
 /**
- * @brief Replays a WAL file.
- *
- * Calls `cb` for each valid record with lsn > after_lsn in file order. A torn or
- * CRC-bad record that is the last thing in the file is a crash artifact: the file
- * is truncated at the last good record (ftruncate + fsync) and truncated_tail is
- * set. A bad record followed by further valid records, a bad header, an unknown
- * record type or a non-monotonic LSN is real corruption and yields
- * ChecksumMismatch / CorruptedData. A missing file is ok with zero stats. Errors
- * returned by the callback abort replay and are propagated. The payload span is
- * only valid during the callback.
+ * @brief Multi-segment physical WAL reader with CRC32C verification and torn-tail truncation.
  */
-Result<WalReplayStats> ReplayWal(const std::filesystem::path& path, lsn_t after_lsn,
-                                 const WalRecordCallback& cb);
+class WalReader {
+public:
+    /// Lists all `*.wlog` segments in `wal_dir` sorted by ascending start LSN.
+    static std::vector<std::pair<lsn_t, std::filesystem::path>> ListSegments(const std::filesystem::path& wal_dir);
+
+    /// Streams all valid records with `record.lsn > after_lsn`, truncating any torn tail on the final segment.
+    static Result<WalScanStats> ReplayAfter(
+        const std::filesystem::path& data_dir,
+        lsn_t after_lsn,
+        const std::function<Result<void>(const WalRecord&)>& on_record);
+};
 
 } // namespace database
+
+namespace Database = database;
 
 #endif // WHISKDB_STORAGE_WAL_READER_HPP

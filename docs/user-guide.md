@@ -1,28 +1,30 @@
 # User Guide
 
-This guide covers running the `whiskdb` server, configuring durability, using the `whisk` CLI and REPL, and writing WebAssembly Whisk modules.
+This guide covers running the `whiskdb` server, configuring `config.toml` and durability modes, using Docker Compose, the full `whisk` CLI & REPL reference, and connecting with the TypeScript client.
 
 ---
 
 ## Running the Server (`whiskdb`)
 
-Start the database server with defaults from `config.toml` or override settings via CLI flags:
+Start the server with defaults from `./config.toml` (if present) or override settings via CLI flags:
 
 ```bash
-whiskdb [--config <file>] [--data-dir <dir>] [--host <ip>] [--port <n>] [--durability <mode>] [--io-threads <n>] [-v|--version]
+whiskdb [--config <file>] [--data-dir <dir>] [--host <ip>] [--port <n>] [--durability strict|relaxed|ephemeral] [-v|--version] [-h|--help]
 ```
 
-| Flag | Default (`config.toml`) | Description |
+| Flag | Default | Description |
 |---|---|---|
-| `--config <file>` | `config.toml` | Path to the TOML configuration file (fails if explicit path is missing or invalid). |
-| `--data-dir <dir>` | `./data` | Directory for `whiskdb.wal` and `snapshot.whisk`. |
-| `--host <ip>` | `0.0.0.0` | Listen address. |
-| `--port <n>` | `8080` | TCP listen port (`0`–`65535`). |
-| `--durability <mode>` | `group_commit` | Durability mode (`strict`, `group_commit`, `relaxed`, `memory_only`). |
-| `--io-threads <n>` | `2` | Number of Asio I/O threads (`1`–`1024`). |
-| `-v`, `--version` | — | Print server version (`whiskdb 0.1.0`) and exit. |
+| `--config <file>` | `./config.toml` (if present) | Path to TOML config file (fails if an explicit path is missing or invalid). |
+| `--data-dir <dir>` | `./data` | Directory for physical WAL segments and incremental snapshots. |
+| `--host <ip>` | `0.0.0.0` | TCP/WebSocket bind address. |
+| `--port <n>` | `8080` | Single-port TCP/WebSocket listen port (`0`–`65535`; `0` picks an ephemeral port). |
+| `--durability <mode>` | `relaxed` | Durability mode: `strict`, `relaxed`, or `ephemeral`. |
+| `-v`, `--version` | — | Print server version (`whiskdb 0.2.0`) and exit. |
+| `-h`, `--help` | — | Show usage information and exit. |
 
 ### Configuration (`config.toml`)
+
+`whiskdb` reads options from a `[config]` table (or top-level keys) in TOML:
 
 ```toml
 [config]
@@ -30,32 +32,30 @@ host = "0.0.0.0"
 port = 8080
 data_dir = "./data"
 
-# Durability mode: strict | group_commit | relaxed | memory_only
-durability_mode = "group_commit"
+# Durability mode: strict | relaxed | ephemeral
+durability_mode = "relaxed"
 
-# Group commit batching interval in milliseconds
-wal_group_commit_ms = 10
-
-# Snapshot + reset WAL after this many WAL records (0 = never)
+# Snapshot + prune WAL after this many WAL records (0 = disable auto-checkpoint)
 checkpoint_wal_records = 100000
 
 # WebAssembly (WASM) execution limits
-wasm_max_fuel = 100000000
 wasm_max_memory_mb = 64
+wasm_max_exec_ms = 5000
+wasm_enable_fuel = false
+wasm_max_fuel = 100000000
 ```
 
 ### Durability Modes
 
-| Mode | Aliases | Disk Sync Strategy | Use Case |
-|---|---|---|---|
-| `strict` | `sync` | Synchronous `fdatasync` on every committed write. | Financial ledgers and zero-data-loss workloads. |
-| `group_commit` *(default)* | `batched` | Buffers WAL records and flushes periodically via batched `fdatasync`. | Balanced production throughput and durability. |
-| `relaxed` | `async` | Writes WAL records to the OS page cache without blocking on `fdatasync`. | Low-latency writes that survive process crashes. |
-| `memory_only` | `ephemeral` | Purely in-memory; WAL disabled. | Local tests (`whisk test`) and compute benchmarks. |
+| Mode | Disk Sync Strategy | Use Case |
+|---|---|---|
+| `strict` | Physical WAL + `fdatasync`; Engine Actor stays non-blocking and holds replies/pushes until `durable_lsn >= wait_lsn`. | Financial ledgers and zero-data-loss workloads. |
+| `relaxed` *(default)* | Buffered physical WAL write to OS page cache; replies return immediately. | Low-latency writes that survive process crashes. |
+| `ephemeral` | Purely in-memory; zero disk I/O and sub-millisecond boot. | Local tests (`whisk test`) and compute benchmarks. |
 
 ### Running with Docker Compose
 
-You can build and run `whiskdb` in a container using `docker-compose.yml` and `Dockerfile`:
+Build and run `whiskdb` using `docker-compose.yml` and `Dockerfile`:
 
 ```bash
 # Build and start the server in the background
@@ -63,7 +63,7 @@ docker compose up -d --build
 
 # Run CLI commands against the running container
 docker compose exec whiskdb whisk ping
-docker compose exec whiskdb whisk sql "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT);"
+docker compose exec whiskdb whisk sql "CREATE TABLE users (id U64 PRIMARY KEY AUTO_INCREMENT, name STRING NOT NULL);"
 
 # View logs or stop the container
 docker compose logs -f whiskdb
@@ -71,149 +71,149 @@ docker compose down
 ```
 
 - **Port**: Exposes `8080` by default (override with `WHISKDB_PORT=9090 docker compose up -d`).
-- **Persistence**: Stores `whiskdb.wal` and `snapshot.whisk` in the `whiskdb_data` Docker volume (`/var/lib/whiskdb/data`).
-- **Configuration**: Mounts `config.toml` read-only at `/etc/whiskdb/config.toml`.
+- **Persistence**: Stores WAL segments and snapshots in the `whiskdb_data` Docker volume (`/var/lib/whiskdb/data`).
+- **Configuration**: Mounts `./config.toml` read-only at `/etc/whiskdb/config.toml`.
 
 ---
 
 ## Command-Line Interface (`whisk`)
 
-The `whisk` CLI connects to a running `whiskdb` server over TCP and also provides offline commands (`init`, `build`, `test`) for local module development.
+The `whisk` CLI connects to `whiskdb` over binary TCP and also provides offline local commands (`init`, `build`, `test`) for WASM module development.
 
 ### Global Options
 
 | Option | Default | Description |
 |---|---|---|
-| `--host <H>` | `127.0.0.1` | Server hostname or IPv4 address. |
-| `--port <P>` | `8080` | Server TCP port. |
-| `--json` | `false` | Emit machine-readable JSON output (supported by `init`, `build`, `test`, `sql`, `publish`, `call`, `list`, `delete`, `stats`, `logs`, `snapshot`). |
-| `-v`, `--version` | — | Print CLI version (`whisk 0.1.0`) and exit. |
-| `-h`, `--help` | — | Display usage information. |
+| `--host <ip>` | `127.0.0.1` | Server hostname or IP. |
+| `--port <n>` | `8080` | Server TCP port (`1`–`65535`). |
+| `--json` | `false` | Emit machine-readable JSON output. |
+| `-v`, `--version` | — | Print CLI version (`whisk 0.2.0`) and exit. |
+| `-h`, `--help` | — | Show usage information and exit. |
 
-### Commands
+### Local Module Development (No Server Required)
 
-| Command | Usage Example | Description |
+| Command | Usage | Description |
 |---|---|---|
-| `init` | `whisk init my_service` | Scaffold a new C++ Whisk module project (`whisk_guest.hpp` + build script). |
-| `build` | `whisk build [dir]` | Compile a local Whisk project into `.wasm` bytecode (`-std=c++23`). |
-| `test` | `whisk test [dir]` | Run each `WHISK_TEST` locally inside its own isolated ephemeral engine. |
-| `publish` | `whisk publish auth build/auth.wasm` | Deploy or hot-reload a `.wasm` module (runs `__init__` / `__update__` atomically). |
-| `call` | `whisk call auth login '{"user":"alice"}'` | Invoke an exported Whisk function transactionally with optional JSON args. |
-| `list` | `whisk list` | List published modules and their exported production functions. |
-| `delete` | `whisk delete auth` | Remove a published Whisk module from catalog, WAL, and registry. |
-| `stats` | `whisk stats` | Print server runtime JSON statistics (version, durability, modules, WAL, cache hits). |
-| `sql` | `whisk sql "SELECT id, name FROM users;"` | Execute a SQL statement and print the result table. |
-| `logs` | `whisk logs [-n N]` | Print the latest `N` server execution logs (default: 200; JSON array with `--json`). |
-| `snapshot` | `whisk snapshot` | Trigger a manual snapshot checkpoint (`snapshot.whisk`). |
-| `ping` | `whisk ping` | Measure server round-trip latency (`PONG in <us>`). |
-| `repl` | `whisk` or `whisk repl` | Open the interactive SQL and admin shell (default when no command is given). |
+| `init` | `whisk init <dir> [--template counter\|drones\|physics] [--force]` | Scaffold a new C++23 Whisk module (`whisk.toml`, `src/module.cpp`, `.gitignore`). |
+| `build` | `whisk build [dir_or_cpp] [--debug] [--sdk-include <dir>]` | Compile a Whisk project (or standalone `.cpp`) to `.wasm` and validate exports. |
+| `test` | `whisk test [dir] [--sdk-include <dir>]` | Build and run each `WHISK_TEST` in its own isolated ephemeral WhiskDB engine. |
 
-#### Examples
+### Build & Deploy
 
-```bash
-# Execute an ad-hoc SQL query
-whisk --host 127.0.0.1 --port 8080 sql "SELECT id, username FROM accounts WHERE active = 1;"
+| Command | Usage | Description |
+|---|---|---|
+| `deploy` | `whisk deploy [dir] [--name <override>] [--debug] [--sdk-include <dir>]` | Build locally, then connect and publish the `.wasm` module to `whiskdb`. |
 
-# Check server connectivity and latency
-whisk ping
+### SQL & Data
 
-# Fetch recent server logs
-whisk logs -n 50
-```
+| Command | Usage | Description |
+|---|---|---|
+| `repl` | `whisk` or `whisk repl` | Open the interactive SQL & admin REPL (default when stdin is a TTY). |
+| `sql` | `whisk sql "<query>"` or `whisk sql -f <file.sql>` | Execute one or more semicolon-separated SQL statements. |
+| `tables` | `whisk tables` | List all user tables with row, column, and index counts. |
+| `schema` | `whisk schema [table]` | Show column definitions and indexes for all tables or one table. |
+| `scan` | `whisk scan <table> [--limit N]` | Scan a table directly over binary WBIN (`TableScan`, no SQL overhead). |
+| `subscribe` | `whisk subscribe <table> [--no-snapshot]` | Stream live `TableSnapshot` and `TableDelta` push events until `Ctrl-C`. |
+
+### WASM Modules
+
+| Command | Usage | Description |
+|---|---|---|
+| `publish` | `whisk publish <name> <file.wasm>` | Upload or hot-reload a compiled `.wasm` module (`__init__` / `__update__`). |
+| `modules` *(alias `list`)* | `whisk modules` | List published modules, versions, SHA-256 digests, and exported functions. |
+| `call` | `whisk call <mod> <fn> [args_json \| --hex <hex> \| --bin <file>]` | Invoke an exported Whisk function with typed JSON args (via `WHISK_EXPORT_META`) or raw WBIN (`--hex` / `--bin`). |
+| `delete-module` *(alias `delete`)* | `whisk delete-module <name>` | Delete a published WASM module from the server. |
+
+### Server Admin
+
+| Command | Usage | Description |
+|---|---|---|
+| `ping` | `whisk ping` | Measure server round-trip latency (`PONG (<us> us)`). |
+| `stats` | `whisk stats` | Show `current_lsn`, `durable_lsn`, table/module/subscription counts, durability mode, and WAL records since checkpoint. |
+| `snapshot` | `whisk snapshot` | Trigger a manual incremental snapshot checkpoint and WAL prune. |
 
 ---
 
 ## Interactive REPL
 
-Running `whisk` with no command opens an interactive shell:
+Running `whisk` on an interactive terminal (or `whisk repl`) opens the REPL:
 
 ```text
-whisk> CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, price REAL);
-[OK] (round trip 0.85 ms)
-whisk> INSERT INTO items VALUES (1, 'Widget', 19.99), (2, 'Gadget', 49.50);
-[OK] 2 rows affected (round trip 1.20 ms)
+whisk> CREATE TABLE items (id U64 PRIMARY KEY AUTO_INCREMENT, name STRING NOT NULL, price F64);
+OK (0 rows affected)
+whisk> INSERT INTO items (name, price) VALUES ('Widget', 19.99), ('Gadget', 49.50);
+OK (2 rows affected)
 whisk> SELECT * FROM items;
 +----+--------+-------+
 | id | name   | price |
 +----+--------+-------+
-|  1 | Widget | 19.99 |
-|  2 | Gadget | 49.50 |
+| 1  | Widget | 19.99 |
+| 2  | Gadget | 49.5  |
 +----+--------+-------+
-(round trip 0.94 ms)
-whisk> .ping
-PONG in 280 us
-whisk> .quit
+whisk> .watch items
 ```
 
-Terminate SQL statements with `;` (multi-line statements continue with `...> `). Administrative dot-commands run immediately:
+SQL statements terminate with `;` (multi-line input continues with `-> `). Meta-commands execute immediately:
 
-| Dot-Command | Description |
+| Meta-Command | Description |
 |---|---|
-| `.publish <name> <file.wasm>` | Upload and hot-reload a `.wasm` Whisk module. |
-| `.call <mod> <fn> [json]` | Invoke a published Whisk function transactionally. |
-| `.list` | List registered Whisk modules and exported functions. |
-| `.delete <name>` | Remove a published Whisk module from the server. |
-| `.stats` | Display server runtime statistics as JSON. |
-| `.tables` | List user-defined tables in the database. |
-| `.logs [N]` | Print the latest `N` server logs. |
-| `.snapshot` | Trigger a manual WAL checkpoint and snapshot. |
-| `.ping` | Measure server round-trip latency. |
-| `.help` | Show available dot-commands. |
-| `.quit`, `.exit` | Disconnect and exit the REPL. |
+| `.help` | Show available REPL commands. |
+| `.tables` | List all tables. |
+| `.schema [table]` | Show schema for all tables or one table. |
+| `.indexes <table>` | Show indexes on a table. |
+| `.modules` | List published WASM modules. |
+| `.stats` | Show server engine statistics. |
+| `.snapshot` | Trigger a database snapshot checkpoint. |
+| `.watch <table>` | Stream live decoded table updates (`Ctrl-C` to stop). |
+| `.publish <name> <file.wasm>` | Publish a compiled WASM module. |
+| `.call <mod> <fn> [args]` | Invoke a WASM function (JSON, `--hex <h>`, or `--bin <f>`). |
+| `.delete <name>` | Delete a published WASM module. |
+| `.timing [on\|off]` | Toggle query execution timing display. |
+| `.mode [table\|json]` | Switch output format mode between ASCII table and JSON. |
+| `.quit` / `.exit` | Exit the REPL. |
 
 ---
 
-## Writing a Whisk Module (`whisk_guest.hpp`)
+## TypeScript Client Quickstart
 
-Whisks are freestanding C++23 functions compiled to `wasm32` using the header-only `include/sdk/whisk_guest.hpp` SDK:
+WhiskDB ships a zero-dependency TypeScript client at `clients/ts/whiskdb_client.ts` that connects over the Binary WebSocket transport (`ws://host:port`) in Whisk Studio, browsers, Node.js 22+, Bun, and Deno:
 
-```cpp
-#include "whisk_guest.hpp"
+```ts
+import {
+  WhiskClient,
+  ColumnType,
+  PushEventType,
+  encodeRow,
+  decodeRows,
+  sqlResultToRecords,
+} from "./clients/ts/whiskdb_client.ts";
 
-// Runs atomically when the module is first published
-WHISK_INIT() {
-    whisk::Exec("CREATE TABLE IF NOT EXISTS counters (id INTEGER PRIMARY KEY, val INTEGER NOT NULL);");
-    return whisk::Ok("{\"status\":\"initialized\"}");
-}
+const db = new WhiskClient();
+await db.connect("ws://127.0.0.1:8080");
 
-// Exported transactional Whisk function
-WHISK_FUNC(increment) {
-    int64_t id = whisk::JsonGetIntOr(WHISK_ARGS(), "id", 1);
-    whisk::Buf<64> params;
-    params.append_char('[');
-    params.append_int(id);
-    params.append_char(']');
-    whisk::Exec("INSERT INTO counters (id, val) VALUES (?1, 1) "
-                "ON CONFLICT(id) DO UPDATE SET val = val + 1;", params.view());
-    return whisk::Ok("{\"status\":\"incremented\"}");
-}
+const schema = await db.createTable("drones", [
+  { name: "id", type: ColumnType.U64, primaryKey: true, autoInc: true },
+  { name: "x",  type: ColumnType.F32 },
+  { name: "y",  type: ColumnType.F32 },
+]);
+
+const sub = await db.subscribe("drones", (ev) => {
+  if (ev.eventType === PushEventType.TableSnapshot) {
+    console.log("Snapshot:", decodeRows(schema, ev.rowCount, ev.rows));
+  } else {
+    console.log("Delta:", {
+      inserted: decodeRows(schema, ev.insertedCount, ev.insertedRows),
+      deleted: decodeRows(schema, ev.deletedCount, ev.deletedRows),
+    });
+  }
+});
+
+await db.rowInsert(schema.id, encodeRow(schema, { x: 12.5, y: 4.0 }));
+const res = await db.sql("SELECT * FROM drones;");
+console.log(sqlResultToRecords(res));
+
+await sub.unsubscribe();
+db.close();
 ```
 
-Build, test, publish, and invoke:
-
-```bash
-whisk init counter && cd counter
-whisk build
-whisk test
-whisk publish counter build/counter.wasm
-whisk call counter increment '{"id":1}'
-```
-
-Complete reference modules are available in `examples/` (`counter_whisk.cpp`, `inventory_whisk.cpp`, and `ledger_whisk.cpp`).
-
-### Guest SDK v2 Highlights (`whisk_guest.hpp`)
-
-- **Host ABI utilities**: `whisk::NowMs()` (epoch milliseconds), `whisk::LastInsertRowId()`, and `whisk::LastError()`.
-- **256 KiB query & result buffers**: Plus `whisk::QueryInto(buf, cap, sql, params)` for zero-copy caller-owned buffers; `whisk::Ok()` fails safely instead of truncating oversized payloads.
-- **Depth-aware JSON parsing**: `JsonGetInt`, `JsonGetDouble`, `JsonGetBool`, `JsonGetStr`, `JsonUnescape`, and `JsonGetStrUnescaped` inspect top-level object fields safely without matching keys inside nested objects or escaped string values.
-- **`whisk::QueryCursor`**: Iterate and decode typed result cells (`RowCount()`, `Empty()`, `IsNull(r, c)`, `GetInt(r, c, out)`, `GetDouble(r, c, out)`, `GetStr(r, c, out)`, `GetStrUnescaped(r, c, scratch, cap, out)`).
-- **Test isolation**: Functions defined with `WHISK_TEST(name)` run cleanly in isolated ephemeral engines via `whisk test` and are excluded from production calls and listings.
-
----
-
-## External Language Clients
-
-WhiskDB provides zero-dependency TCP client implementations alongside the [Wire Protocol](wire-protocol.md) specification:
-
-- **Python**: [`clients/python/whiskdb_client.py`](https://github.com/Rashid2G/whiskdb/blob/dev/clients/python/whiskdb_client.py) (plus E2E test suite `clients/python/test_whiskdb_client.py`)
-- **TypeScript (Node/Bun)**: [`clients/ts/whiskdb_client.ts`](https://github.com/Rashid2G/whiskdb/blob/dev/clients/ts/whiskdb_client.ts)
+See the [Wire Protocol v2](wire-protocol-v2.md) specification for full binary framing, WBIN encoding, opcodes, and error codes.

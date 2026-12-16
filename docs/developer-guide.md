@@ -1,6 +1,6 @@
 # Developer Guide
 
-This guide defines the C++23 coding standards, error-handling conventions, and contribution workflow for WhiskDB. For architecture and build commands, see [Development](development.md).
+This guide defines the C++23 coding standards, error-handling conventions, and contribution workflow for WhiskDB v0.2.0. For architecture and build commands, see [Development](development.md).
 
 ---
 
@@ -23,10 +23,10 @@ This guide defines the C++23 coding standards, error-handling conventions, and c
 
 | Target | Convention | Example |
 |---|---|---|
-| Files | `snake_case` | `wal_manager.cpp` |
-| Types (classes, structs, enums) | `PascalCase` | `WalManager`, `DurabilityMode` |
-| Functions & methods | `PascalCase` | `ExecuteQuery()`, `AppendRecord()` |
-| Variables & members | `snake_case` | `chunk_size`, `payload_len` |
+| Files | `snake_case` | `wal_manager.cpp`, `sql_frontend.cpp` |
+| Types (classes, structs, enums) | `PascalCase` | `Datastore`, `DurabilityMode` |
+| Functions & methods | `PascalCase` | `ExecuteSql()`, `AppendRecord()` |
+| Variables & members | `snake_case` | `page_size`, `payload_len` |
 | Loop counters | Descriptive in nested loops (`i` in flat loops) | `row_idx`, `col_idx` |
 
 Naming and static checks are enforced via `.clang-tidy`.
@@ -35,7 +35,7 @@ Naming and static checks are enforced via `.clang-tidy`.
 
 ## Error Handling & Assertions
 
-- **Expected errors (`Result<T>` / `Error`)**: Return `Result<T>` or error codes for expected failures such as invalid SQL, missing Whisk functions, network disconnects, or guest WASM traps. Do not throw exceptions for expected control flow.
+- **Expected errors (`Result<T>` / `Error`)**: Return `Result<T>` (`std::expected<T, Error>`) for expected failures such as invalid SQL, missing Whisk functions, network disconnects, or guest WASM traps. Do not throw exceptions for expected control flow.
 - **Internal invariants (`D_ASSERT`)**: Assert internal preconditions with `D_ASSERT(condition)` and a short comment explaining the invariant. `D_ASSERT` must never be triggered by external user input:
   ```cpp
   // Validate that payload length fits within the maximum frame limit
@@ -58,7 +58,7 @@ Naming and static checks are enforced via `.clang-tidy`.
    cmake --build build/debug
    ASAN_OPTIONS=handle_segv=0:allow_user_segv_handler=1:detect_leaks=1 ctest --test-dir build/debug --output-on-failure
    ```
-   Ensure zero compiler warnings (`-Wall -Wextra -Wpedantic`), clean `clang-tidy`, and passing Debug/ASAN/UBSAN tests (`WhiskDB v0.1.0`).
+   Ensure zero compiler warnings (`-Wall -Wextra -Wpedantic`), clean `clang-tidy`, and passing Debug/ASAN/UBSAN tests (`WhiskDB v0.2.0`).
 3. **Commit and open a Pull Request**:
    - Use conventional commit messages (`feat(<scope>): ...`, `fix(<scope>): ...`, `docs(<scope>): ...`).
    - Target the `dev` branch (`main`/`master` is reserved for releases).

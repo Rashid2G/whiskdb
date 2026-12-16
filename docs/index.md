@@ -1,17 +1,18 @@
-# WhiskDB Documentation
+# WhiskDB v0.2.0 Documentation
 
-**WhiskDB** is an in-memory relational database and WebAssembly application host written in C++23 for Linux `x86_64`.
+**WhiskDB** is a reactive **64 KiB paged in-memory state engine** with co-located WebAssembly execution, an isolated zero-dependency SQL frontend, and configurable WAL persistence — written in C++23 for Linux `x86_64`.
 
 ---
 
 ## Overview
 
-Traditional architectures separate the database from application code over a network boundary, adding serialization and round-trip latency to every multi-step transaction. WhiskDB co-locates relational tables (in-memory SQLite3) and sandboxed WebAssembly functions (**Whisks**, via `libwasmtime`) in the same process.
+Traditional architectures separate application logic from database state across a network boundary, adding serialization and round-trip latency to every multi-step operation. WhiskDB v2 co-locates typed 64 KiB paged tables (`Datastore`) and sandboxed WebAssembly modules (**Whisks**, via `libwasmtime`) inside a single-writer Engine Actor:
 
-- **Single-round-trip transactions**: Multi-query business logic runs directly inside the engine against in-memory tables.
-- **Transactional sandboxing**: Every Whisk invocation executes inside a SQL `SAVEPOINT` with memory isolation and fuel limits, rolling back cleanly on errors or traps.
-- **Configurable durability**: Choose between `strict`, `group_commit`, `relaxed`, and `memory_only` modes backed by a CRC32-verified WAL and binary snapshots.
-- **Integrated CLI & SDK**: Scaffold, compile, test, publish, and invoke C++23 Whisk modules using the `whisk` CLI and header-only `whisk_guest.hpp` SDK.
+- **64 KiB Dual-Growing Pages**: Fixed-width row slots grow upward while 64-byte varlen granules grow downward inside each 64 KiB page, with spilled large values stored in a content-addressed `BlobStore`.
+- **Direct Zero-SQL WASM ABI & Guest SDK v2.1**: Modules compiled with `include/sdk/whisk_guest.hpp` call host table/index primitives directly over linear memory — zero SQL parsing on the hot path — with persistent warm instances, epoch interruption, optional fuel metering, and atomic rollback on error or trap.
+- **Isolated Zero-Dependency SQL Frontend**: Standalone SQL parser, index-aware planner, and executor in `src/sql/` (zero SQLite3) with compile-time opt-out (`-DWHISKDB_DISABLE_SQL`).
+- **Three Durability Modes**: `strict`, `relaxed` (default), and `ephemeral`, backed by a CRC32-verified physical WAL and incremental 64 KiB page snapshots.
+- **Single-Port TCP & Binary WebSocket**: One port (`8080`) serves both raw Binary TCP clients and RFC 6455 Binary WebSocket clients (`ws://`), including gapless `TableSnapshot` + `TableDelta` live subscriptions.
 
 ---
 
@@ -32,8 +33,10 @@ bash scripts/demo.sh
 
 ## Guides
 
-- **[User Guide](user-guide.md)** — Starting `whiskdb`, `config.toml`, durability modes, `whisk` CLI & REPL, Client SDKs, and writing Whisk modules.
-- **[Wire Protocol](wire-protocol.md)** — Binary TCP framing, opcodes (`0x01`–`0x09`), endianness rules, and error codes.
-- **[Development](development.md)** — Architecture overview, build & test commands, benchmarks, and repository layout.
-- **[Developer Guide](developer-guide.md)** — C++23 coding standards, error handling, and contributing workflow.
-- **[Engineering Audit](engineering-audit.md)** — Pre-demo engineering hardening audit, root-cause fixes, and measured Before/After benchmarks.
+- **[User Guide](user-guide.md)** — Running `whiskdb`, `config.toml`, durability modes, Docker Compose, full `whisk` CLI & REPL reference, and TypeScript client quickstart.
+- **[SQL Reference](sql-reference.md)** — Isolated SQL dialect: types, DDL (`ALTER TABLE`, `DROP INDEX`), DML, DQL (aggregates, `ORDER BY`, `LIMIT`/`OFFSET`, `DISTINCT`), `SHOW`/`DESCRIBE`/`EXPLAIN`, and intentional non-goals.
+- **[Guest SDK v2](guest-sdk-v2.md)** — Writing freestanding C++23 Whisk modules with `whisk_guest.hpp` (`TypedTable`, `WHISK_TABLE`, `load_all<N>().commit()`, `WHISK_EXPORT_META`, `WHISK_TEST`), CLI workflow, and sandbox guarantees.
+- **[Wire Protocol v2](wire-protocol-v2.md)** — Single-port TCP/WebSocket framing, WBIN primitives & packed rows, opcodes (`0x01`–`0x31`), push events, and error codes.
+- **[Development](development.md)** — v0.2.0 actor architecture, build & test commands, sanitizers, benchmarks, and repository layout.
+- **[Developer Guide](developer-guide.md)** — C++23 coding standards, `Result<T>` / `D_ASSERT` conventions, and contributing workflow.
+- **[Engineering Audit](engineering-audit.md)** — Engineering hardening audit, root-cause fixes, and measured benchmarks.

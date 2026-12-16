@@ -3,91 +3,166 @@
 
 #include "common/types.hpp"
 #include "errors.hpp"
-#include "sql/catalog.hpp"
-#include "sql/sql_engine.hpp"
+#include "store/flat_hash_map.hpp"
+#include "store/types.hpp"
+#include "wasm/host_abi.hpp"
 #include "wasm/wasm_runtime.hpp"
 
 #include <wasmtime.h>
 
 #include <cstdint>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
 
 namespace database {
 
-using SharedWasmModule = std::shared_ptr<wasmtime_module_t>;
-
-struct CachedModule {
+/// Typed argument metadata exported optionally via `whisk_func_meta`.
+struct FuncArgMeta {
     std::string name;
-    int64_t version = 0;
-    std::string sha256;
-    std::vector<std::string> exported_funcs; // user-callable exports (excludes whisk_*, __*, test_*)
-    std::vector<std::string> test_funcs;     // local WHISK_TEST exports (test_*)
-    int64_t updated_at = 0;                  // unix epoch microseconds
-    SharedWasmModule compiled;               // native Cranelift-compiled module (custom deleter wasmtime_module_delete)
+    ColumnType type{ColumnType::U64};
 };
 
-struct PreCompiledModule {
+/// Typed function metadata exported optionally via `whisk_func_meta`.
+struct FuncMeta {
     std::string name;
+    std::vector<FuncArgMeta> args;
+    std::optional<ColumnType> return_type; // empty if void / raw bytes
+};
+
+/// Pre-compiled module artifact produced off the Engine Actor thread via `PreparePublish`.
+struct PreparedModule {
+    std::string name;
+    std::string sha256;
+    std::vector<uint8_t> wasm_bytes;
+    CompiledModule compiled;
+};
+
+/**
+ * @brief Persistent warm Wasmtime instance with cached export handles and direct guest memory offsets.
+ *
+ * Lives on the single-threaded Engine Actor: reused across calls with ZERO store creation,
+ * ZERO memory zero-filling, and ONLY 1 unchecked trampoline per call!
+ */
+struct PersistentModule {
+    std::string name;
+    int64_t version{1};
     std::string sha256;
     std::vector<uint8_t> wasm_bytes;
     std::vector<std::string> exported_funcs;
     std::vector<std::string> test_funcs;
-    bool has_init_hook = false;
-    bool has_update_hook = false;
-    SharedWasmModule compiled;
+    std::vector<FuncMeta> func_metas;
+    int64_t updated_at_us{0};
+
+    // Compiled + pre-linked artifacts (kept for instant re-instantiation only on trap)
+    WasmtimeModulePtr module{nullptr};
+    WasmtimeInstancePrePtr instance_pre{nullptr};
+
+    // Persistent warm instance state
+    std::unique_ptr<WhiskCallContext> call_ctx;
+    WasmtimeStorePtr store{nullptr};
+    wasmtime_instance_t instance{};
+    bool instantiated{false};
+
+    // Cached user & test function handles (strictly signature-verified (i32, i32) -> i32)
+    FlatHashMap<std::string, wasmtime_func_t> func_handles;
+    FlatHashMap<std::string, wasmtime_func_t> test_func_handles;
+    std::optional<wasmtime_func_t> init_fn;
+    std::optional<wasmtime_func_t> update_fn;
+
+    // Optional fast-path direct guest memory layout (queried & bounds-verified ONCE at instantiation)
+    // Eliminates whisk_alloc / whisk_reset_heap / whisk_result_ptr / whisk_result_len trampolines!
+    bool has_direct_abi_ptrs{false};
+    bool has_schema_epoch{false};
+    uint32_t args_buf_offset{0};
+    uint32_t args_buf_cap{0};
+    uint32_t result_buf_offset{0};
+    uint32_t result_buf_cap{0};
+    uint32_t result_len_offset{0};
+    uint32_t heap_offset_addr{0};
+    uint32_t schema_epoch_offset{0};
+    uint64_t min_direct_mem_size{0};
+
+    // Legacy fallback trampolines if module doesn't export direct ptr getters
+    std::optional<wasmtime_func_t> alloc_fn;
+    std::optional<wasmtime_func_t> reset_heap_fn;
+    std::optional<wasmtime_func_t> result_ptr_fn;
+    std::optional<wasmtime_func_t> result_len_fn;
 };
 
-struct PreparedPublish {
-    CachedModule module;
-    std::vector<DecodedStatement> mutating_statements; // hook mutations + _whisk_migrations + _whisk_modules upsert
+struct ModuleInfo {
+    std::string name;
+    int64_t version{1};
+    std::string sha256;
+    std::vector<std::string> exported_funcs;
+    int64_t updated_at_us{0};
+    std::vector<std::string> test_funcs;
+    std::vector<FuncMeta> func_metas;
 };
 
 /**
- * @brief Thread-safe in-memory cache of pre-compiled WASM modules with lifecycle execution.
+ * @brief Single-threaded Engine Actor registry of persistent warm WASM modules.
  */
 class ModuleRegistry {
 public:
-    explicit ModuleRegistry(const WasmRuntime& runtime) noexcept;
+    explicit ModuleRegistry(const WasmRuntime& runtime) noexcept : runtime_(runtime) {}
     ~ModuleRegistry() = default;
 
     ModuleRegistry(const ModuleRegistry&) = delete;
     ModuleRegistry& operator=(const ModuleRegistry&) = delete;
 
-    ModuleRegistry(ModuleRegistry&&) = delete;
-    ModuleRegistry& operator=(ModuleRegistry&&) = delete;
+    /// Thread-safe off-actor compilation step (SHA-256 + Cranelift / .cwasm load).
+    /// Safe to invoke on any background worker thread without touching Datastore or registry state.
+    Result<PreparedModule> PreparePublish(std::string_view name, std::span<const uint8_t> wasm_bytes) const;
 
-public:
-    Result<PreCompiledModule> CompileAndValidate(std::string_view name, std::span<const uint8_t> wasm_bytes) const;
+    /// Fast actor-thread installation of a PreparedModule: instantiates, runs __init__/__update__, and caches.
+    Result<ModuleInfo> InstallPrepared(Datastore& db, PreparedModule prepared);
 
-    Result<PreparedPublish> PreparePublishCompiled(SqlEngine& sql, PreCompiledModule precompiled);
+    /// Compiles, instantiates, runs __init__ / __update__ lifecycle hooks, and caches the warm module.
+    Result<ModuleInfo> Publish(Datastore& db, std::string_view name, std::span<const uint8_t> wasm_bytes);
 
-    Result<PreparedPublish> PreparePublish(SqlEngine& sql, std::string_view name, std::span<const uint8_t> wasm_bytes);
+    /// Restores a module from persisted state (without re-running __init__).
+    Result<void> RestoreModule(std::string name, int64_t version, std::string sha256,
+                               std::vector<uint8_t> wasm_bytes, int64_t updated_at_us);
 
-    void CommitCachedModule(CachedModule module);
+    /// Invokes a production `func_name` on a persistent warm instance using 1 unchecked trampoline.
+    /// Returns NotFound for `test_*` functions.
+    Result<void> Call(Datastore& db,
+                      std::string_view module_name,
+                      std::string_view func_name,
+                      std::span<const uint8_t> args,
+                      std::vector<uint8_t>& out_result);
 
-    Result<PreparedPublish> Publish(SqlEngine& sql, std::string_view name, std::span<const uint8_t> wasm_bytes);
+    /// Invokes a `test_*` export on a persistent warm instance (isolated from production `Call`).
+    Result<void> CallTest(Datastore& db,
+                          std::string_view module_name,
+                          std::string_view test_func_name,
+                          std::vector<uint8_t>& out_result);
 
-    Result<idx_t> LoadFromCatalog(SqlEngine& sql);
+    /// Lists all `test_*` exports registered for `module_name`.
+    std::vector<std::string> ListTestFuncs(std::string_view module_name) const;
 
-    std::optional<CachedModule> Get(std::string_view name) const;
+    /// Zero-copy fast call for direct benchmarking / internal dispatch.
+    Result<std::span<const uint8_t>> CallZeroCopy(Datastore& db,
+                                                  PersistentModule& mod,
+                                                  const wasmtime_func_t& func,
+                                                  std::span<const uint8_t> args);
 
-    std::vector<CachedModule> List() const;
-
+    PersistentModule* Find(std::string_view name) noexcept;
+    const PersistentModule* Find(std::string_view name) const noexcept;
     bool Remove(std::string_view name);
-
-    idx_t Size() const;
+    std::vector<ModuleInfo> List() const;
+    size_t Size() const noexcept { return modules_.Size(); }
+    void Clear() noexcept { modules_.Clear(); }
 
 private:
+    Result<void> InstantiateInto(PersistentModule& mod);
+
     const WasmRuntime& runtime_;
-    mutable std::mutex mutex_;
-    std::unordered_map<std::string, CachedModule> modules_;
+    FlatHashMap<std::string, std::unique_ptr<PersistentModule>> modules_;
 };
 
 } // namespace database

@@ -61,7 +61,7 @@ inline Result<std::vector<uint8_t>> CompileWhiskCppToWasm(
     }
 
     std::string cmd = std::format(
-        "\"{}\" --target=wasm32 -std=c++23 -O3 -nostdlib -fno-exceptions -fno-rtti "
+        "\"{}\" --target=wasm32 -std=c++23 -O3 -mbulk-memory -msimd128 -nostdlib -fno-exceptions -fno-rtti "
         "-Wl,--no-entry -Wl,--export-dynamic -Wall -Wextra -Wpedantic "
         "-I\"{}\" \"{}\" -o \"{}\"",
         clangxx,
@@ -112,6 +112,14 @@ inline Result<std::vector<uint8_t>> CompileWhiskSourceToWasm(
     out.close();
 
     return CompileWhiskCppToWasm(cpp_path, wasm_path);
+}
+
+inline Result<std::vector<uint8_t>> CompileWasmFromSource(
+    std::string_view cpp_code,
+    std::string_view name) {
+    const std::filesystem::path tmp_dir =
+        std::filesystem::temp_directory_path() / "whiskdb_v2_wasm_test";
+    return CompileWhiskSourceToWasm(cpp_code, tmp_dir, name);
 }
 
 } // namespace database::test_util

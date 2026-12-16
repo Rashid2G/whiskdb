@@ -1,284 +1,554 @@
 #include "client/whisk_client.hpp"
-
-#include <chrono>
-#include <fstream>
-#include <limits>
+#include "store/wbin.hpp"
 
 namespace database {
 
 namespace {
 
-Error MakeServerError(const Response& resp) {
-    std::string msg(reinterpret_cast<const char*>(resp.payload.data()), resp.payload.size());
-    if (msg.empty()) {
-        msg = std::string(ToString(resp.status));
+Error DecodeRemoteError(const Response& resp) {
+    WbinReader r(resp.payload);
+    std::string_view msg;
+    if (r.ReadStringView(msg)) {
+        return Error(resp.status, std::string(msg));
     }
-    return Error(resp.status, std::move(msg));
+    return Error(resp.status, std::string(ToString(resp.status)));
+}
+
+bool IsValidColumnTypeU8(uint8_t v) noexcept {
+    return v >= static_cast<uint8_t>(ColumnType::Bool) &&
+           v <= static_cast<uint8_t>(ColumnType::Bytes);
+}
+
+Result<void> WriteTypedWbinValue(WbinWriter& w, ColumnType type, const Value& val) {
+    switch (type) {
+        case ColumnType::Bool:
+            if (const auto* b = std::get_if<bool>(&val)) { w.WriteBool(*b); return {}; }
+            if (const auto* i = std::get_if<int64_t>(&val)) { w.WriteBool(*i != 0); return {}; }
+            break;
+        case ColumnType::I32:
+            if (const auto* i = std::get_if<int32_t>(&val)) { w.WriteI32(*i); return {}; }
+            if (const auto* i64 = std::get_if<int64_t>(&val)) { w.WriteI32(static_cast<int32_t>(*i64)); return {}; }
+            break;
+        case ColumnType::I64:
+            if (const auto* i64 = std::get_if<int64_t>(&val)) { w.WriteI64(*i64); return {}; }
+            if (const auto* i32 = std::get_if<int32_t>(&val)) { w.WriteI64(static_cast<int64_t>(*i32)); return {}; }
+            break;
+        case ColumnType::U32:
+            if (const auto* u = std::get_if<uint32_t>(&val)) { w.WriteU32(*u); return {}; }
+            if (const auto* u64 = std::get_if<uint64_t>(&val)) { w.WriteU32(static_cast<uint32_t>(*u64)); return {}; }
+            if (const auto* i64 = std::get_if<int64_t>(&val)) {
+                if (*i64 < 0) return MAKE_ERROR(ErrorCode::InvalidArgument, "Negative default for U32 column");
+                w.WriteU32(static_cast<uint32_t>(*i64));
+                return {};
+            }
+            break;
+        case ColumnType::U64:
+            if (const auto* u64 = std::get_if<uint64_t>(&val)) { w.WriteU64(*u64); return {}; }
+            if (const auto* u32 = std::get_if<uint32_t>(&val)) { w.WriteU64(static_cast<uint64_t>(*u32)); return {}; }
+            if (const auto* i64 = std::get_if<int64_t>(&val)) {
+                if (*i64 < 0) return MAKE_ERROR(ErrorCode::InvalidArgument, "Negative default for U64 column");
+                w.WriteU64(static_cast<uint64_t>(*i64));
+                return {};
+            }
+            break;
+        case ColumnType::F32:
+            if (const auto* f = std::get_if<float>(&val)) { w.WriteF32(*f); return {}; }
+            if (const auto* d = std::get_if<double>(&val)) { w.WriteF32(static_cast<float>(*d)); return {}; }
+            break;
+        case ColumnType::F64:
+            if (const auto* d = std::get_if<double>(&val)) { w.WriteF64(*d); return {}; }
+            if (const auto* f = std::get_if<float>(&val)) { w.WriteF64(static_cast<double>(*f)); return {}; }
+            break;
+        case ColumnType::String:
+            if (const auto* s = std::get_if<std::string>(&val)) { w.WriteString(*s); return {}; }
+            break;
+        case ColumnType::Bytes:
+            if (const auto* b = std::get_if<Blob>(&val)) { w.WriteBytes(*b); return {}; }
+            break;
+    }
+    return MAKE_ERROR(ErrorCode::InvalidArgument,
+                      "Default value type mismatch for column type {}", ColumnTypeName(type));
 }
 
 } // namespace
 
-WhiskClient::WhiskClient() = default;
-WhiskClient::~WhiskClient() = default;
-
 Result<void> WhiskClient::Connect(const std::string& host, uint16_t port) {
-    return client_.Connect(host, port);
+    return tcp_.Connect(host, port);
 }
 
-Result<uint64_t> WhiskClient::Ping() {
-    auto start = std::chrono::steady_clock::now();
+void WhiskClient::Close() { tcp_.Close(); }
+bool WhiskClient::IsConnected() const { return tcp_.IsConnected(); }
+void WhiskClient::SetTimeout(std::chrono::milliseconds timeout) { tcp_.SetTimeout(timeout); }
 
+Result<Response> WhiskClient::SendChecked(Opcode op, std::vector<uint8_t> payload) {
     Request req;
-    req.opcode = Opcode::Ping;
-    req.payload.clear();
-
-    auto resp_res = client_.Send(req);
-    if (!resp_res) {
-        return MakeError(resp_res.error().Code(), resp_res.error().Message());
-    }
-
-    if (resp_res->status != ErrorCode::Ok) {
-        return std::unexpected(MakeServerError(*resp_res));
-    }
-
-    auto end = std::chrono::steady_clock::now();
-    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(end - start).count());
-}
-
-Result<QueryResult> WhiskClient::Query(std::string_view sql, std::span<const Value> params) {
-    std::vector<uint8_t> payload;
-    EncodeStatement(payload, sql, params);
-
-    Request req;
-    req.opcode = Opcode::SqlQuery;
+    req.req_id = 0; // auto-assigned by TcpClient
+    req.opcode = op;
     req.payload = std::move(payload);
-
-    auto resp_res = client_.Send(req);
-    if (!resp_res) {
-        return MakeError(resp_res.error().Code(), resp_res.error().Message());
-    }
-
-    if (resp_res->status != ErrorCode::Ok) {
-        return std::unexpected(MakeServerError(*resp_res));
-    }
-
-    auto qr_res = DecodeQueryResult(resp_res->payload);
-    if (!qr_res) {
-        return MakeError(qr_res.error().Code(), qr_res.error().Message());
-    }
-
-    qr_res->exec_us = resp_res->exec_us;
-    return *qr_res;
+    auto resp = tcp_.Send(std::move(req));
+    if (!resp) return resp;
+    last_exec_us_ = resp->exec_us;
+    if (!resp->IsOk()) return std::unexpected(DecodeRemoteError(*resp));
+    return resp;
 }
 
-Result<WhiskPublishResult> WhiskClient::PublishModule(std::string_view name, std::span<const uint8_t> wasm_bytes) {
-    WhiskPublishRequest pub_req;
-    pub_req.module_name = std::string(name);
-    pub_req.wasm_bytes.assign(wasm_bytes.begin(), wasm_bytes.end());
+Result<void> WhiskClient::Ping() {
+    auto r = SendChecked(Opcode::Ping);
+    if (!r) return std::unexpected(r.error());
+    return {};
+}
 
-    Request req;
-    req.opcode = Opcode::WhiskPublish;
-    auto enc_res = EncodeWhiskPublishRequest(req.payload, pub_req);
-    if (!enc_res) {
-        return MakeError(enc_res.error().Code(), enc_res.error().Message());
+Result<EngineStats> WhiskClient::Stats() {
+    auto r = SendChecked(Opcode::Stats);
+    if (!r) return std::unexpected(r.error());
+    WbinReader rd(r->payload);
+    EngineStats st{};
+    uint8_t dur = 0;
+    if (!rd.ReadU64(st.current_lsn) || !rd.ReadU64(st.durable_lsn) ||
+        !rd.ReadU32(st.table_count) || !rd.ReadU32(st.module_count) ||
+        !rd.ReadU32(st.active_subscriptions) || !rd.ReadU8(dur) ||
+        !rd.ReadU64(st.wal_records_since_checkpoint)) {
+        return MAKE_ERROR(ErrorCode::ProtocolError, "Truncated Stats reply");
     }
+    st.durability = static_cast<DurabilityMode>(dur);
+    return st;
+}
 
-    auto resp_res = client_.Send(req);
-    if (!resp_res) {
-        return MakeError(resp_res.error().Code(), resp_res.error().Message());
+Result<std::vector<TableSchema>> WhiskClient::ListSchema() {
+    auto r = SendChecked(Opcode::ListSchema);
+    if (!r) return std::unexpected(r.error());
+    WbinReader rd(r->payload);
+    uint32_t cnt = 0;
+    if (!rd.ReadU32(cnt)) return MAKE_ERROR(ErrorCode::ProtocolError, "Truncated ListSchema reply");
+    std::vector<TableSchema> out;
+    out.reserve(cnt);
+    size_t off = rd.Offset();
+    for (uint32_t i = 0; i < cnt; ++i) {
+        auto s = TableSchema::Decode(r->payload, off);
+        if (!s) return std::unexpected(s.error());
+        out.push_back(std::move(*s));
     }
-
-    if (resp_res->status != ErrorCode::Ok) {
-        return std::unexpected(MakeServerError(*resp_res));
-    }
-
-    auto dec_res = DecodeWhiskPublishResponse(resp_res->payload);
-    if (!dec_res) {
-        return MakeError(dec_res.error().Code(), dec_res.error().Message());
-    }
-
-    WhiskPublishResult out;
-    out.module_name = std::move(dec_res->module_name);
-    out.version = dec_res->version;
-    out.sha256 = std::move(dec_res->sha256);
-    out.exported_funcs = std::move(dec_res->exported_funcs);
-    out.exec_us = resp_res->exec_us;
     return out;
 }
 
-Result<WhiskPublishResult> WhiskClient::PublishModuleFromFile(
-    std::string_view name,
-    const std::filesystem::path& wasm_path) {
-    std::error_code ec;
-    if (!std::filesystem::exists(wasm_path, ec) || ec) {
-        return MAKE_ERROR(ErrorCode::NotFound, "WASM file not found: {}", wasm_path.string());
+Result<TableSchema> WhiskClient::CreateTable(std::string_view name,
+                                             const std::vector<ColumnDef>& cols,
+                                             const std::vector<IndexDef>& extra_indexes) {
+    std::vector<uint8_t> buf;
+    WbinWriter w(buf);
+    w.WriteString(name);
+    w.WriteU16(static_cast<uint16_t>(cols.size()));
+    for (const auto& c : cols) {
+        w.WriteString(c.name);
+        w.WriteU8(static_cast<uint8_t>(c.type));
+        uint8_t f = 0;
+        if (c.nullable) f |= 0x01;
+        if (c.primary_key) f |= 0x02;
+        if (c.auto_inc) f |= 0x04;
+        w.WriteU8(f);
+    }
+    w.WriteU16(static_cast<uint16_t>(extra_indexes.size()));
+    for (const auto& idx : extra_indexes) {
+        w.WriteString(idx.name);
+        w.WriteU16(idx.col_id);
+        w.WriteU8(static_cast<uint8_t>(idx.kind));
     }
 
-    std::ifstream file(wasm_path, std::ios::binary | std::ios::ate);
-    if (!file.is_open()) {
-        return MAKE_ERROR(ErrorCode::IoError, "Failed to open WASM file: {}", wasm_path.string());
-    }
-
-    auto file_size = file.tellg();
-    if (file_size <= 0) {
-        return MAKE_ERROR(ErrorCode::IoError, "WASM file is empty or unreadable: {}", wasm_path.string());
-    }
-
-    std::vector<uint8_t> bytes(static_cast<size_t>(file_size));
-    file.seekg(0, std::ios::beg);
-    if (!file.read(reinterpret_cast<char*>(bytes.data()), file_size)) {
-        return MAKE_ERROR(ErrorCode::IoError, "Failed to read WASM file: {}", wasm_path.string());
-    }
-
-    return PublishModule(name, bytes);
+    auto r = SendChecked(Opcode::CreateTable, std::move(buf));
+    if (!r) return std::unexpected(r.error());
+    WbinReader rd(r->payload);
+    TableId tid = 0;
+    if (!rd.ReadU32(tid)) return MAKE_ERROR(ErrorCode::ProtocolError, "Truncated CreateTable reply");
+    size_t off = rd.Offset();
+    return TableSchema::Decode(r->payload, off);
 }
 
-Result<WhiskCallResult> WhiskClient::CallWhisk(
-    std::string_view module_name,
-    std::string_view func_name,
-    std::string_view args_json) {
-    WhiskCallRequest call_req;
-    call_req.module_name = std::string(module_name);
-    call_req.func_name = std::string(func_name);
-    call_req.args_json = std::string(args_json);
-
-    Request req;
-    req.opcode = Opcode::WhiskCall;
-    auto enc_res = EncodeWhiskCallRequest(req.payload, call_req);
-    if (!enc_res) {
-        return MakeError(enc_res.error().Code(), enc_res.error().Message());
-    }
-
-    auto resp_res = client_.Send(req);
-    if (!resp_res) {
-        return MakeError(resp_res.error().Code(), resp_res.error().Message());
-    }
-
-    if (resp_res->status != ErrorCode::Ok) {
-        return std::unexpected(MakeServerError(*resp_res));
-    }
-
-    auto dec_res = DecodeWhiskCallResponse(resp_res->payload);
-    if (!dec_res) {
-        return MakeError(dec_res.error().Code(), dec_res.error().Message());
-    }
-
-    WhiskCallResult out;
-    out.result_json = std::move(dec_res->result_json);
-    out.fuel_used = dec_res->fuel_used;
-    out.exec_us = resp_res->exec_us;
-    return out;
+Result<void> WhiskClient::DropTable(TableId tid) {
+    std::vector<uint8_t> buf;
+    WbinWriter w(buf);
+    w.WriteU32(tid);
+    auto r = SendChecked(Opcode::DropTable, std::move(buf));
+    if (!r) return std::unexpected(r.error());
+    return {};
 }
 
-Result<WhiskListResult> WhiskClient::ListModules() {
-    Request req;
-    req.opcode = Opcode::WhiskList;
-    req.payload.clear();
-
-    auto resp_res = client_.Send(req);
-    if (!resp_res) {
-        return MakeError(resp_res.error().Code(), resp_res.error().Message());
-    }
-
-    if (resp_res->status != ErrorCode::Ok) {
-        return std::unexpected(MakeServerError(*resp_res));
-    }
-
-    auto dec_res = DecodeWhiskListResponse(resp_res->payload);
-    if (!dec_res) {
-        return MakeError(dec_res.error().Code(), dec_res.error().Message());
-    }
-
-    WhiskListResult out;
-    out.modules = std::move(dec_res->modules);
-    out.exec_us = resp_res->exec_us;
-    return out;
+Result<IndexId> WhiskClient::CreateIndex(TableId tid, std::string_view name, ColId col_id, IndexKind kind) {
+    std::vector<uint8_t> buf;
+    WbinWriter w(buf);
+    w.WriteU32(tid);
+    w.WriteString(name);
+    w.WriteU16(col_id);
+    w.WriteU8(static_cast<uint8_t>(kind));
+    auto r = SendChecked(Opcode::CreateIndex, std::move(buf));
+    if (!r) return std::unexpected(r.error());
+    WbinReader rd(r->payload);
+    IndexId iid = 0;
+    if (!rd.ReadU32(iid)) return MAKE_ERROR(ErrorCode::ProtocolError, "Truncated CreateIndex reply");
+    return iid;
 }
 
-Result<WhiskDeleteResponse> WhiskClient::DeleteModule(std::string_view name) {
-    WhiskDeleteRequest del_req;
-    del_req.module_name = std::string(name);
-
-    Request req;
-    req.opcode = Opcode::WhiskDelete;
-    EncodeWhiskDeleteRequest(req.payload, del_req);
-
-    auto resp_res = client_.Send(req);
-    if (!resp_res) {
-        return MakeError(resp_res.error().Code(), resp_res.error().Message());
-    }
-
-    if (resp_res->status != ErrorCode::Ok) {
-        return std::unexpected(MakeServerError(*resp_res));
-    }
-
-    return DecodeWhiskDeleteResponse(resp_res->payload);
+Result<void> WhiskClient::DropIndex(TableId tid, IndexId iid) {
+    std::vector<uint8_t> buf;
+    WbinWriter w(buf);
+    w.WriteU32(tid);
+    w.WriteU32(iid);
+    auto r = SendChecked(Opcode::DropIndex, std::move(buf));
+    if (!r) return std::unexpected(r.error());
+    return {};
 }
 
-Result<std::string> WhiskClient::GetStats() {
-    Request req;
-    req.opcode = Opcode::Stats;
-    req.payload.clear();
-
-    auto resp_res = client_.Send(req);
-    if (!resp_res) {
-        return MakeError(resp_res.error().Code(), resp_res.error().Message());
-    }
-
-    if (resp_res->status != ErrorCode::Ok) {
-        return std::unexpected(MakeServerError(*resp_res));
-    }
-
-    return std::string(reinterpret_cast<const char*>(resp_res->payload.data()), resp_res->payload.size());
-}
-
-Result<std::string> WhiskClient::Snapshot() {
-    Request req;
-    req.opcode = Opcode::Snapshot;
-    req.payload.clear();
-
-    auto resp_res = client_.Send(req);
-    if (!resp_res) {
-        return MakeError(resp_res.error().Code(), resp_res.error().Message());
-    }
-
-    if (resp_res->status != ErrorCode::Ok) {
-        return std::unexpected(MakeServerError(*resp_res));
-    }
-
-    return std::string(reinterpret_cast<const char*>(resp_res->payload.data()), resp_res->payload.size());
-}
-
-Result<std::string> WhiskClient::GetLogs(idx_t limit) {
-    LogsRequest logs_req;
-    if (limit > static_cast<idx_t>(std::numeric_limits<uint32_t>::max())) {
-        logs_req.limit = std::numeric_limits<uint32_t>::max();
+Result<TableSchema> WhiskClient::AlterTableAddColumn(TableId tid, const ColumnDef& col,
+                                                     const Value& default_val) {
+    std::vector<uint8_t> buf;
+    WbinWriter w(buf);
+    w.WriteU32(tid);
+    w.WriteU8(1); // AddColumn
+    w.WriteString(col.name);
+    w.WriteU8(static_cast<uint8_t>(col.type));
+    uint8_t f = 0;
+    if (col.nullable) f |= 0x01;
+    if (col.primary_key) f |= 0x02;
+    if (col.auto_inc) f |= 0x04;
+    w.WriteU8(f);
+    if (std::holds_alternative<std::monostate>(default_val)) {
+        w.WriteU8(0);
     } else {
-        logs_req.limit = static_cast<uint32_t>(limit);
+        w.WriteU8(1);
+        if (auto wr = WriteTypedWbinValue(w, col.type, default_val); !wr) {
+            return std::unexpected(wr.error());
+        }
     }
-
-    Request req;
-    req.opcode = Opcode::Logs;
-    EncodeLogsRequest(req.payload, logs_req);
-
-    auto resp_res = client_.Send(req);
-    if (!resp_res) {
-        return MakeError(resp_res.error().Code(), resp_res.error().Message());
-    }
-
-    if (resp_res->status != ErrorCode::Ok) {
-        return std::unexpected(MakeServerError(*resp_res));
-    }
-
-    return std::string(reinterpret_cast<const char*>(resp_res->payload.data()), resp_res->payload.size());
+    auto r = SendChecked(Opcode::AlterTable, std::move(buf));
+    if (!r) return std::unexpected(r.error());
+    size_t off = 0;
+    return TableSchema::Decode(r->payload, off);
 }
 
-void WhiskClient::Close() {
-    client_.Close();
+Result<TableSchema> WhiskClient::AlterTableDropColumn(TableId tid, ColId col_id) {
+    std::vector<uint8_t> buf;
+    WbinWriter w(buf);
+    w.WriteU32(tid);
+    w.WriteU8(2); // DropColumn
+    w.WriteU16(col_id);
+    auto r = SendChecked(Opcode::AlterTable, std::move(buf));
+    if (!r) return std::unexpected(r.error());
+    size_t off = 0;
+    return TableSchema::Decode(r->payload, off);
 }
 
-bool WhiskClient::IsConnected() const {
-    return client_.IsConnected();
+Result<TableSchema> WhiskClient::AlterTableRenameTable(TableId tid, std::string_view new_name) {
+    std::vector<uint8_t> buf;
+    WbinWriter w(buf);
+    w.WriteU32(tid);
+    w.WriteU8(3); // RenameTable
+    w.WriteString(new_name);
+    auto r = SendChecked(Opcode::AlterTable, std::move(buf));
+    if (!r) return std::unexpected(r.error());
+    size_t off = 0;
+    return TableSchema::Decode(r->payload, off);
+}
+
+Result<TableSchema> WhiskClient::AlterTableRenameColumn(TableId tid, ColId col_id, std::string_view new_name) {
+    std::vector<uint8_t> buf;
+    WbinWriter w(buf);
+    w.WriteU32(tid);
+    w.WriteU8(4); // RenameColumn
+    w.WriteU16(col_id);
+    w.WriteString(new_name);
+    auto r = SendChecked(Opcode::AlterTable, std::move(buf));
+    if (!r) return std::unexpected(r.error());
+    size_t off = 0;
+    return TableSchema::Decode(r->payload, off);
+}
+
+Result<lsn_t> WhiskClient::Snapshot() {
+    auto r = SendChecked(Opcode::Snapshot);
+    if (!r) return std::unexpected(r.error());
+    WbinReader rd(r->payload);
+    lsn_t lsn = 0;
+    if (!rd.ReadU64(lsn)) return MAKE_ERROR(ErrorCode::ProtocolError, "Truncated Snapshot reply");
+    return lsn;
+}
+
+#ifndef WHISKDB_DISABLE_SQL
+Result<SqlResult> WhiskClient::ExecuteSql(std::string_view sql) {
+    std::vector<uint8_t> buf;
+    WbinWriter w(buf);
+    w.WriteString(sql);
+    auto r = SendChecked(Opcode::SqlQuery, std::move(buf));
+    if (!r) return std::unexpected(r.error());
+    return SqlResult::Decode(r->payload);
+}
+#endif
+
+Result<ScanResult> WhiskClient::TableScan(TableId tid) {
+    std::vector<uint8_t> buf;
+    WbinWriter w(buf);
+    w.WriteU32(tid);
+    auto r = SendChecked(Opcode::TableScan, std::move(buf));
+    if (!r) return std::unexpected(r.error());
+    WbinReader rd(r->payload);
+    ScanResult out;
+    if (!rd.ReadU32(out.row_count)) return MAKE_ERROR(ErrorCode::ProtocolError, "Truncated TableScan reply");
+    out.packed_wbin.assign(r->payload.begin() + 4, r->payload.end());
+    return out;
+}
+
+Result<std::optional<std::vector<uint8_t>>> WhiskClient::RowGet(TableId tid, uint64_t pk) {
+    std::vector<uint8_t> buf;
+    WbinWriter w(buf);
+    w.WriteU32(tid);
+    w.WriteU64(pk);
+    auto r = SendChecked(Opcode::RowGet, std::move(buf));
+    if (!r) return std::unexpected(r.error());
+    WbinReader rd(r->payload);
+    bool found = false;
+    if (!rd.ReadBool(found)) return MAKE_ERROR(ErrorCode::ProtocolError, "Truncated RowGet reply");
+    if (!found) return std::nullopt;
+    return std::vector<uint8_t>(r->payload.begin() + 1, r->payload.end());
+}
+
+Result<std::vector<uint8_t>> WhiskClient::RowInsert(TableId tid, std::span<const uint8_t> wbin) {
+    std::vector<uint8_t> buf;
+    WbinWriter w(buf);
+    w.WriteU32(tid);
+    w.WriteBytes(wbin);
+    auto r = SendChecked(Opcode::RowInsert, std::move(buf));
+    if (!r) return std::unexpected(r.error());
+    WbinReader rd(r->payload);
+    std::span<const uint8_t> row_out;
+    if (!rd.ReadBytesSpan(row_out)) return MAKE_ERROR(ErrorCode::ProtocolError, "Truncated RowInsert reply");
+    return std::vector<uint8_t>(row_out.begin(), row_out.end());
+}
+
+Result<bool> WhiskClient::RowUpdate(TableId tid, IndexId iid, std::span<const uint8_t> wbin) {
+    std::vector<uint8_t> buf;
+    WbinWriter w(buf);
+    w.WriteU32(tid);
+    w.WriteU32(iid);
+    w.WriteBytes(wbin);
+    auto r = SendChecked(Opcode::RowUpdate, std::move(buf));
+    if (!r) return std::unexpected(r.error());
+    WbinReader rd(r->payload);
+    bool updated = false;
+    if (!rd.ReadBool(updated)) return MAKE_ERROR(ErrorCode::ProtocolError, "Truncated RowUpdate reply");
+    return updated;
+}
+
+Result<uint32_t> WhiskClient::RowDelete(TableId tid, IndexId iid, std::span<const uint8_t> key_wbin) {
+    std::vector<uint8_t> buf;
+    WbinWriter w(buf);
+    w.WriteU32(tid);
+    w.WriteU32(iid);
+    w.WriteBytes(key_wbin);
+    auto r = SendChecked(Opcode::RowDelete, std::move(buf));
+    if (!r) return std::unexpected(r.error());
+    WbinReader rd(r->payload);
+    uint32_t cnt = 0;
+    if (!rd.ReadU32(cnt)) return MAKE_ERROR(ErrorCode::ProtocolError, "Truncated RowDelete reply");
+    return cnt;
+}
+
+Result<uint32_t> WhiskClient::RowsInsertBatch(TableId tid, std::span<const uint8_t> packed_wbin) {
+    std::vector<uint8_t> buf;
+    WbinWriter w(buf);
+    w.WriteU32(tid);
+    w.WriteBytes(packed_wbin);
+    auto r = SendChecked(Opcode::RowsInsertBatch, std::move(buf));
+    if (!r) return std::unexpected(r.error());
+    WbinReader rd(r->payload);
+    uint32_t cnt = 0;
+    if (!rd.ReadU32(cnt)) return MAKE_ERROR(ErrorCode::ProtocolError, "Truncated RowsInsertBatch reply");
+    return cnt;
+}
+
+Result<uint32_t> WhiskClient::RowsUpdateBatch(TableId tid, IndexId iid, std::span<const uint8_t> packed_wbin) {
+    std::vector<uint8_t> buf;
+    WbinWriter w(buf);
+    w.WriteU32(tid);
+    w.WriteU32(iid);
+    w.WriteBytes(packed_wbin);
+    auto r = SendChecked(Opcode::RowsUpdateBatch, std::move(buf));
+    if (!r) return std::unexpected(r.error());
+    WbinReader rd(r->payload);
+    uint32_t cnt = 0;
+    if (!rd.ReadU32(cnt)) return MAKE_ERROR(ErrorCode::ProtocolError, "Truncated RowsUpdateBatch reply");
+    return cnt;
+}
+
+Result<void> WhiskClient::TableClear(TableId tid) {
+    std::vector<uint8_t> buf;
+    WbinWriter w(buf);
+    w.WriteU32(tid);
+    auto r = SendChecked(Opcode::TableClear, std::move(buf));
+    if (!r) return std::unexpected(r.error());
+    return {};
+}
+
+Result<ModuleInfo> WhiskClient::PublishModule(std::string_view name, std::span<const uint8_t> wasm_bytes) {
+    std::vector<uint8_t> buf;
+    WbinWriter w(buf);
+    w.WriteString(name);
+    w.WriteBytes(wasm_bytes);
+    auto r = SendChecked(Opcode::WhiskPublish, std::move(buf));
+    if (!r) return std::unexpected(r.error());
+    WbinReader rd(r->payload);
+    ModuleInfo info;
+    std::string_view mn, sha;
+    uint32_t fcnt = 0;
+    if (!rd.ReadStringView(mn) || !rd.ReadI64(info.version) ||
+        !rd.ReadStringView(sha) || !rd.ReadU32(fcnt)) {
+        return MAKE_ERROR(ErrorCode::ProtocolError, "Truncated WhiskPublish reply");
+    }
+    info.name = std::string(mn);
+    info.sha256 = std::string(sha);
+    for (uint32_t i = 0; i < fcnt; ++i) {
+        std::string_view fn;
+        if (!rd.ReadStringView(fn)) return MAKE_ERROR(ErrorCode::ProtocolError, "Truncated func name");
+        info.exported_funcs.emplace_back(fn);
+    }
+    return info;
+}
+
+Result<std::vector<uint8_t>> WhiskClient::CallWhisk(std::string_view module_name,
+                                                    std::string_view func_name,
+                                                    std::span<const uint8_t> args) {
+    std::vector<uint8_t> buf;
+    WbinWriter w(buf);
+    w.WriteString(module_name);
+    w.WriteString(func_name);
+    w.WriteBytes(args);
+    auto r = SendChecked(Opcode::WhiskCall, std::move(buf));
+    if (!r) return std::unexpected(r.error());
+    return std::move(r->payload);
+}
+
+Result<std::vector<ModuleInfo>> WhiskClient::ListModules() {
+    auto r = SendChecked(Opcode::WhiskList);
+    if (!r) return std::unexpected(r.error());
+    WbinReader rd(r->payload);
+    uint32_t cnt = 0;
+    if (!rd.ReadU32(cnt)) return MAKE_ERROR(ErrorCode::ProtocolError, "Truncated WhiskList reply");
+    std::vector<ModuleInfo> out;
+    out.reserve(cnt);
+    for (uint32_t i = 0; i < cnt; ++i) {
+        ModuleInfo m;
+        std::string_view mn, sha;
+        uint32_t fcnt = 0;
+        if (!rd.ReadStringView(mn) || !rd.ReadI64(m.version) ||
+            !rd.ReadStringView(sha) || !rd.ReadI64(m.updated_at_us) || !rd.ReadU32(fcnt)) {
+            return MAKE_ERROR(ErrorCode::ProtocolError, "Truncated module entry");
+        }
+        m.name = std::string(mn);
+        m.sha256 = std::string(sha);
+        for (uint32_t j = 0; j < fcnt; ++j) {
+            std::string_view fn;
+            if (!rd.ReadStringView(fn)) return MAKE_ERROR(ErrorCode::ProtocolError, "Truncated func name");
+            m.exported_funcs.emplace_back(fn);
+        }
+        out.push_back(std::move(m));
+    }
+    return out;
+}
+
+Result<void> WhiskClient::DeleteModule(std::string_view name) {
+    std::vector<uint8_t> buf;
+    WbinWriter w(buf);
+    w.WriteString(name);
+    auto r = SendChecked(Opcode::WhiskDelete, std::move(buf));
+    if (!r) return std::unexpected(r.error());
+    return {};
+}
+
+Result<std::vector<FuncMeta>> WhiskClient::GetModuleMeta(std::string_view module_name) {
+    std::vector<uint8_t> buf;
+    WbinWriter w(buf);
+    w.WriteString(module_name);
+    auto r = SendChecked(Opcode::WhiskMeta, std::move(buf));
+    if (!r) return std::unexpected(r.error());
+    WbinReader rd(r->payload);
+    uint32_t fcnt = 0;
+    if (!rd.ReadU32(fcnt)) {
+        return MAKE_ERROR(ErrorCode::ProtocolError, "Truncated WhiskMeta reply");
+    }
+    std::vector<FuncMeta> out;
+    out.reserve(fcnt);
+    for (uint32_t i = 0; i < fcnt; ++i) {
+        std::string_view fname;
+        uint8_t nargs = 0;
+        if (!rd.ReadStringView(fname) || !rd.ReadU8(nargs)) {
+            return MAKE_ERROR(ErrorCode::ProtocolError, "Truncated WhiskMeta function entry");
+        }
+        FuncMeta fm;
+        fm.name = std::string(fname);
+        fm.args.reserve(nargs);
+        for (uint8_t a = 0; a < nargs; ++a) {
+            std::string_view aname;
+            uint8_t ctype = 0;
+            if (!rd.ReadStringView(aname) || !rd.ReadU8(ctype) || !IsValidColumnTypeU8(ctype)) {
+                return MAKE_ERROR(ErrorCode::ProtocolError, "Malformed WhiskMeta argument entry");
+            }
+            fm.args.push_back(FuncArgMeta{std::string(aname), static_cast<ColumnType>(ctype)});
+        }
+        uint8_t has_ret = 0;
+        if (!rd.ReadU8(has_ret)) {
+            return MAKE_ERROR(ErrorCode::ProtocolError, "Truncated WhiskMeta return flag");
+        }
+        if (has_ret != 0) {
+            uint8_t rtype = 0;
+            if (!rd.ReadU8(rtype) || !IsValidColumnTypeU8(rtype)) {
+                return MAKE_ERROR(ErrorCode::ProtocolError, "Malformed WhiskMeta return type");
+            }
+            fm.return_type = static_cast<ColumnType>(rtype);
+        }
+        out.push_back(std::move(fm));
+    }
+    return out;
+}
+
+Result<SubscribeResult> WhiskClient::Subscribe(TableId tid, bool send_initial_snapshot) {
+    std::vector<uint8_t> buf;
+    WbinWriter w(buf);
+    w.WriteU8(send_initial_snapshot ? 0x01 : 0x00);
+    w.WriteU8(0); // by table_id
+    w.WriteU32(tid);
+    auto r = SendChecked(Opcode::Subscribe, std::move(buf));
+    if (!r) return std::unexpected(r.error());
+    WbinReader rd(r->payload);
+    SubscribeResult res;
+    if (!rd.ReadU32(res.table_id) || !rd.ReadU64(res.snapshot_lsn)) {
+        return MAKE_ERROR(ErrorCode::ProtocolError, "Truncated Subscribe reply");
+    }
+    return res;
+}
+
+Result<SubscribeResult> WhiskClient::SubscribeByName(std::string_view table_name, bool send_initial_snapshot) {
+    std::vector<uint8_t> buf;
+    WbinWriter w(buf);
+    w.WriteU8(send_initial_snapshot ? 0x01 : 0x00);
+    w.WriteU8(1); // by name
+    w.WriteString(table_name);
+    auto r = SendChecked(Opcode::Subscribe, std::move(buf));
+    if (!r) return std::unexpected(r.error());
+    WbinReader rd(r->payload);
+    SubscribeResult res;
+    if (!rd.ReadU32(res.table_id) || !rd.ReadU64(res.snapshot_lsn)) {
+        return MAKE_ERROR(ErrorCode::ProtocolError, "Truncated Subscribe reply");
+    }
+    return res;
+}
+
+Result<void> WhiskClient::Unsubscribe(TableId tid) {
+    std::vector<uint8_t> buf;
+    WbinWriter w(buf);
+    w.WriteU32(tid);
+    auto r = SendChecked(Opcode::Unsubscribe, std::move(buf));
+    if (!r) return std::unexpected(r.error());
+    return {};
+}
+
+Result<PushFrame> WhiskClient::ReadPush() {
+    return tcp_.ReadPush();
 }
 
 } // namespace database

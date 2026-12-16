@@ -1,253 +1,203 @@
 #include "whisk_guest.hpp"
 
+struct Account {
+    uint64_t id;
+    whisk::Str owner;
+    int64_t balance;
+};
+
+struct Transfer {
+    uint64_t id;
+    uint64_t from_id;
+    uint64_t to_id;
+    int64_t amount;
+    int64_t created_at;
+};
+
+WHISK_TABLE(g_accounts, "accounts", Account,
+            WHISK_PK(Account, id),
+            WHISK_COL(Account, owner),
+            WHISK_COL(Account, balance));
+
+WHISK_TABLE(g_transfers, "transfers", Transfer,
+            WHISK_PK_AUTO(Transfer, id),
+            WHISK_COL(Transfer, from_id),
+            WHISK_COL(Transfer, to_id),
+            WHISK_COL(Transfer, amount),
+            WHISK_COL(Transfer, created_at));
+
 WHISK_INIT() {
-    int64_t rc1 = whisk::Exec(
-        "CREATE TABLE IF NOT EXISTS accounts ("
-        "id INTEGER PRIMARY KEY, "
-        "owner TEXT NOT NULL, "
-        "balance INTEGER NOT NULL CHECK(balance >= 0)"
-        ");");
-    if (rc1 < 0) {
-        return whisk::Error("failed to create accounts table");
+    if (g_accounts.ensure_exists() < 0) {
+        return whisk::err("failed to create accounts table");
     }
-
-    int64_t rc2 = whisk::Exec(
-        "CREATE TABLE IF NOT EXISTS transfers ("
-        "id INTEGER PRIMARY KEY AUTOINCREMENT, "
-        "from_id INTEGER NOT NULL, "
-        "to_id INTEGER NOT NULL, "
-        "amount INTEGER NOT NULL, "
-        "created_at INTEGER DEFAULT 0"
-        ");");
-    if (rc2 < 0) {
-        return whisk::Error("failed to create transfers table");
+    if (g_transfers.ensure_exists(
+            WHISK_INDEX("idx_transfers_from", "from_id", whisk::IndexKind::BTree)) < 0) {
+        return whisk::err("failed to create transfers table");
     }
-
-    return whisk::Ok("{\"status\":\"ok\"}");
+    return whisk::ok();
 }
 
 WHISK_FUNC(create_account) {
-    whisk::StrView args = WHISK_ARGS();
-
-    int64_t id = 0;
-    whisk::StrView owner;
+    whisk::Reader args(_args_ptr, _args_len);
+    uint64_t id = 0;
+    whisk::Str owner;
     int64_t balance = 0;
-
-    if (!whisk::JsonGetInt(args, "id", id)) {
-        return whisk::Error("missing id");
+    if (!args.ReadAll(id, owner, balance)) {
+        return whisk::err("expected (u64 id, string owner, i64 balance)");
     }
-    if (!whisk::JsonGetStr(args, "owner", owner) || owner.empty()) {
-        return whisk::Error("missing owner");
-    }
-    if (!whisk::JsonGetInt(args, "balance", balance)) {
-        return whisk::Error("missing balance");
+    if (owner.empty()) {
+        return whisk::err("owner must not be empty");
     }
     if (balance < 0) {
-        return whisk::Error("balance must be non-negative");
+        return whisk::err("balance must be non-negative");
     }
 
-    whisk::Buf<512> params;
-    params.append_char('[');
-    params.append_int(id);
-    params.append_char(',');
-    params.append_json_str(owner);
-    params.append_char(',');
-    params.append_int(balance);
-    params.append_char(']');
-
-    int64_t affected = whisk::Exec(
-        "INSERT INTO accounts (id, owner, balance) VALUES (?1, ?2, ?3);",
-        params.view());
-    if (affected != 1) {
-        return whisk::Error("failed to create account");
+    Account acc{id, owner, balance};
+    if (g_accounts.insert(acc) < 0) {
+        return whisk::err("failed to create account");
     }
-
-    whisk::Buf<512> resp;
-    resp.append("{\"status\":\"created\",\"id\":");
-    resp.append_int(id);
-    resp.append(",\"owner\":");
-    resp.append_json_str(owner);
-    resp.append(",\"balance\":");
-    resp.append_int(balance);
-    resp.append_char('}');
-
-    return whisk::Ok(resp.view());
+    return whisk::ok(id);
 }
 
 WHISK_FUNC(transfer_funds) {
-    whisk::StrView args = WHISK_ARGS();
-
-    int64_t from_id = 0;
-    int64_t to_id = 0;
+    whisk::Reader args(_args_ptr, _args_len);
+    uint64_t from_id = 0;
+    uint64_t to_id = 0;
     int64_t amount = 0;
-
-    if (!whisk::JsonGetInt(args, "from", from_id) ||
-        !whisk::JsonGetInt(args, "to", to_id) ||
-        !whisk::JsonGetInt(args, "amount", amount)) {
-        return whisk::Error("missing transfer parameters");
+    if (!args.ReadAll(from_id, to_id, amount)) {
+        return whisk::err("expected (u64 from, u64 to, i64 amount)");
     }
     if (amount <= 0) {
-        return whisk::Error("amount must be positive");
+        return whisk::err("amount must be positive");
     }
     if (from_id == to_id) {
-        return whisk::Error("cannot transfer to self");
+        return whisk::err("cannot transfer to self");
     }
 
-    // 1. Check sender balance
-    whisk::Buf<128> sel_params;
-    sel_params.append_char('[');
-    sel_params.append_int(from_id);
-    sel_params.append_char(']');
-
-    whisk::StrView q_res = whisk::Query(
-        "SELECT balance FROM accounts WHERE id = ?1;",
-        sel_params.view());
-    if (q_res.empty() || !whisk::QueryHasRows(q_res)) {
-        return whisk::Error("sender not found");
+    auto sender = g_accounts.find(from_id);
+    if (!sender) {
+        return whisk::err("sender not found");
+    }
+    if (sender->balance < amount) {
+        return whisk::err("insufficient funds");
     }
 
-    int64_t sender_balance = 0;
-    if (!whisk::QueryFirstInt(q_res, sender_balance)) {
-        return whisk::Error("failed to read sender balance");
-    }
-    if (sender_balance < amount) {
-        return whisk::Error("insufficient funds");
+    auto receiver = g_accounts.find(to_id);
+    if (!receiver) {
+        return whisk::err("recipient not found");
     }
 
-    // 2. Debit sender
-    whisk::Buf<128> debit_params;
-    debit_params.append_char('[');
-    debit_params.append_int(amount);
-    debit_params.append_char(',');
-    debit_params.append_int(from_id);
-    debit_params.append_char(']');
-
-    int64_t debited = whisk::Exec(
-        "UPDATE accounts SET balance = balance - ?1 WHERE id = ?2;",
-        debit_params.view());
-    if (debited != 1) {
-        return whisk::Error("failed to debit sender");
+    sender->balance -= amount;
+    if (g_accounts.update(*sender) < 0) {
+        return whisk::err("failed to debit sender");
     }
 
-    // 3. Credit receiver (failure here automatically rolls back sender debit)
-    whisk::Buf<128> credit_params;
-    credit_params.append_char('[');
-    credit_params.append_int(amount);
-    credit_params.append_char(',');
-    credit_params.append_int(to_id);
-    credit_params.append_char(']');
-
-    int64_t credited = whisk::Exec(
-        "UPDATE accounts SET balance = balance + ?1 WHERE id = ?2;",
-        credit_params.view());
-    if (credited != 1) {
-        return whisk::Error("recipient not found");
+    receiver->balance += amount;
+    if (g_accounts.update(*receiver) < 0) {
+        return whisk::err("failed to credit receiver");
     }
 
-    // 4. Insert transfer audit log
-    whisk::Buf<128> log_params;
-    log_params.append_char('[');
-    log_params.append_int(from_id);
-    log_params.append_char(',');
-    log_params.append_int(to_id);
-    log_params.append_char(',');
-    log_params.append_int(amount);
-    log_params.append_char(']');
-
-    int64_t logged = whisk::Exec(
-        "INSERT INTO transfers (from_id, to_id, amount) VALUES (?1, ?2, ?3);",
-        log_params.view());
-    if (logged != 1) {
-        return whisk::Error("failed to record transfer");
+    Transfer tx{0, from_id, to_id, amount, whisk::NowMs()};
+    if (g_transfers.insert(tx) < 0) {
+        return whisk::err("failed to record transfer");
     }
 
     whisk::LogInfo("transfer committed");
-
-    whisk::Buf<256> resp;
-    resp.append("{\"status\":\"committed\",\"from\":");
-    resp.append_int(from_id);
-    resp.append(",\"to\":");
-    resp.append_int(to_id);
-    resp.append(",\"amount\":");
-    resp.append_int(amount);
-    resp.append_char('}');
-
-    return whisk::Ok(resp.view());
+    return whisk::ok(tx.id);
 }
 
 WHISK_FUNC(get_balance) {
-    whisk::StrView args = WHISK_ARGS();
-
-    int64_t id = 0;
-    if (!whisk::JsonGetInt(args, "id", id)) {
-        return whisk::Error("missing id");
+    whisk::Reader args(_args_ptr, _args_len);
+    uint64_t id = 0;
+    if (!args.Read(id)) {
+        return whisk::err("expected u64 'id'");
     }
 
-    whisk::Buf<128> params;
-    params.append_char('[');
-    params.append_int(id);
-    params.append_char(']');
-
-    whisk::StrView q_res = whisk::Query(
-        "SELECT balance FROM accounts WHERE id = ?1;",
-        params.view());
-    if (q_res.empty() || !whisk::QueryHasRows(q_res)) {
-        return whisk::Error("account not found");
+    auto acc = g_accounts.find(id);
+    if (!acc) {
+        return whisk::err("account not found");
     }
-
-    int64_t balance = 0;
-    if (!whisk::QueryFirstInt(q_res, balance)) {
-        return whisk::Error("failed to parse balance");
-    }
-
-    whisk::Buf<256> resp;
-    resp.append("{\"id\":");
-    resp.append_int(id);
-    resp.append(",\"balance\":");
-    resp.append_int(balance);
-    resp.append_char('}');
-
-    return whisk::Ok(resp.view());
+    return whisk::ok(acc->balance);
 }
 
 WHISK_FUNC(buggy_transfer_trap) {
-    whisk::StrView args = WHISK_ARGS();
-    int64_t from_id = whisk::JsonGetIntOr(args, "from", 1);
-    int64_t amount = whisk::JsonGetIntOr(args, "amount", 100);
+    whisk::Reader args(_args_ptr, _args_len);
+    uint64_t from_id = 1;
+    int64_t amount = 100;
+    if (!args.Eof()) {
+        if (!args.Read(from_id)) return whisk::err("expected u64 'from'");
+        if (!args.Eof() && !args.Read(amount)) return whisk::err("expected i64 'amount'");
+    }
 
-    whisk::Buf<128> debit_params;
-    debit_params.append_char('[');
-    debit_params.append_int(amount);
-    debit_params.append_char(',');
-    debit_params.append_int(from_id);
-    debit_params.append_char(']');
-
-    (void)whisk::Exec(
-        "UPDATE accounts SET balance = balance - ?1 WHERE id = ?2;",
-        debit_params.view());
-
+    if (auto sender = g_accounts.find(from_id)) {
+        Account acc = *sender;
+        acc.balance -= amount;
+        (void)g_accounts.update(acc);
+    }
     __builtin_trap();
 }
 
 WHISK_FUNC(infinite_loop) {
-    whisk::StrView args = WHISK_ARGS();
-    int64_t from_id = whisk::JsonGetIntOr(args, "from", 1);
-    int64_t amount = whisk::JsonGetIntOr(args, "amount", 100);
+    whisk::Reader args(_args_ptr, _args_len);
+    uint64_t from_id = 1;
+    int64_t amount = 100;
+    if (!args.Eof()) {
+        if (!args.Read(from_id)) return whisk::err("expected u64 'from'");
+        if (!args.Eof() && !args.Read(amount)) return whisk::err("expected i64 'amount'");
+    }
 
-    whisk::Buf<128> debit_params;
-    debit_params.append_char('[');
-    debit_params.append_int(amount);
-    debit_params.append_char(',');
-    debit_params.append_int(from_id);
-    debit_params.append_char(']');
-
-    (void)whisk::Exec(
-        "UPDATE accounts SET balance = balance - ?1 WHERE id = ?2;",
-        debit_params.view());
+    if (auto sender = g_accounts.find(from_id)) {
+        Account acc = *sender;
+        acc.balance -= amount;
+        (void)g_accounts.update(acc);
+    }
 
     volatile int x = 0;
     while (true) {
         x = x + 1;
     }
-    return whisk::Ok("{}");
+    return whisk::ok();
+}
+
+WHISK_EXPORT_META(
+    whisk::fn_meta<uint64_t>("create_account", whisk::args(
+        whisk::arg<uint64_t>("id"),
+        whisk::arg<whisk::Str>("owner"),
+        whisk::arg<int64_t>("balance"))),
+    whisk::fn_meta<uint64_t>("transfer_funds", whisk::args(
+        whisk::arg<uint64_t>("from"),
+        whisk::arg<uint64_t>("to"),
+        whisk::arg<int64_t>("amount"))),
+    whisk::fn_meta<int64_t>("get_balance", whisk::args(
+        whisk::arg<uint64_t>("id"))),
+    whisk::fn_meta<void>("buggy_transfer_trap", whisk::args(
+        whisk::arg<uint64_t>("from"),
+        whisk::arg<int64_t>("amount"))),
+    whisk::fn_meta<void>("infinite_loop", whisk::args(
+        whisk::arg<uint64_t>("from"),
+        whisk::arg<int64_t>("amount")))
+)
+
+WHISK_TEST(atomic_transfer) {
+    Account a1{1, whisk::Str("Alice"), 1000};
+    Account a2{2, whisk::Str("Bob"), 500};
+    WHISK_ASSERT_EQ(g_accounts.insert(a1), 0);
+    WHISK_ASSERT_EQ(g_accounts.insert(a2), 0);
+
+    a1.balance -= 250;
+    a2.balance += 250;
+    WHISK_ASSERT_EQ(g_accounts.update(a1), 1);
+    WHISK_ASSERT_EQ(g_accounts.update(a2), 1);
+
+    Transfer tx{0, 1, 2, 250, 1000};
+    WHISK_ASSERT_EQ(g_transfers.insert(tx), 0);
+    WHISK_ASSERT(tx.id >= uint64_t{1});
+
+    auto alice = g_accounts.find(uint64_t{1});
+    auto bob = g_accounts.find(uint64_t{2});
+    WHISK_ASSERT(alice.has_value() && bob.has_value());
+    WHISK_ASSERT_EQ(alice->owner, "Alice");
+    WHISK_ASSERT_EQ(alice->balance, int64_t{750});
+    WHISK_ASSERT_EQ(bob->balance, int64_t{750});
+    return whisk::ok();
 }

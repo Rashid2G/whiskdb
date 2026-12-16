@@ -1,416 +1,343 @@
 #include "storage/wal_manager.hpp"
-
 #include "common/crc32.hpp"
 #include "posix_file.hpp"
-#include "wal_format.hpp"
+#include "storage/wal_reader.hpp"
 
 #include <algorithm>
 #include <cerrno>
+#include <cstring>
 #include <fcntl.h>
+#include <format>
+#include <limits>
 #include <sys/stat.h>
 #include <unistd.h>
 
 namespace database {
 
-namespace {
-
-using namespace wal_format;
-
-constexpr auto kRelaxedSyncInterval = std::chrono::milliseconds(100);
-
-uint64_t NowMicros() {
-    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
-                                     std::chrono::system_clock::now().time_since_epoch())
-                                     .count());
+std::filesystem::path WalManager::SegmentPath(const std::filesystem::path& wal_dir, lsn_t start_lsn) {
+    return wal_dir / std::format("{:020d}.wlog", start_lsn);
 }
 
-bool IsKnownType(WalRecordType type) {
-    return type == WalRecordType::SqlStatement || type == WalRecordType::Checkpoint ||
-           type == WalRecordType::SqlBatch;
+WalManager::WalManager(std::filesystem::path wal_dir, lsn_t start_lsn, WalOptions opts)
+    : wal_dir_(std::move(wal_dir)),
+      opts_(opts),
+      active_segment_start_lsn_(start_lsn),
+      durable_lsn_(start_lsn) {
+    encode_buf_.reserve(opts_.write_buffer_bytes);
 }
-
-} // namespace
-
-WalManager::WalManager(PrivateTag, WalOptions options, lsn_t next_lsn)
-    : options_(std::move(options)),
-      next_lsn_(next_lsn),
-      written_lsn_(next_lsn - 1),
-      durable_lsn_(next_lsn - 1) {}
 
 WalManager::~WalManager() {
-    {
-        std::lock_guard<std::mutex> lock(mu_);
-        stop_ = true;
-    }
-    cv_work_.notify_all();
     if (worker_.joinable()) {
-        // The group-commit flush thread drains pending records before exiting
+        {
+            std::lock_guard<std::mutex> lk(queue_mu_);
+            stop_ = true;
+            flush_requested_ = true;
+            durable_cb_ = nullptr;
+        }
+        queue_cv_.notify_all();
+        durable_cv_.notify_all();
         worker_.join();
     }
-    if (fd_ >= 0) {
-        // Strict/Relaxed records are already in the page cache; make them durable
-        if (durable_lsn_ < written_lsn_) {
-            if (auto sync_result = posix::DataSync(fd_, options_.path); !sync_result) {
-                LOG_ERROR("WAL close: {}", sync_result.error().ToString());
-            }
-        }
-        ::close(fd_);
-        fd_ = -1;
+    std::lock_guard<std::mutex> io_lk(io_mu_);
+    if (active_fd_ >= 0) {
+        ::close(active_fd_);
+        active_fd_ = -1;
     }
 }
 
-Result<std::unique_ptr<WalManager>> WalManager::Open(WalOptions options, lsn_t next_lsn) {
-    if (next_lsn == 0) {
-        return MakeError(ErrorCode::InvalidArgument, "WAL next_lsn must be >= 1");
+Result<std::unique_ptr<WalManager>> WalManager::Open(const std::filesystem::path& data_dir,
+                                                     lsn_t start_lsn,
+                                                     WalOptions opts) {
+    auto wal_dir = data_dir / "wal";
+    auto mgr = std::unique_ptr<WalManager>(new WalManager(wal_dir, start_lsn, opts));
+
+    // Ephemeral mode: zero files, zero directories, zero background threads!
+    if (opts.mode == DurabilityMode::Ephemeral) {
+        return mgr;
     }
-    if (options.group_commit_max_records == 0) {
-        options.group_commit_max_records = 1;
+
+    std::error_code ec;
+    std::filesystem::create_directories(wal_dir, ec);
+    if (ec) {
+        return MAKE_ERROR(ErrorCode::IoError, "Failed to create WAL directory '{}': {}",
+                          wal_dir.string(), ec.message());
     }
-    bool memory_only = options.mode == DurabilityMode::MemoryOnly;
-    if (!memory_only && options.path.empty()) {
-        return MakeError(ErrorCode::InvalidArgument, "WAL path is required unless memory_only");
-    }
-    auto wal = std::make_unique<WalManager>(PrivateTag{}, std::move(options), next_lsn);
-    if (!memory_only) {
-        if (auto open_result = wal->OpenFile(); !open_result) {
-            return std::unexpected(open_result.error());
+
+    // Open latest existing segment (if any) for append, or create a new one.
+    // Handles empty (0-byte) segments by writing the header and validates existing headers.
+    auto segments = WalReader::ListSegments(wal_dir);
+    if (!segments.empty()) {
+        const auto& [seg_lsn, seg_path] = segments.back();
+        if (auto r = mgr->OpenOrCreateActiveSegmentLocked(seg_lsn, seg_path); !r) {
+            return std::unexpected(r.error());
         }
-        wal->StartThreads();
+    } else {
+        if (auto r = mgr->OpenOrCreateActiveSegmentLocked(start_lsn); !r) {
+            return std::unexpected(r.error());
+        }
     }
-    return wal;
+
+    mgr->worker_ = std::thread(&WalManager::WorkerLoop, mgr.get());
+    return mgr;
 }
 
-Result<void> WalManager::OpenFile() {
-    const auto& path = options_.path;
-    posix::UniqueFd fd(::open(path.c_str(), O_RDWR | O_APPEND | O_CREAT | O_CLOEXEC, 0644));
-    if (!fd.IsValid()) {
-        return posix::IoError("open", path, errno);
+Result<void> WalManager::OpenOrCreateActiveSegmentLocked(lsn_t segment_lsn) {
+    return OpenOrCreateActiveSegmentLocked(segment_lsn, SegmentPath(wal_dir_, segment_lsn));
+}
+
+Result<void> WalManager::OpenOrCreateActiveSegmentLocked(lsn_t segment_lsn,
+                                                         const std::filesystem::path& path) {
+    if (active_fd_ >= 0 && active_path_ == path) {
+        return {};
     }
-    struct stat st {};
-    if (::fstat(fd.Get(), &st) != 0) {
+
+    const int fd = ::open(path.c_str(), O_CREAT | O_RDWR | O_APPEND | O_CLOEXEC, 0644);
+    if (fd < 0) return posix::IoError("open", path, errno);
+    posix::UniqueFd new_fd(fd);
+
+    struct stat st{};
+    if (::fstat(new_fd.Get(), &st) < 0) {
         return posix::IoError("fstat", path, errno);
     }
-    auto header = MakeFileHeader();
-    auto size = static_cast<idx_t>(st.st_size);
-
-    if (size >= kFileHeaderSize) {
-        std::array<uint8_t, kFileHeaderSize> existing{};
-        auto read_result = posix::ReadUpTo(fd.Get(), existing, path);
-        if (!read_result) {
-            return std::unexpected(read_result.error());
-        }
-        if (existing != header) {
-            return MAKE_ERROR(ErrorCode::CorruptedData,
-                              "'{}' is not a WhiskDB WAL (bad magic or version)", path.string());
-        }
-        fd_ = fd.Release();
-        return {};
+    if (st.st_size < 0) {
+        return MAKE_ERROR(ErrorCode::IoError, "Negative size for WAL segment '{}'", path.string());
     }
 
-    if (size > 0) {
-        // Crash while creating the file: only a prefix of the header may be present
-        std::array<uint8_t, kFileHeaderSize> partial{};
-        auto read_result = posix::ReadUpTo(fd.Get(), std::span<uint8_t>(partial.data(), size), path);
-        if (!read_result) {
-            return std::unexpected(read_result.error());
+    size_t new_bytes = 0;
+    if (st.st_size == 0) {
+        uint8_t hdr[kWalSegmentHeaderSize]{};
+        std::memcpy(hdr, kWalMagic, 8);
+        std::memcpy(hdr + 8, &kWalVersion, 2);
+        if (auto wr = posix::WriteAll(new_fd.Get(), hdr, path); !wr) {
+            return wr;
         }
-        if (!std::equal(partial.begin(), partial.begin() + static_cast<std::ptrdiff_t>(size), header.begin())) {
-            return MAKE_ERROR(ErrorCode::CorruptedData, "'{}' is not a WhiskDB WAL (short garbage file)",
-                              path.string());
+        if (opts_.mode == DurabilityMode::Strict) {
+            if (auto sr = posix::DataSync(new_fd.Get(), path); !sr) {
+                return sr;
+            }
+            (void)posix::SyncDirectory(wal_dir_);
         }
-        if (::ftruncate(fd.Get(), 0) != 0) {
-            return posix::IoError("ftruncate", path, errno);
+        new_bytes = kWalSegmentHeaderSize;
+    } else if (static_cast<size_t>(st.st_size) < kWalSegmentHeaderSize) {
+        return MAKE_ERROR(ErrorCode::CorruptedData, "WAL segment '{}' header truncated", path.string());
+    } else {
+        uint8_t hdr[kWalSegmentHeaderSize]{};
+        size_t hdr_read = 0;
+        while (hdr_read < kWalSegmentHeaderSize) {
+            const ssize_t n = ::pread(new_fd.Get(), hdr + hdr_read, kWalSegmentHeaderSize - hdr_read,
+                                      static_cast<off_t>(hdr_read));
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                return posix::IoError("pread", path, errno);
+            }
+            if (n == 0) {
+                return MAKE_ERROR(ErrorCode::CorruptedData, "WAL segment '{}' header truncated", path.string());
+            }
+            hdr_read += static_cast<size_t>(n);
         }
+        if (std::memcmp(hdr, kWalMagic, 8) != 0) {
+            return MAKE_ERROR(ErrorCode::CorruptedData, "WAL segment '{}' bad magic", path.string());
+        }
+        uint16_t ver = 0;
+        std::memcpy(&ver, hdr + 8, 2);
+        if (ver != kWalVersion) {
+            return MAKE_ERROR(ErrorCode::CorruptedData, "WAL segment '{}' unsupported version {}",
+                              path.string(), ver);
+        }
+        new_bytes = static_cast<size_t>(st.st_size);
     }
 
-    if (auto write_result = posix::WriteAll(fd.Get(), header, path); !write_result) {
-        return write_result;
+    if (active_fd_ >= 0) {
+        ::close(active_fd_);
     }
-    if (auto sync_result = posix::DataSync(fd.Get(), path); !sync_result) {
-        return sync_result;
-    }
-    if (auto dir_result = posix::SyncDirectory(path.parent_path()); !dir_result) {
-        return dir_result;
-    }
-    fd_ = fd.Release();
+    active_fd_ = new_fd.Release();
+    active_path_ = path;
+    active_segment_start_lsn_ = segment_lsn;
+    active_segment_bytes_ = new_bytes;
     return {};
 }
 
-void WalManager::StartThreads() {
-    if (options_.mode == DurabilityMode::GroupCommit) {
-        worker_ = std::thread([this] { FlushLoop(); });
-    } else if (options_.mode == DurabilityMode::Relaxed) {
-        worker_ = std::thread([this] { RelaxedSyncLoop(); });
-    }
-}
-
-void WalManager::EncodeRecordLocked(lsn_t lsn, WalRecordType type, std::span<const uint8_t> payload) {
-    idx_t total = kRecordOverhead + payload.size();
-    idx_t start = buffer_.size();
-    buffer_.resize(start + total);
-    uint8_t* p = buffer_.data() + start;
-    PutU64(p, lsn);
-    PutU64(p + 8, NowMicros());
-    p[16] = static_cast<uint8_t>(type);
-    PutU32(p + 17, static_cast<uint32_t>(payload.size()));
-    if (!payload.empty()) {
-        std::copy(payload.begin(), payload.end(), p + kRecordHeaderSize);
-    }
-    uint32_t crc = Crc32(std::span<const uint8_t>(p, total - kRecordTrailerSize));
-    PutU32(p + total - kRecordTrailerSize, crc);
-}
-
-Result<lsn_t> WalManager::Append(WalRecordType type, std::span<const uint8_t> payload) {
-    auto lsn = AppendNoWait(type, payload);
-    if (!lsn) {
-        return lsn;
-    }
-    if (auto wait_result = WaitDurable(*lsn); !wait_result) {
-        return std::unexpected(wait_result.error());
-    }
-    return lsn;
-}
-
-Result<lsn_t> WalManager::AppendNoWait(WalRecordType type, std::span<const uint8_t> payload) {
-    if (!IsKnownType(type)) {
-        return MakeError(ErrorCode::InvalidArgument, "unknown WAL record type");
-    }
-    if (payload.size() > kMaxPayloadSize) {
-        return MAKE_ERROR(ErrorCode::PayloadTooLarge, "WAL payload of {} bytes exceeds limit {}",
-                          payload.size(), kMaxPayloadSize);
-    }
-
-    std::lock_guard<std::mutex> lock(mu_);
-    if (io_error_) {
-        return std::unexpected(*io_error_);
-    }
-    lsn_t lsn = next_lsn_++;
-    stats_.appended++;
-    if (options_.mode == DurabilityMode::MemoryOnly) {
-        return lsn;
-    }
-
-    EncodeRecordLocked(lsn, type, payload);
-
-    if (options_.mode == DurabilityMode::GroupCommit) {
-        pending_records_++;
-        if (pending_records_ == 1) {
-            first_pending_time_ = std::chrono::steady_clock::now();
-            cv_work_.notify_one();
-        } else if (pending_records_ >= options_.group_commit_max_records) {
-            cv_work_.notify_one();
-        }
-        return lsn;
-    }
-
-    // Strict / Relaxed: write under the lock so file order equals LSN order
-    auto write_result = posix::WriteAll(fd_, buffer_, options_.path);
-    idx_t record_bytes = buffer_.size();
-    buffer_.clear();
-    if (!write_result) {
-        io_error_ = write_result.error();
-        cv_durable_.notify_all();
-        return std::unexpected(write_result.error());
-    }
-    stats_.bytes_written += record_bytes;
-    written_lsn_ = lsn;
-    return lsn;
-}
-
-Result<void> WalManager::WaitSyncedLocked(std::unique_lock<std::mutex>& lock, lsn_t lsn) {
-    while (true) {
-        if (durable_lsn_ >= lsn) {
-            return {};
-        }
-        if (io_error_) {
-            return std::unexpected(*io_error_);
-        }
-        if (sync_active_) {
-            cv_durable_.wait(lock);
-            continue;
-        }
-        // Become the sync leader: everything written so far is covered by one fdatasync
-        sync_active_ = true;
-        lsn_t target = written_lsn_;
-        lock.unlock();
-        auto sync_result = posix::DataSync(fd_, options_.path);
-        lock.lock();
-        sync_active_ = false;
-        stats_.fsync_calls++;
-        if (sync_result) {
-            durable_lsn_ = std::max(durable_lsn_, target);
-        } else {
-            io_error_ = sync_result.error();
-        }
-        cv_durable_.notify_all();
-    }
-}
-
-Result<void> WalManager::WaitDurable(lsn_t lsn) {
-    if (options_.mode == DurabilityMode::MemoryOnly || options_.mode == DurabilityMode::Relaxed) {
+Result<void> WalManager::AppendTxDiff(const TxDiff& diff) {
+    if (opts_.mode == DurabilityMode::Ephemeral) {
+        durable_lsn_.store(diff.lsn, std::memory_order_release);
         return {};
     }
-    std::unique_lock<std::mutex> lock(mu_);
-    if (lsn >= next_lsn_) {
-        return MAKE_ERROR(ErrorCode::InvalidArgument, "WaitDurable({}) beyond last assigned LSN {}", lsn,
-                          next_lsn_ - 1);
-    }
-    if (options_.mode == DurabilityMode::Strict) {
-        return WaitSyncedLocked(lock, lsn);
-    }
-    cv_durable_.wait(lock, [&] { return durable_lsn_ >= lsn || io_error_.has_value(); });
-    if (durable_lsn_ >= lsn) {
+    std::vector<uint8_t> payload;
+    diff.Encode(payload);
+    return AppendRaw(diff.lsn, WalRecordType::TxDiff, std::move(payload));
+}
+
+Result<void> WalManager::AppendRaw(lsn_t lsn, WalRecordType type, std::vector<uint8_t> payload) {
+    if (opts_.mode == DurabilityMode::Ephemeral) {
+        durable_lsn_.store(lsn, std::memory_order_release);
         return {};
     }
-    return std::unexpected(*io_error_);
-}
-
-Result<void> WalManager::Flush() {
-    if (options_.mode == DurabilityMode::MemoryOnly) {
-        return {};
+    {
+        std::lock_guard<std::mutex> lk(queue_mu_);
+        if (worker_error_) return std::unexpected(*worker_error_);
+        if (stop_) return MAKE_ERROR(ErrorCode::Internal, "WAL manager is shutting down");
+        queue_.push_back(PendingRecord{lsn, type, std::move(payload)});
+        records_since_checkpoint_.fetch_add(1, std::memory_order_relaxed);
     }
-    std::unique_lock<std::mutex> lock(mu_);
-    if (options_.mode == DurabilityMode::GroupCommit) {
-        lsn_t target = next_lsn_ - 1;
-        if (durable_lsn_ < target && !io_error_) {
-            flush_requested_ = true;
-            cv_work_.notify_one();
-        }
-        cv_durable_.wait(lock, [&] { return durable_lsn_ >= target || io_error_.has_value(); });
-        if (durable_lsn_ >= target) {
-            return {};
-        }
-        return std::unexpected(*io_error_);
-    }
-    return WaitSyncedLocked(lock, written_lsn_);
-}
-
-lsn_t WalManager::LastLsn() const {
-    std::lock_guard<std::mutex> lock(mu_);
-    return next_lsn_ - 1;
-}
-
-WalManager::Stats WalManager::GetStats() const {
-    std::lock_guard<std::mutex> lock(mu_);
-    return stats_;
-}
-
-Result<void> WalManager::Reset(lsn_t next_lsn) {
-    if (next_lsn == 0) {
-        return MakeError(ErrorCode::InvalidArgument, "WAL next_lsn must be >= 1");
-    }
-    std::unique_lock<std::mutex> lock(mu_);
-    if (options_.mode == DurabilityMode::MemoryOnly) {
-        next_lsn_ = next_lsn;
-        written_lsn_ = durable_lsn_ = next_lsn - 1;
-        return {};
-    }
-
-    // Drain: no I/O in flight and nothing pending, then keep the lock until done
-    while (true) {
-        if (io_error_) {
-            return std::unexpected(*io_error_);
-        }
-        if (sync_active_) {
-            cv_durable_.wait(lock);
-            continue;
-        }
-        if (pending_records_ > 0) {
-            flush_requested_ = true;
-            cv_work_.notify_one();
-            cv_durable_.wait(lock);
-            continue;
-        }
-        break;
-    }
-    // Invariant: the lock is held and the log is quiescent, so truncation cannot race a writer
-    D_ASSERT(!sync_active_ && pending_records_ == 0);
-
-    if (::ftruncate(fd_, static_cast<off_t>(kFileHeaderSize)) != 0) {
-        return posix::IoError("ftruncate", options_.path, errno);
-    }
-    if (auto sync_result = posix::DataSync(fd_, options_.path); !sync_result) {
-        io_error_ = sync_result.error();
-        return sync_result;
-    }
-    stats_.fsync_calls++;
-    next_lsn_ = next_lsn;
-    written_lsn_ = durable_lsn_ = next_lsn - 1;
-    flush_requested_ = false;
+    queue_cv_.notify_one();
     return {};
 }
 
-void WalManager::FlushLoop() {
-    std::unique_lock<std::mutex> lock(mu_);
-    const auto interval = std::chrono::microseconds(options_.group_commit_interval_us);
+Result<void> WalManager::WaitDurable(lsn_t target_lsn) {
+    if (opts_.mode != DurabilityMode::Strict) {
+        return {};
+    }
+    if (durable_lsn_.load(std::memory_order_acquire) >= target_lsn) {
+        return {};
+    }
+    std::unique_lock<std::mutex> lk(queue_mu_);
+    durable_cv_.wait(lk, [&]() {
+        return durable_lsn_.load(std::memory_order_acquire) >= target_lsn ||
+               worker_error_.has_value() || stop_;
+    });
+    if (worker_error_) return std::unexpected(*worker_error_);
+    return {};
+}
+
+Result<void> WalManager::FlushAndSync() {
+    if (opts_.mode == DurabilityMode::Ephemeral) return {};
+    std::unique_lock<std::mutex> lk(queue_mu_);
+    if (worker_error_) return std::unexpected(*worker_error_);
+    flush_requested_ = true;
+    queue_cv_.notify_one();
+    durable_cv_.wait(lk, [&]() {
+        return (queue_.empty() && !flush_requested_) || worker_error_.has_value() || stop_;
+    });
+    if (worker_error_) return std::unexpected(*worker_error_);
+    return {};
+}
+
+Result<void> WalManager::PruneUpTo(lsn_t checkpoint_lsn) {
+    if (opts_.mode == DurabilityMode::Ephemeral) return {};
+    if (auto r = FlushAndSync(); !r) return r;
+
+    // Acquire io_mu_ only AFTER FlushAndSync() (never while holding queue_mu_) to avoid lock inversion.
+    std::lock_guard<std::mutex> io_lk(io_mu_);
+    // Rotate to a fresh segment starting at checkpoint_lsn + 1
+    if (auto r = OpenOrCreateActiveSegmentLocked(checkpoint_lsn + 1); !r) return r;
+
+    auto segments = WalReader::ListSegments(wal_dir_);
+    bool removed_any = false;
+    for (const auto& [seg_lsn, seg_path] : segments) {
+        if (seg_path != active_path_ && seg_lsn <= checkpoint_lsn) {
+            std::error_code ec;
+            if (std::filesystem::remove(seg_path, ec) && !ec) {
+                removed_any = true;
+            }
+        }
+    }
+    if (removed_any && opts_.mode == DurabilityMode::Strict) {
+        (void)posix::SyncDirectory(wal_dir_);
+    }
+    records_since_checkpoint_.store(0, std::memory_order_relaxed);
+    return {};
+}
+
+void WalManager::SetDurableCallback(std::function<void(lsn_t)> cb) {
+    std::lock_guard<std::mutex> lk(queue_mu_);
+    durable_cb_ = std::move(cb);
+}
+
+void WalManager::WorkerLoop() {
+    std::vector<PendingRecord> batch;
+    batch.reserve(256);
+
     while (true) {
-        cv_work_.wait(lock, [this] { return stop_ || pending_records_ > 0 || flush_requested_; });
-        if (pending_records_ == 0) {
-            flush_requested_ = false;
-            cv_durable_.notify_all();
-            if (stop_) {
+        bool do_flush = false;
+        {
+            std::unique_lock<std::mutex> lk(queue_mu_);
+            queue_cv_.wait(lk, [&]() { return !queue_.empty() || flush_requested_ || stop_; });
+            if (queue_.empty() && !flush_requested_ && stop_) {
                 break;
             }
-            continue;
+            while (!queue_.empty()) {
+                batch.push_back(std::move(queue_.front()));
+                queue_.pop_front();
+            }
+            do_flush = flush_requested_;
         }
 
-        // Batching delay: wait for more writers unless we are shutting down, were
-        // asked to flush, or the previous batch was a lone record (idle fast path)
-        if (!stop_ && !flush_requested_ && last_batch_records_ > 1 &&
-            pending_records_ < options_.group_commit_max_records) {
-            cv_work_.wait_until(lock, first_pending_time_ + interval, [this] {
-                return stop_ || flush_requested_ ||
-                       pending_records_ >= options_.group_commit_max_records;
-            });
-        }
+        if (!batch.empty() || do_flush) {
+            const bool need_sync = (opts_.mode == DurabilityMode::Strict) || do_flush;
+            auto wr = WriteBatchLocked(batch, need_sync);
+            lsn_t max_lsn = durable_lsn_.load(std::memory_order_relaxed);
+            for (const auto& rec : batch) {
+                if (rec.lsn > max_lsn) max_lsn = rec.lsn;
+            }
+            batch.clear();
 
-        // Take the whole batch; appenders keep filling the (now empty) buffer_
-        sync_active_ = true;
-        io_buf_.swap(buffer_);
-        idx_t batch_records = pending_records_;
-        pending_records_ = 0;
-        lsn_t batch_last_lsn = next_lsn_ - 1;
-        lock.unlock();
-
-        auto io_result = posix::WriteAll(fd_, io_buf_, options_.path);
-        if (io_result) {
-            io_result = posix::DataSync(fd_, options_.path);
-        }
-        idx_t batch_bytes = io_buf_.size();
-        io_buf_.clear();
-
-        lock.lock();
-        sync_active_ = false;
-        stats_.fsync_calls++;
-        last_batch_records_ = batch_records;
-        if (io_result) {
-            stats_.bytes_written += batch_bytes;
-            written_lsn_ = batch_last_lsn;
-            durable_lsn_ = batch_last_lsn;
-        } else {
-            io_error_ = io_result.error();
-            LOG_ERROR("WAL flush failed: {}", io_error_->ToString());
-            // Records after the failure can never be made durable; drop them
-            buffer_.clear();
-            pending_records_ = 0;
-        }
-        cv_durable_.notify_all();
-    }
-}
-
-void WalManager::RelaxedSyncLoop() {
-    std::unique_lock<std::mutex> lock(mu_);
-    while (!stop_) {
-        cv_work_.wait_for(lock, kRelaxedSyncInterval, [this] { return stop_; });
-        if (stop_) {
-            break;
-        }
-        if (durable_lsn_ < written_lsn_ && !io_error_) {
-            if (auto sync_result = WaitSyncedLocked(lock, written_lsn_); !sync_result) {
-                LOG_ERROR("WAL background fdatasync failed: {}", sync_result.error().ToString());
+            std::function<void(lsn_t)> cb_copy;
+            {
+                std::lock_guard<std::mutex> lk(queue_mu_);
+                if (!wr) {
+                    worker_error_ = wr.error();
+                } else {
+                    durable_lsn_.store(max_lsn, std::memory_order_release);
+                }
+                if (do_flush && queue_.empty()) flush_requested_ = false;
+                cb_copy = durable_cb_;
+            }
+            durable_cv_.notify_all();
+            if (wr && cb_copy) {
+                cb_copy(max_lsn);
             }
         }
     }
+}
+
+Result<void> WalManager::WriteBatchLocked(const std::vector<PendingRecord>& batch, bool force_sync) {
+    std::lock_guard<std::mutex> io_lk(io_mu_);
+    if (active_fd_ < 0) {
+        return MAKE_ERROR(ErrorCode::IoError, "WAL active segment is not open");
+    }
+
+    if (!batch.empty()) {
+        // Rotate segment if needed before writing batch (never rotate an empty header-only segment)
+        if (active_segment_bytes_ > kWalSegmentHeaderSize &&
+            active_segment_bytes_ >= opts_.max_segment_bytes) {
+            if (opts_.mode == DurabilityMode::Strict) {
+                if (auto sr = posix::DataSync(active_fd_, active_path_); !sr) return sr;
+            }
+            const lsn_t next_seg_lsn = std::max(batch.front().lsn, active_segment_start_lsn_ + 1);
+            if (auto r = OpenOrCreateActiveSegmentLocked(next_seg_lsn); !r) return r;
+        }
+
+        encode_buf_.clear();
+        for (const auto& rec : batch) {
+            if (rec.payload.size() > std::numeric_limits<uint32_t>::max()) {
+                return MAKE_ERROR(ErrorCode::PayloadTooLarge, "WAL record payload exceeds 4 GiB limit");
+            }
+            const uint32_t plen = static_cast<uint32_t>(rec.payload.size());
+            const size_t frame_start = encode_buf_.size();
+            const size_t frame_size =
+                kWalFrameHeaderSize + static_cast<size_t>(plen) + kWalFrameTrailerSize;
+            encode_buf_.resize(frame_start + frame_size);
+
+            uint8_t* p = encode_buf_.data() + frame_start;
+            std::memcpy(p, &rec.lsn, 8);
+            p[8] = static_cast<uint8_t>(rec.type);
+            std::memcpy(p + 9, &plen, 4);
+            if (plen > 0) {
+                std::memcpy(p + kWalFrameHeaderSize, rec.payload.data(), plen);
+            }
+            const uint32_t crc = Crc32c(
+                std::span<const uint8_t>(p, kWalFrameHeaderSize + static_cast<size_t>(plen)));
+            std::memcpy(p + kWalFrameHeaderSize + plen, &crc, 4);
+        }
+
+        if (auto wr = posix::WriteAll(active_fd_, encode_buf_, active_path_); !wr) return wr;
+        active_segment_bytes_ += encode_buf_.size();
+    }
+
+    if (force_sync) {
+        if (auto sr = posix::DataSync(active_fd_, active_path_); !sr) return sr;
+    }
+    return {};
 }
 
 } // namespace database

@@ -1,5 +1,5 @@
 site_name: WhiskDB
-site_description: In-memory relational database with co-located WebAssembly execution and configurable WAL persistence
+site_description: Reactive 64 KiB paged in-memory state engine with co-located WebAssembly execution and configurable WAL persistence
 site_author: WhiskDB Team
 repo_url: https://github.com/Rashid2G/whiskdb
 repo_name: Rashid2G/whiskdb
@@ -19,7 +19,9 @@ markdown_extensions:
 nav:
   - Home: index.md
   - User Guide: user-guide.md
-  - Wire Protocol: wire-protocol.md
+  - SQL Reference: sql-reference.md
+  - Guest SDK v2: guest-sdk-v2.md
+  - Wire Protocol v2: wire-protocol-v2.md
   - Development: development.md
   - Developer Guide: developer-guide.md
   - Engineering Audit: engineering-audit.md

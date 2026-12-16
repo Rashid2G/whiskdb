@@ -1,51 +1,57 @@
 # Development
 
-This page covers WhiskDB's architecture, dependencies, build and test commands, and repository layout.
+This page covers WhiskDB v0.2.0's actor architecture, external dependencies, build/test/sanitizer/benchmark commands, and repository layout.
 
 ---
 
-## Architecture Overview
+## Architecture Overview (v0.2.0)
 
-WhiskDB co-locates relational storage and sandboxed WebAssembly execution inside a single server process:
+WhiskDB v2 runs a lean, lock-free single-writer actor model with zero SQLite dependency:
 
 ```text
-                      +---------------------------------------+
-                      |               Whisk CLI               |
-                      |        (whisk sql, repl, call)        |
-                      +-------------------+-------------------+
-                                          | Binary TCP Framing (Asio)
-                      +-------------------v-------------------+
-                      |             WhiskDB Core              |
-                      |                                       |
-                      |  +---------------------------------+  |
-                      |  |      In-Memory SQLite Core      |  |
-                      |  |  (Relational Storage & Queries) |  |
-                      |  +----------------+----------------+  |
-                      |                   | In-Process ABI    |
-                      |  +----------------v----------------+  |
-                      |  |      WASM Guest Runtime         |  |
-                      |  |   (Sandboxed Whisk Functions)   |  |
-                      |  +----------------+----------------+  |
-                      |                   |                   |
-                      |  +----------------v----------------+  |
-                      |  |       WAL & Storage Manager     |  |
-                      |  |  (Strict / Batched / Ephemeral) |  |
-                      |  +----------------+----------------+  |
-                      +-------------------|-------------------+
-                                          |
-                               +----------v----------+
-                               |     whiskdb.wal     |
-                               |    snapshot.whisk   |
-                               +---------------------+
+  Clients (whisk CLI, TypeScript / Whisk Studio, C++ / WBIN)
+        │
+        │  Single Port (8080): Raw Binary TCP  OR  Binary WebSocket (ws://)
+        ▼
++-----------------------------------------------------------------------+
+|  1. Asio I/O Thread (io_context{1}, epoll)                            |
+|     • Auto-detects TCP vs RFC 6455 WebSocket ("GET " prefix)          |
+|     • Reassembles frames (up to 16 MiB) & dispatches push events      |
++-------------------+-----------------------------------+---------------+
+                    │ MPSC Actor Queue                  │ Off-actor
+                    ▼                                   ▼
++-----------------------------------------------+  +--------------------+
+|  2. Engine Actor Thread (Single-Writer,       |  | 4. Compile Worker  |
+|     Zero Internal Locks)                      |  | (asio::thread_pool)|
+|                                               |  | • SHA-256          |
+|  • Datastore (64 KiB dual-growing Pages,      |  | • Cranelift JIT /  |
+|    64 B varlen granules, BlobStore,           |  |   .cwasm cache     |
+|    UniqueDirect / Hash / BTree TypedIndexes)  |  +---------+----------+
+|  • WasmRuntime (direct zero-SQL ABI v2.1,     |            │ Install
+|    persistent warm instances, epoch ticker)   |◄───────────┘
+|  • Isolated SqlFrontend (src/sql/, optional)  |
+|  • SubscriptionHub (TableSnapshot/TableDelta) |
++-------------------+---------------------------+
+                    │ TxDiff (physical WBIN deltas)
+                    ▼
++-----------------------------------------------+
+|  3. Durability / WAL Writer (WalManager +     |
+|     SnapshotManager)                          |
+|     • strict (non-blocking actor hold until   |
+|       durable_lsn >= wait_lsn via fdatasync)  |
+|     • relaxed (buffered OS write, default)    |
+|     • ephemeral (zero disk I/O)               |
++-----------------------------------------------+
 ```
 
-### Subsystems
+### Key Subsystems
 
-- **Relational Engine (`src/sql/`)**: In-memory SQLite3 C-amalgamation core with prepared statement caching, savepoint guards, and system catalog tables (`_whisk_modules`, `_whisk_migrations`).
-- **WASM Runtime (`src/wasm/`)**: `libwasmtime` host with pre-compiled module caching, fuel metering, memory limits, and transactional host ABI imports (`whisk_db_*`).
-- **Storage & Persistence (`src/storage/`)**: Binary WAL (`whiskdb.wal`) with CRC32 checksums, configurable durability modes, and point-in-time snapshots (`snapshot.whisk`).
-- **Networking (`src/network/`)**: Standalone Asio non-blocking TCP server and client with length-prefixed binary framing.
-- **CLI & SDK (`app/`, `src/cli/`, `include/sdk/`)**: The `whiskdb` server, `whisk` CLI/REPL, `whisk_bench` benchmark harness, and header-only `whisk_guest.hpp` SDK.
+- **Paged State Engine (`include/store/`, `src/store/`)**: 64 KiB dual-growing `Page`s (fixed slots grow up, 64-byte varlen granules grow down), content-addressed `BlobStore`, `TypedIndex` (`UniqueDirect`, `UniqueHash`, `Hash`, `UniqueBTree`, `BTree`), and `TxDiff` physical deltas.
+- **Direct WASM Runtime (`include/wasm/`, `src/wasm/`, `include/sdk/`)**: `libwasmtime` Cranelift JIT (`OptLevel::Speed` + SIMD + bulk-memory) with `.cwasm` caching, persistent warm instances, epoch interruption, optional fuel metering, and direct zero-SQL host ABI imports (`whisk` module).
+- **Isolated SQL Frontend (`include/sql/`, `src/sql/`)**: Zero-dependency lexer, Pratt parser, index-aware planner, and executor on top of `Datastore` (zero SQLite3; omit at compile time with `-DWHISKDB_DISABLE_SQL`).
+- **Durability (`include/storage/`, `src/storage/`)**: CRC32-verified physical WAL segments and incremental 64 KiB page snapshots.
+- **Single-Port Server (`include/network/`, `src/network/`)**: Standalone Asio server auto-detecting raw Binary TCP and RFC 6455 Binary WebSockets on one port, with non-blocking `Strict` durability hold queue.
+- **CLI, Clients & Benchmarks (`app/`, `src/cli/`, `clients/`)**: `whiskdb` server, `whisk` CLI/REPL, `whisk_bench` harness, and zero-dependency TypeScript client (`clients/ts/whiskdb_client.ts`).
 
 ---
 
@@ -53,17 +59,15 @@ WhiskDB co-locates relational storage and sandboxed WebAssembly execution inside
 
 ### Prerequisites (Ubuntu 24.04+ / Debian 13 `x86_64`)
 
-Run the setup script to install CMake, Ninja, Clang/LLD (`wasm32` target), `clang-tidy`, and the Wasmtime C API:
-
 ```bash
 ./scripts/setup-dev.sh
 ```
 
-### Build & Test Commands
+### Build, Test & Benchmark Commands
 
 Use `./scripts/macro.sh` (or standard CMake presets from `CMakePresets.json`):
 
-| Command | Equivalent CMake Preset | Description |
+| Command | Equivalent CMake Preset / Command | Description |
 |---|---|---|
 | `./scripts/macro.sh build-debug` | `cmake --workflow --preset build-debug` | Configure and build Debug targets in `build/debug/`. |
 | `./scripts/macro.sh build-release` | `cmake --workflow --preset build-release` | Configure and build Release targets in `build/release/`. |
@@ -81,6 +85,15 @@ cmake --build build/debug
 ASAN_OPTIONS=handle_segv=0:allow_user_segv_handler=1:detect_leaks=1 ctest --test-dir build/debug --output-on-failure
 ```
 
+### Embedded SQL Opt-Out
+
+To build `whiskdb_core` without the SQL frontend:
+
+```bash
+cmake -S . -B build/nosql -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS="-DWHISKDB_DISABLE_SQL"
+cmake --build build/nosql --target whiskdb_core
+```
+
 ---
 
 ## External Libraries
@@ -89,21 +102,20 @@ CMake uses system-installed libraries when available and falls back to `FetchCon
 
 | Library | Role |
 |---|---|
-| **[Asio](https://think-async.com/Asio/)** | Standalone asynchronous TCP networking (`ASIO_STANDALONE`). |
-| **[SQLite3](https://www.sqlite.org/)** | Embedded in-memory relational SQL engine (C-amalgamation). |
-| **[Wasmtime](https://wasmtime.dev/)** (`libwasmtime`) | Sandboxed WebAssembly runtime with fuel metering and module pre-compilation. |
-| **[toml++](https://marzer.github.io/tomlplusplus/)** | Header-only TOML parser for `config.toml`. |
+| **[Asio](https://think-async.com/Asio/)** | Standalone asynchronous networking (`ASIO_STANDALONE`). |
+| **[Wasmtime](https://wasmtime.dev/)** (`libwasmtime` v50.0.1) | Sandboxed WebAssembly runtime with Cranelift JIT, SIMD, bulk-memory, and `.cwasm` caching. |
+| **[toml++](https://marzer.github.io/tomlplusplus/)** | Header-only TOML parser for `config.toml` and `whisk.toml`. |
 
 ---
 
 ## Repository Layout
 
 ```text
-app/          Executables (whiskdb server, whisk CLI, whisk_bench)
-clients/      Zero-dependency Python & TypeScript TCP wire-protocol clients
-include/      Public headers (common, cli, client, network, sdk, sql, storage, wasm)
+app/          Executables (whiskdb server, whisk CLI/REPL, whisk_bench)
+clients/      Zero-dependency TypeScript TCP/WebSocket client (clients/ts/whiskdb_client.ts)
+include/      Public headers (cli, client, common, network, sdk, sql, storage, store, wasm)
 src/          Core library implementation
-tests/        Unit, sandbox, and end-to-end test suites (CTest)
+tests/        Unit, sandbox, SQL, store, and end-to-end test suites (CTest)
 examples/     Sample C++23 Whisk modules
 scripts/      Setup, build/test runner, demo, and benchmark scripts
 docs/         MkDocs documentation source

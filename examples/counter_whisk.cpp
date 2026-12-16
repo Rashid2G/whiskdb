@@ -1,94 +1,88 @@
 #include "whisk_guest.hpp"
 
+struct Counter {
+    whisk::Str name;
+    int64_t value;
+};
+
+WHISK_TABLE(g_counters, "counters", Counter,
+            WHISK_PK(Counter, name),
+            WHISK_COL(Counter, value));
+
 WHISK_INIT() {
-    int64_t rc = whisk::Exec("CREATE TABLE IF NOT EXISTS counters (name TEXT PRIMARY KEY, val INTEGER NOT NULL);");
-    if (rc < 0) {
-        return whisk::Error("failed to create counters table");
+    if (g_counters.ensure_exists() < 0) {
+        return whisk::err("failed to create counters table");
     }
-    return whisk::Ok("{\"status\":\"ok\"}");
+    return whisk::ok();
 }
 
 WHISK_FUNC(increment) {
-    whisk::StrView args = WHISK_ARGS();
-    whisk::StrView name_slice;
-    whisk::StrView name = "default";
-    if (whisk::JsonGetStr(args, "name", name_slice) && !name_slice.empty()) {
-        name = name_slice;
+    whisk::Reader args(_args_ptr, _args_len);
+    whisk::Str name("default");
+    int64_t delta = 1;
+    if (!args.Eof()) {
+        if (!args.Read(name)) return whisk::err("expected string 'name'");
+        if (!args.Eof() && !args.Read(delta)) return whisk::err("expected i64 'delta'");
     }
-    int64_t delta = whisk::JsonGetIntOr(args, "delta", 1);
-
-    // Build parameterized query for UPSERT
-    whisk::Buf<256> params;
-    params.append_char('[');
-    params.append_json_str(name);
-    params.append_char(',');
-    params.append_int(delta);
-    params.append_char(']');
-
-    int64_t affected = whisk::Exec(
-        "INSERT INTO counters (name, val) VALUES (?1, ?2) ON CONFLICT(name) DO UPDATE SET val = val + excluded.val;",
-        params.view());
-    if (affected < 0) {
-        return whisk::Error("failed to upsert counter");
+    if (name.empty()) {
+        name = whisk::Str("default");
     }
 
-    // Query current counter value
-    whisk::Buf<256> q_params;
-    q_params.append_char('[');
-    q_params.append_json_str(name);
-    q_params.append_char(']');
-
-    whisk::StrView q_res = whisk::Query("SELECT val FROM counters WHERE name = ?1;", q_params.view());
-    if (q_res.empty() || !whisk::QueryHasRows(q_res)) {
-        return whisk::Error("failed to query counter value");
+    if (auto existing = g_counters.find(name)) {
+        Counter row = *existing;
+        row.value += delta;
+        if (g_counters.update(row) < 0) {
+            return whisk::err("failed to update counter");
+        }
+        return whisk::ok(row.value);
     }
 
-    int64_t val = 0;
-    if (!whisk::QueryFirstInt(q_res, val)) {
-        return whisk::Error("failed to parse counter value");
+    Counter row{name, delta};
+    if (g_counters.insert(row) < 0) {
+        return whisk::err("failed to insert counter");
     }
-
-    whisk::LogInfo("counter incremented");
-
-    whisk::Buf<256> resp;
-    resp.append("{\"name\":");
-    resp.append_json_str(name);
-    resp.append(",\"val\":");
-    resp.append_int(val);
-    resp.append_char('}');
-
-    return whisk::Ok(resp.view());
+    return whisk::ok(row.value);
 }
 
 WHISK_FUNC(get) {
-    whisk::StrView args = WHISK_ARGS();
-    whisk::StrView name_slice;
-    whisk::StrView name = "default";
-    if (whisk::JsonGetStr(args, "name", name_slice) && !name_slice.empty()) {
-        name = name_slice;
+    whisk::Reader args(_args_ptr, _args_len);
+    whisk::Str name("default");
+    if (!args.Eof() && !args.Read(name)) {
+        return whisk::err("expected string 'name'");
+    }
+    if (name.empty()) {
+        name = whisk::Str("default");
     }
 
-    whisk::Buf<256> q_params;
-    q_params.append_char('[');
-    q_params.append_json_str(name);
-    q_params.append_char(']');
-
-    whisk::StrView q_res = whisk::Query("SELECT val FROM counters WHERE name = ?1;", q_params.view());
-    if (q_res.empty() || !whisk::QueryHasRows(q_res)) {
-        return whisk::Error("counter not found");
+    auto row = g_counters.find(name);
+    if (!row) {
+        return whisk::err("counter not found");
     }
+    return whisk::ok(row->value);
+}
 
-    int64_t val = 0;
-    if (!whisk::QueryFirstInt(q_res, val)) {
-        return whisk::Error("failed to parse counter value");
-    }
+WHISK_EXPORT_META(
+    whisk::fn_meta<int64_t>("increment", whisk::args(
+        whisk::arg<whisk::Str>("name"),
+        whisk::arg<int64_t>("delta"))),
+    whisk::fn_meta<int64_t>("get", whisk::args(
+        whisk::arg<whisk::Str>("name")))
+)
 
-    whisk::Buf<256> resp;
-    resp.append("{\"name\":");
-    resp.append_json_str(name);
-    resp.append(",\"val\":");
-    resp.append_int(val);
-    resp.append_char('}');
+WHISK_TEST(increment_and_get) {
+    Counter row{whisk::Str("clicks"), 10};
+    WHISK_ASSERT_EQ(g_counters.insert(row), 0);
 
-    return whisk::Ok(resp.view());
+    auto found = g_counters.find("clicks");
+    WHISK_ASSERT(found.has_value());
+    WHISK_ASSERT_EQ(found->value, int64_t{10});
+
+    found->value += 5;
+    WHISK_ASSERT_EQ(g_counters.update(*found), 1);
+
+    auto after = g_counters.find("clicks");
+    WHISK_ASSERT(after.has_value());
+    WHISK_ASSERT_EQ(after->value, int64_t{15});
+    WHISK_ASSERT_EQ(g_counters.count(), int64_t{1});
+    return whisk::ok();
 }

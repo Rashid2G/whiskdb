@@ -7,13 +7,14 @@
 
 #include <asio.hpp>
 #include <chrono>
+#include <deque>
 #include <string>
 #include <vector>
 
 namespace database {
 
 /**
- * @brief Blocking persistent TCP client with reused buffers and timeout support.
+ * @brief Persistent binary TCP client for WhiskDB v2 (supports pipelined req_id & buffered pushes).
  */
 class TcpClient {
 public:
@@ -22,30 +23,37 @@ public:
 
     TcpClient(const TcpClient&) = delete;
     TcpClient& operator=(const TcpClient&) = delete;
-    TcpClient(TcpClient&&) = delete;
-    TcpClient& operator=(TcpClient&&) = delete;
 
-public:
     Result<void> Connect(const std::string& host, uint16_t port);
-    Result<Response> Send(const Request& req);
+
+    /// Sends a request and waits for its matching Response (buffering any interleaved PushFrames).
+    Result<Response> Send(Request req);
+
+    /// Reads the next PushFrame (pops buffered push first, otherwise blocks reading from socket).
+    Result<PushFrame> ReadPush();
+
+    bool HasBufferedPush() const noexcept { return !buffered_pushes_.empty(); }
     void Close();
     bool IsConnected() const;
 
     void SetTimeout(std::chrono::milliseconds timeout);
-    std::chrono::milliseconds GetTimeout() const;
+    std::chrono::milliseconds GetTimeout() const noexcept { return timeout_; }
 
 private:
+    Result<std::vector<uint8_t>> ReadOneBody();
     void ApplySocketTimeouts();
 
-private:
     asio::io_context io_context_;
     asio::ip::tcp::socket socket_;
     std::chrono::milliseconds timeout_{std::chrono::seconds(10)};
+    uint32_t next_req_id_{1};
 
     std::vector<uint8_t> send_buffer_;
-    std::vector<uint8_t> recv_buffer_;
+    std::deque<PushFrame> buffered_pushes_;
 };
 
 } // namespace database
+
+namespace Database = database;
 
 #endif // WHISKDB_NETWORK_TCP_CLIENT_HPP
