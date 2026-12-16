@@ -1,0 +1,30 @@
+{
+  "engine": "spacetimedb",
+  "scenario": "auction",
+  "durability": "durable",
+  "params": {
+    "items": 50,
+    "subscribers": 20,
+    "bidders": 64,
+    "duration": 10,
+    "warmup": 2,
+    "skew": "uniform"
+  },
+  "throughput_bids_per_sec": 5375.08,
+  "total_bids": 53749,
+  "errors": 0,
+  "bid_latency_ms": {
+    "mean": 11.9049,
+    "p50": 12.4011,
+    "p95": 19.1498,
+    "p99": 26.038
+  },
+  "fanout_push_latency_ms": {
+    "mean": 9.43,
+    "p50": 8.171,
+    "p95": 19.875,
+    "p99": 33.234
+  },
+  "fanout_events_received": 1073999,
+  "fanout_events_per_sec": 107403.49
+}

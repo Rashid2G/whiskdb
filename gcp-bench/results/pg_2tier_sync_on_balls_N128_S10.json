@@ -1,0 +1,28 @@
+{
+  "engine": "pgsql_2tier",
+  "scenario": "balls",
+  "durability": "sync_on",
+  "params": {
+    "balls": 128,
+    "subscribers": 10,
+    "ticks": 120,
+    "warmup": 10
+  },
+  "tick_latency_ms": {
+    "mean": 4.798,
+    "p50": 4.259,
+    "p95": 6.2677,
+    "p99": 6.7014,
+    "min": 3.6932,
+    "max": 39.7477
+  },
+  "max_hz": 208.42,
+  "meets_60hz": true,
+  "fanout_delivery_ms": {
+    "mean": 4.8983,
+    "p50": 4.3672,
+    "p95": 6.3538,
+    "p99": 6.906
+  },
+  "subscriber_events_received": 1200
+}

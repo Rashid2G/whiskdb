@@ -1,0 +1,28 @@
+{
+  "engine": "whiskdb",
+  "scenario": "balls",
+  "durability": "strict",
+  "params": {
+    "balls": 256,
+    "subscribers": 10,
+    "ticks": 120,
+    "warmup": 10
+  },
+  "tick_latency_ms": {
+    "mean": 2.1754,
+    "p50": 2.1202,
+    "p95": 2.4656,
+    "p99": 3.6292,
+    "min": 1.894,
+    "max": 5.1373
+  },
+  "max_hz": 459.69,
+  "meets_60hz": true,
+  "fanout_delivery_ms": {
+    "mean": 2.5796,
+    "p50": 2.5151,
+    "p95": 3.0499,
+    "p99": 5.2196
+  },
+  "subscriber_events_received": 1200
+}

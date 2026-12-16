@@ -1,0 +1,1457 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>WhiskDB v0.2.0 — Graduation Defense Study Guide &amp; Transparency Brief</title>
+  <style>
+    :root {
+      --bg: #fcfbf8;
+      --surface: #ffffff;
+      --surface-alt: #f6f8fa;
+      --navy: #1e3a5f;
+      --navy-light: #2b4c7e;
+      --navy-tint: #eef3f8;
+      --slate: #334155;
+      --muted: #64748b;
+      --text: #1e293b;
+      --border: #dce3eb;
+      --border-strong: #cbd5e1;
+      --win-bg: #f0fdf4;
+      --win-border: #bbf7d0;
+      --win-text: #166534;
+      --honest-bg: #fffbeb;
+      --honest-border: #fde68a;
+      --honest-text: #92400e;
+      --caveat-bg: #fef2f2;
+      --caveat-border: #fecaca;
+      --caveat-text: #991b1b;
+      --serif: Georgia, "Times New Roman", Times, serif;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    }
+
+    * { box-sizing: border-box; }
+
+    html { scroll-behavior: smooth; }
+
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 15px;
+      line-height: 1.62;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    /* Layout */
+    .layout {
+      max-width: 1260px;
+      margin: 0 auto;
+      display: grid;
+      grid-template-columns: 270px minmax(0, 1fr);
+      gap: 36px;
+      padding: 28px 28px 72px;
+      align-items: start;
+    }
+
+    /* Sticky Left TOC */
+    .toc-sidebar {
+      position: sticky;
+      top: 24px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 18px 16px;
+      max-height: calc(100vh - 48px);
+      overflow-y: auto;
+    }
+
+    .toc-brand {
+      font-family: var(--serif);
+      font-size: 15px;
+      font-weight: 700;
+      color: var(--navy);
+      margin: 0 0 4px;
+    }
+
+    .toc-sub {
+      font-size: 12px;
+      color: var(--muted);
+      margin: 0 0 12px;
+      padding-bottom: 12px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .progress-box {
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 10px 12px;
+      margin-bottom: 14px;
+    }
+
+    .progress-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--slate);
+      margin-bottom: 6px;
+    }
+
+    .progress-bar-track {
+      height: 6px;
+      background: #e2e8f0;
+      border-radius: 3px;
+      overflow: hidden;
+    }
+
+    .progress-bar-fill {
+      height: 100%;
+      width: 0%;
+      background: var(--navy);
+      transition: width 0.2s ease;
+    }
+
+    .reset-btn {
+      margin-top: 8px;
+      background: none;
+      border: none;
+      padding: 0;
+      font-size: 11px;
+      color: var(--muted);
+      text-decoration: underline;
+      cursor: pointer;
+    }
+    .reset-btn:hover { color: var(--navy); }
+
+    .toc-nav ul {
+      list-style: none;
+      padding: 0;
+      margin: 0;
+    }
+
+    .toc-nav > ul > li {
+      margin-bottom: 8px;
+    }
+
+    .toc-nav a {
+      display: block;
+      text-decoration: none;
+      color: var(--slate);
+      font-size: 13px;
+      font-weight: 600;
+      padding: 3px 6px;
+      border-radius: 4px;
+    }
+
+    .toc-nav a:hover {
+      background: var(--navy-tint);
+      color: var(--navy);
+    }
+
+    .toc-nav ul ul {
+      margin: 3px 0 6px 12px;
+      border-left: 1px solid var(--border);
+      padding-left: 8px;
+    }
+
+    .toc-nav ul ul a {
+      font-weight: 400;
+      font-size: 12.5px;
+      color: var(--muted);
+      padding: 2px 6px;
+    }
+
+    /* Main Content */
+    main {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 40px 46px 56px;
+      box-shadow: 0 1px 3px rgba(15, 23, 42, 0.03);
+    }
+
+    .doc-header {
+      border-bottom: 2px solid var(--navy);
+      padding-bottom: 20px;
+      margin-bottom: 32px;
+    }
+
+    .doc-kicker {
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      font-size: 11.5px;
+      font-weight: 700;
+      color: var(--navy);
+      margin-bottom: 6px;
+    }
+
+    h1 {
+      font-family: var(--serif);
+      font-size: 30px;
+      line-height: 1.22;
+      color: #0f172a;
+      margin: 0 0 10px;
+    }
+
+    .doc-meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px 20px;
+      font-size: 13px;
+      color: var(--muted);
+    }
+
+    h2 {
+      font-family: var(--serif);
+      font-size: 22px;
+      color: var(--navy);
+      margin: 42px 0 14px;
+      padding-bottom: 7px;
+      border-bottom: 1px solid var(--border);
+      scroll-margin-top: 20px;
+    }
+
+    h3 {
+      font-size: 16.5px;
+      font-weight: 700;
+      color: var(--slate);
+      margin: 26px 0 10px;
+      scroll-margin-top: 20px;
+    }
+
+    h4 {
+      font-size: 14.5px;
+      font-weight: 700;
+      color: var(--navy);
+      margin: 18px 0 8px;
+    }
+
+    p { margin: 0 0 12px; }
+
+    ul, ol {
+      margin: 0 0 14px;
+      padding-left: 22px;
+    }
+
+    li { margin-bottom: 6px; }
+
+    code {
+      font-family: var(--mono);
+      font-size: 13px;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 3px;
+      padding: 1px 5px;
+      color: #0f172a;
+    }
+
+    pre {
+      background: #0f172a;
+      color: #f8fafc;
+      font-family: var(--mono);
+      font-size: 12.5px;
+      line-height: 1.5;
+      padding: 14px 16px;
+      border-radius: 5px;
+      overflow-x: auto;
+      margin: 10px 0 16px;
+    }
+
+    pre code {
+      background: none;
+      border: none;
+      padding: 0;
+      color: inherit;
+      font-size: inherit;
+    }
+
+    /* Callouts */
+    .callout {
+      border-radius: 5px;
+      padding: 14px 18px;
+      margin: 16px 0;
+      border: 1px solid var(--border);
+      border-left-width: 4px;
+    }
+
+    .callout-win {
+      background: var(--win-bg);
+      border-color: var(--win-border);
+      border-left-color: #16a34a;
+    }
+    .callout-win .callout-title { color: var(--win-text); }
+
+    .callout-honest {
+      background: var(--honest-bg);
+      border-color: var(--honest-border);
+      border-left-color: #d97706;
+    }
+    .callout-honest .callout-title { color: var(--honest-text); }
+
+    .callout-caveat {
+      background: var(--caveat-bg);
+      border-color: var(--caveat-border);
+      border-left-color: #dc2626;
+    }
+    .callout-caveat .callout-title { color: var(--caveat-text); }
+
+    .callout-navy {
+      background: var(--navy-tint);
+      border-color: #cbd5e1;
+      border-left-color: var(--navy);
+    }
+    .callout-navy .callout-title { color: var(--navy); }
+
+    .callout-title {
+      font-weight: 700;
+      font-size: 14px;
+      margin-bottom: 6px;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+    }
+
+    /* Tables */
+    .table-wrap {
+      overflow-x: auto;
+      margin: 14px 0 20px;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13.5px;
+    }
+
+    th, td {
+      border: 1px solid var(--border);
+      padding: 8px 10px;
+      text-align: left;
+      vertical-align: top;
+    }
+
+    th {
+      background: var(--surface-alt);
+      color: var(--navy);
+      font-weight: 700;
+      font-size: 12.5px;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+    }
+
+    td.num, th.num {
+      text-align: right;
+      font-variant-numeric: tabular-nums;
+      font-family: var(--mono);
+      font-size: 12.5px;
+    }
+
+    tr.highlight-row td {
+      background: #f0f6ff;
+      font-weight: 600;
+    }
+
+    .badge {
+      display: inline-block;
+      font-size: 11px;
+      font-weight: 700;
+      padding: 1px 6px;
+      border-radius: 3px;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+    }
+    .badge-win { background: #dcfce7; color: #166534; }
+    .badge-loss { background: #fef3c7; color: #92400e; }
+    .badge-tie { background: #e2e8f0; color: #334155; }
+
+    /* Q&A Cards */
+    .qa-category {
+      margin-top: 26px;
+    }
+
+    .qa-card {
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      margin-bottom: 14px;
+      background: var(--surface);
+      overflow: hidden;
+    }
+
+    .qa-header {
+      background: var(--surface-alt);
+      padding: 11px 16px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      gap: 10px;
+      align-items: flex-start;
+    }
+
+    .qa-num {
+      font-family: var(--mono);
+      font-size: 12px;
+      font-weight: 700;
+      color: #ffffff;
+      background: var(--navy);
+      padding: 2px 7px;
+      border-radius: 3px;
+      flex-shrink: 0;
+      margin-top: 2px;
+    }
+
+    .qa-q {
+      font-weight: 700;
+      color: #0f172a;
+      font-size: 14.5px;
+      margin: 0;
+    }
+
+    .qa-body {
+      padding: 12px 16px;
+      font-size: 14px;
+    }
+
+    .qa-meta-row {
+      margin-bottom: 8px;
+    }
+
+    .qa-label {
+      font-weight: 700;
+      font-size: 12px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--navy);
+      display: inline-block;
+      margin-right: 6px;
+    }
+
+    /* Study Checklists */
+    .day-card {
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 18px 20px;
+      margin-bottom: 20px;
+      background: var(--surface);
+    }
+
+    .day-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      flex-wrap: wrap;
+      gap: 8px;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 10px;
+      margin-bottom: 12px;
+    }
+
+    .day-title {
+      font-family: var(--serif);
+      font-size: 18px;
+      font-weight: 700;
+      color: var(--navy);
+      margin: 0;
+    }
+
+    .day-focus {
+      font-size: 12.5px;
+      color: var(--muted);
+      font-weight: 600;
+    }
+
+    .checklist {
+      list-style: none;
+      padding: 0;
+      margin: 0;
+    }
+
+    .checklist li {
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      padding: 7px 6px;
+      border-bottom: 1px dashed #e2e8f0;
+      margin-bottom: 0;
+    }
+    .checklist li:last-child { border-bottom: none; }
+
+    .checklist input[type="checkbox"] {
+      margin-top: 4px;
+      width: 16px;
+      height: 16px;
+      accent-color: var(--navy);
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+
+    .checklist label {
+      cursor: pointer;
+      flex: 1;
+    }
+
+    .checklist li.checked label {
+      color: var(--muted);
+      text-decoration: line-through;
+    }
+
+    /* Cheat sheet grid */
+    .cheat-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 12px;
+      margin: 14px 0 20px;
+    }
+
+    .stat-box {
+      border: 1px solid var(--border);
+      background: var(--surface-alt);
+      border-radius: 5px;
+      padding: 12px 14px;
+    }
+
+    .stat-val {
+      font-family: var(--mono);
+      font-size: 20px;
+      font-weight: 700;
+      color: var(--navy);
+    }
+
+    .stat-lbl {
+      font-size: 12px;
+      color: var(--slate);
+      margin-top: 2px;
+    }
+
+    /* Mobile Responsive */
+    @media (max-width: 960px) {
+      .layout {
+        grid-template-columns: 1fr;
+        padding: 14px;
+        gap: 16px;
+      }
+      .toc-sidebar {
+        position: static;
+        max-height: none;
+      }
+      main {
+        padding: 22px 18px 36px;
+      }
+    }
+
+    /* Print Styling */
+    @media print {
+      body {
+        background: #ffffff;
+        font-size: 11pt;
+        line-height: 1.45;
+      }
+      .layout {
+        display: block;
+        padding: 0;
+        max-width: none;
+      }
+      .toc-sidebar {
+        display: none;
+      }
+      main {
+        border: none;
+        box-shadow: none;
+        padding: 0;
+      }
+      h2 { page-break-after: avoid; }
+      .qa-card, .day-card, .callout, table { page-break-inside: avoid; }
+      #cheat-sheet { page-break-before: always; }
+      pre {
+        background: #f8fafc;
+        color: #0f172a;
+        border: 1px solid #cbd5e1;
+        white-space: pre-wrap;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="layout">
+    <!-- Sticky Left Table of Contents -->
+    <aside class="toc-sidebar" aria-label="Table of Contents">
+      <div class="toc-brand">WhiskDB v0.2.0</div>
+      <div class="toc-sub">Graduation Defense Handbook</div>
+
+      <div class="progress-box">
+        <div class="progress-row">
+          <span>Study Progress</span>
+          <span id="progressText">0 / 0 study items completed</span>
+        </div>
+        <div class="progress-bar-track">
+          <div class="progress-bar-fill" id="progressFill"></div>
+        </div>
+        <button type="button" class="reset-btn" id="resetProgressBtn">Reset checkboxes</button>
+      </div>
+
+      <nav class="toc-nav">
+        <ul>
+          <li>
+            <a href="#transparency">1. Transparency Brief</a>
+            <ul>
+              <li><a href="#wins">Where WhiskDB Wins</a></li>
+              <li><a href="#losses">Where Competitors Win</a></li>
+              <li><a href="#caveats">Threats to Validity</a></li>
+            </ul>
+          </li>
+          <li>
+            <a href="#qa-bank">2. Professor Q&amp;A Bank (16)</a>
+            <ul>
+              <li><a href="#qa-arch">Architecture &amp; Concurrency</a></li>
+              <li><a href="#qa-dur">Durability &amp; Recovery</a></li>
+              <li><a href="#qa-wasm">WASM Sandbox &amp; Security</a></li>
+              <li><a href="#qa-bench">Benchmark Fairness</a></li>
+              <li><a href="#qa-prod">Production &amp; Future Work</a></li>
+            </ul>
+          </li>
+          <li>
+            <a href="#study-plan">3. 4-Day Study Plan</a>
+            <ul>
+              <li><a href="#day-1">Day 1: Storage &amp; WAL</a></li>
+              <li><a href="#day-2">Day 2: WASM ABI &amp; SDK</a></li>
+              <li><a href="#day-3">Day 3: Wire, SQL &amp; GCP</a></li>
+              <li><a href="#day-4">Day 4: Demo &amp; Timing</a></li>
+            </ul>
+          </li>
+          <li>
+            <a href="#cheat-sheet">4. One-Page Cheat Sheet</a>
+          </li>
+        </ul>
+      </nav>
+    </aside>
+
+    <!-- Main Document -->
+    <main>
+      <header class="doc-header">
+        <div class="doc-kicker">Graduation Defense Preparation &amp; Benchmark Audit</div>
+        <h1>WhiskDB v0.2.0: Defense Study Guide &amp; Complete Transparency Brief</h1>
+        <div class="doc-meta">
+          <span><strong>Authors:</strong> Abdullah Al Tamsha, Ibrahim Jamil Karaja, Rashid Alkatheri</span>
+          <span><strong>Engine:</strong> C++23 &bull; Wasmtime v50.0.1 &bull; Standalone Asio</span>
+          <span><strong>Dataset:</strong> 83 GCP Runs (0 Errors) &bull; 11/11 Test Suites</span>
+        </div>
+      </header>
+
+      <!-- ========================================================= -->
+      <!-- SECTION 1: COMPLETE TRANSPARENCY BRIEF -->
+      <!-- ========================================================= -->
+      <section id="transparency">
+        <h2>1. Complete Transparency Brief (&ldquo;What You Must Know Before Presenting&rdquo;)</h2>
+        <p>
+          Academic committees respect engineers who know their system&rsquo;s exact boundaries more than presenters who cherry-pick favorable bar charts. Every number below is taken directly from <code>gcp-bench/results/summary.json</code> (83 runs on Google Cloud Platform <code>us-central1-a</code>, two <code>n2-standard-4</code> VMs, 4 vCPU Intel Xeon @ 2.80 GHz, 16 GB RAM, 40 GB <code>pd-ssd</code> ext4, zero swap, VPC RTT avg <strong>0.447 ms</strong>, Node.js v22.24.0 client).
+        </p>
+
+        <h3 id="wins">1.1 Where WhiskDB v0.2.0 Clearly Wins</h3>
+        <div class="callout callout-win">
+          <div class="callout-title">Verified GCP Wins</div>
+          <ul>
+            <li>
+              <strong>High-Frequency Physics Simulation (Balls N=512, S=10 subscribers):</strong>
+              WhiskDB <code>relaxed</code> completes a 512-ball <em>O(N&sup2;)</em> collision tick + state update + 10-subscriber WebSocket fan-out in <strong>2.01 ms</strong> mean (<code>2.0074 ms</code>, <strong>498.2 Hz</strong>), <code>ephemeral</code> in <strong>2.10 ms</strong> (<strong>475.1 Hz</strong>), and <code>strict</code> (with <code>fdatasync</code>) in <strong>2.70 ms</strong> (<code>2.6999 ms</code>, <strong>370.4 Hz</strong>).
+              Compare to SpacetimeDB <code>durable</code> (<strong>4.10 ms</strong> / 244.0 Hz), PostgreSQL 2-tier <code>sync_on</code> (<strong>10.68 ms</strong> / 93.7 Hz), and PostgreSQL PL/pgSQL <code>sync_on</code> (<strong>61.10 ms</strong> / 16.4 Hz &mdash; <em>fails 60 Hz</em>).
+            </li>
+            <li>
+              <strong>Hot-Item Auction Skew (<code>I=1, B=32, S=20, hot</code>):</strong>
+              WhiskDB <code>strict</code> sustains <strong>5,568 bids/s</strong> (<code>5,567.61</code>, p50 <code>5.96 ms</code>, p99 <code>9.24 ms</code>) &mdash; <strong>4.5&times;</strong> PostgreSQL PL/pgSQL <code>sync_on</code> (<code>1,245.11 bids/s</code>) and <strong>10.1&times;</strong> PostgreSQL 2-tier <code>sync_on</code> (<code>549 bids/s</code>). WhiskDB <code>relaxed</code> reaches <strong>5,865 bids/s</strong> (<code>5,865.46</code>). Because the single-writer actor executes transactions sequentially in memory, hot-key contention causes <strong>zero row-lock waiting</strong> (actually slightly faster than uniform I=100 due to L1/L2 cache locality).
+            </li>
+            <li>
+              <strong>High-Concurrency Group Commit (<code>I=50, B=64, S=20</code>):</strong>
+              At 64 concurrent bidders, WhiskDB <code>strict</code> reaches <strong>6,258 bids/s</strong> (<code>6,257.64</code>) and <code>relaxed</code> reaches <strong>6,202 bids/s</strong> (<code>6,202.48</code>), overtaking SpacetimeDB <code>durable</code> (<strong>5,375 bids/s</strong>, <code>5,375.08</code>) and beating PostgreSQL PL/pgSQL <code>sync_on</code> (<strong>1,862 bids/s</strong>, <code>1,861.73</code>) by <strong>3.36&times;</strong>.
+            </li>
+            <li>
+              <strong>Single-Subscriber / Low-Fanout Peak (<code>I=50, B=16, S=1</code>):</strong>
+              WhiskDB <code>relaxed</code> hits <strong>23,047 bids/s</strong> (<code>23,046.87</code>, p50 <code>0.65 ms</code>).
+            </li>
+            <li>
+              <strong>Minimal Memory Footprint:</strong>
+              WhiskDB idle RSS is <strong>22.6 MB</strong> (2.3 MB binary) vs <strong>121.7 MB</strong> idle RSS for SpacetimeDB 2.18.0 (<strong>5.38&times;</strong> smaller).
+            </li>
+          </ul>
+        </div>
+
+        <h3 id="losses">1.2 Where Competitors Win or Beat WhiskDB (Be 100% Honest!)</h3>
+        <div class="callout callout-honest">
+          <div class="callout-title">Losses &amp; Nuances to Acknowledge Openly</div>
+          <ul>
+            <li>
+              <strong>SpacetimeDB <code>durable</code> beat WhiskDB <code>strict</code> at low-to-moderate concurrency:</strong>
+              <ul>
+                <li><code>I=50, B=16, S=1</code>: SpacetimeDB <code>durable</code> <strong>8,714 bids/s</strong> vs WhiskDB <code>strict</code> <strong>7,240 bids/s</strong> (mean 1.84 ms vs 2.21 ms).</li>
+                <li><code>I=50, B=16, S=10</code>: SpacetimeDB <code>durable</code> <strong>6,914 bids/s</strong> vs WhiskDB <code>strict</code> <strong>6,016 bids/s</strong> (mean 2.31 ms vs 2.66 ms).</li>
+                <li><code>I=50, B=1, S=20</code>: SpacetimeDB <code>durable</code> <strong>876 bids/s</strong> vs WhiskDB <code>strict</code> <strong>645 bids/s</strong> (mean 1.14 ms vs 1.55 ms).</li>
+                <li><code>I=50, B=8, S=20</code>: SpacetimeDB <code>durable</code> <strong>3,569 bids/s</strong> vs WhiskDB <code>strict</code> <strong>2,862 bids/s</strong> (mean 2.24 ms vs 2.79 ms).</li>
+                <li><code>Balls N=64..256, S=10</code>: SpacetimeDB <code>durable</code> tick mean was <code>1.30 ms</code> (N=64), <code>1.82 ms</code> (N=128), <code>2.44 ms</code> (N=256), beating WhiskDB <code>strict</code> at N=64 (<code>1.96 ms</code>), roughly tying at N=128 (<code>1.81 ms</code>), and losing to WhiskDB <code>strict</code> at N=256 (<code>2.18 ms</code>) and N=512 (<code>2.70 ms</code> vs <code>4.10 ms</code>).</li>
+              </ul>
+              <strong>Why:</strong> At low concurrency (<code>B=1..16</code>), there are few concurrent transactions to coalesce, so WhiskDB <code>strict</code> pays a full <code>pd-ssd</code> <code>fdatasync()</code> round-trip latency (~0.4&ndash;0.6 ms) per small batch, whereas SpacetimeDB&rsquo;s Rust WAL/commit pipeline has lower per-commit flush overhead. Once concurrency rises to <code>B=64</code>, WhiskDB&rsquo;s group commit coalesces dozens of <code>TxDiff</code>s into a single <code>fdatasync()</code> and overtakes SpacetimeDB (<strong>6,258</strong> vs <strong>5,375 bids/s</strong>).
+            </li>
+            <li>
+              <strong>PostgreSQL <code>pgsql_plpgsql sync_off</code> beat WhiskDB <code>strict</code> on uniform <code>B=16, S=10</code>:</strong>
+              PostgreSQL <code>sync_off</code> achieved <strong>6,728 bids/s</strong> vs WhiskDB <code>strict</code> <strong>6,016 bids/s</strong>. That is an <em>apples-to-oranges</em> durability comparison (<code>synchronous_commit = off</code> skips disk flush, whereas WhiskDB <code>strict</code> waits for <code>fdatasync</code>). When comparing same-tier durability, WhiskDB <code>relaxed</code> achieved <strong>8,895 bids/s</strong> (+32% over PG <code>sync_off</code>), and WhiskDB <code>strict</code> achieved <strong>6,016 bids/s</strong> (+201% over PG <code>sync_on</code>&rsquo;s <strong>2,001 bids/s</strong>).
+            </li>
+            <li>
+              <strong>PostgreSQL 2-tier (<code>pgsql_2tier</code>) beat PL/pgSQL on Balls Physics at <code>N &ge; 128</code>:</strong>
+              At <code>N=512</code>, <code>pgsql_2tier sync_on</code> ran in <strong>10.68 ms</strong> (93.7 Hz) vs <code>pgsql_plpgsql sync_on</code> at <strong>61.10 ms</strong> (16.4 Hz). Why? In <code>pgsql_2tier</code>, the <em>O(N&sup2;)</em> nested loop runs in Node.js (V8 JIT native machine code) rather than PostgreSQL&rsquo;s interpreted PL/pgSQL loop, and only the final state update hits Postgres. Mentioning this proactively proves you understand <em>why</em> each baseline behaves the way it does and did not cherry-pick.
+            </li>
+          </ul>
+        </div>
+
+        <h3 id="caveats">1.3 Threats to Validity &amp; Methodological Caveats to Disclose Proactively</h3>
+        <div class="callout callout-caveat">
+          <div class="callout-title">Disclose These Before the Committee Asks</div>
+          <ol>
+            <li>
+              <strong>Wire Protocol Asymmetry vs. SpacetimeDB:</strong>
+              The SpacetimeDB 2.18.0 benchmark used <code>v1.json.spacetimedb</code> (JSON text over WebSocket), whereas WhiskDB used compact binary <code>WBIN</code> over WebSocket. SpacetimeDB also supports a binary BSATN protocol; testing BSATN would reduce SpacetimeDB&rsquo;s serialization/parsing overhead and is listed as immediate future work.
+            </li>
+            <li>
+              <strong>Client / Fan-Out Saturation at <code>S=100</code> Subscribers:</strong>
+              At <code>I=50, B=16, S=100</code>, WhiskDB <code>relaxed</code> (<strong>1,267 bids/s</strong> &rarr; <strong>126,587 events/s</strong>) and WhiskDB <code>strict</code> (<strong>1,279 bids/s</strong> &rarr; <strong>127,788 events/s</strong>) converged to virtually identical throughput (~127k fan-out events/s; SpacetimeDB hit <strong>1,155 bids/s</strong> &rarr; <strong>115,369 events/s</strong>). At 100 WebSocket subscribers on a single Node.js 22 client VM + single Asio I/O thread, fan-out framing and socket delivery saturated <em>before</em> disk <code>fdatasync</code> became the bottleneck.
+            </li>
+            <li>
+              <strong>Single-Writer Actor Ceiling &amp; RAM-Bound Working Set:</strong>
+              Zero lock contention on hot keys comes from single-threaded execution on the Engine Actor. WhiskDB cannot scale write-heavy workloads across multiple CPU cores without sharding, and the entire active working set must fit in RAM.
+            </li>
+            <li>
+              <strong>No Multi-Node Replication / Raft:</strong>
+              Durability is single-node (WAL + 64 KiB snapshots). There is no Raft consensus, read-replica streaming, or automatic failover yet.
+            </li>
+            <li>
+              <strong>Isolated SQL Subset:</strong>
+              <code>src/sql/</code> supports DDL, DML, single-table DQL with index selection, aggregates, <code>ORDER BY</code>, <code>LIMIT</code>/<code>OFFSET</code>, <code>DISTINCT</code>, and <code>EXPLAIN</code>, but intentionally omits <code>JOIN</code>s, subqueries, CTEs, and window functions.
+            </li>
+            <li>
+              <strong>WASM Cranelift vs. Native C++ Compute Gap:</strong>
+              In local microbenchmarks (<code>whisk_bench --quick</code>), pure floating-point <em>O(N&sup2;)</em> loops in Cranelift WASM (<code>physics_tick_256</code>: <strong>199.48 &micro;s</strong>) are <strong>~2.68&times;</strong> slower than <code>-march=native</code> C++ (<strong>74.32 &micro;s</strong>). WhiskDB wins end-to-end because eliminating network round-trips and SQL parsing saves far more time than Cranelift costs.
+            </li>
+          </ol>
+        </div>
+      </section>
+
+      <!-- ========================================================= -->
+      <!-- SECTION 2: PROFESSOR Q&A DEFENSE BANK (16 QUESTIONS) -->
+      <!-- ========================================================= -->
+      <section id="qa-bank">
+        <h2>2. Professor Q&amp;A Defense Bank (16 Probing Questions)</h2>
+        <p>
+          Organized into 5 committee themes. Practice delivering each &ldquo;Honest 30-second answer&rdquo; out loud without looking at the screen.
+        </p>
+
+        <!-- Category 1 -->
+        <div class="qa-category" id="qa-arch">
+          <h3>2.1 Architecture &amp; Concurrency</h3>
+
+          <div class="qa-card">
+            <div class="qa-header">
+              <span class="qa-num">Q01</span>
+              <p class="qa-q">Why use a single-writer Engine Actor instead of multi-threaded MVCC or row-level locking? Doesn&rsquo;t that waste multi-core CPUs?</p>
+            </div>
+            <div class="qa-body">
+              <div class="qa-meta-row"><span class="qa-label">Testing:</span> Whether you understand Amdahl&rsquo;s law, lock contention on hot keys, and the classic VoltDB/Redis/TigerBeetle trade-off.</div>
+              <div class="qa-meta-row"><span class="qa-label">30s Answer:</span> Co-locating WASM logic with state means a single function call can read and mutate hundreds of rows in microseconds. Under MVCC or row locks, hot-key workloads (like our <code>I=1</code> hot auction) stall on lock queues and rollback retries&mdash;which is why PostgreSQL dropped to 549&ndash;1,245 bids/s while WhiskDB sustained 5,568 bids/s. Meanwhile, we offload networking/WebSocket framing to the Asio I/O thread and WASM Cranelift compilation to an off-actor thread pool. The honest trade-off is that write throughput is bounded by one core; scaling beyond one core requires partitioned/sharded actors.</div>
+              <div><span class="qa-label">Cite:</span> <code>include/engine.hpp</code>, <code>src/engine.cpp</code>, <code>docs/development.md</code></div>
+            </div>
+          </div>
+
+          <div class="qa-card">
+            <div class="qa-header">
+              <span class="qa-num">Q02</span>
+              <p class="qa-q">How do the Asio I/O thread, Compile Worker pool, and Engine Actor communicate without locks corrupting state?</p>
+            </div>
+            <div class="qa-body">
+              <div class="qa-meta-row"><span class="qa-label">Testing:</span> Thread-safety boundaries and message-passing discipline.</div>
+              <div class="qa-meta-row"><span class="qa-label">30s Answer:</span> Only the Engine Actor thread ever touches <code>Datastore</code>, <code>WasmRuntime</code>, or <code>SubscriptionHub</code>. The Asio <code>io_context</code> thread parses incoming TCP/WebSocket frames and posts work onto an MPSC queue drained by the Engine Actor. Heavy WASM module compilation (SHA-256 + Cranelift JIT + <code>.cwasm</code> serialization) runs off-actor on an <code>asio::thread_pool</code> and hands a prepared artifact back to the actor for atomic installation. Results and fan-out <code>TableDelta</code> frames are posted back to the Asio thread for non-blocking socket writes.</div>
+              <div><span class="qa-label">Cite:</span> <code>src/network/server.cpp</code>, <code>src/engine.cpp</code>, <code>src/wasm/module_registry.cpp</code></div>
+            </div>
+          </div>
+
+          <div class="qa-card">
+            <div class="qa-header">
+              <span class="qa-num">Q03</span>
+              <p class="qa-q">Explain your 64 KiB dual-growing page layout. Why 64 KiB, and how do you handle variable-length strings or blobs?</p>
+            </div>
+            <div class="qa-body">
+              <div class="qa-meta-row"><span class="qa-label">Testing:</span> Systems-level memory layout, cache locality, and fragmentation handling.</div>
+              <div class="qa-meta-row"><span class="qa-label">30s Answer:</span> Each table stores rows in 64 KiB <code>Page</code> buffers: fixed-width row slots grow upward from the bottom, while 64-byte variable-length granules grow downward from the top, meeting in the middle without wasting a separate heap allocation per string. Values larger than a page&rsquo;s inline threshold spill into a content-addressed <code>BlobStore</code>. 64 KiB aligns cleanly with incremental page snapshotting and fits comfortably in L2 cache while keeping page-table metadata small.</div>
+              <div><span class="qa-label">Cite:</span> <code>include/store/page.hpp</code>, <code>src/store/page.cpp</code>, <code>include/store/blob_store.hpp</code></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Category 2 -->
+        <div class="qa-category" id="qa-dur">
+          <h3>2.2 Durability &amp; Crash Recovery</h3>
+
+          <div class="qa-card">
+            <div class="qa-header">
+              <span class="qa-num">Q04</span>
+              <p class="qa-q">In <code>strict</code> mode, does the Engine Actor block waiting for <code>fdatasync()</code>? If not, how do you guarantee durability before replying?</p>
+            </div>
+            <div class="qa-body">
+              <div class="qa-meta-row"><span class="qa-label">Testing:</span> Whether <code>fdatasync</code> stalls the entire database or uses a non-blocking hold queue + group commit.</div>
+              <div class="qa-meta-row"><span class="qa-label">30s Answer:</span> The Engine Actor never blocks on disk. When a transaction commits, it produces a physical <code>TxDiff</code> tagged with a monotonically increasing <code>wait_lsn</code> and hands it to <code>WalManager</code>. In <code>strict</code> mode, the network server places that client&rsquo;s response in a non-blocking hold queue keyed by <code>wait_lsn</code>. Meanwhile, the WAL writer thread batches all pending diffs, writes them, calls <code>fdatasync()</code> once (group commit), and advances an atomic <code>durable_lsn_</code>. Only when <code>durable_lsn_ &gt;= wait_lsn</code> is the response flushed to the client.</div>
+              <div><span class="qa-label">Cite:</span> <code>src/storage/wal_manager.cpp</code>, <code>src/network/server.cpp</code>, <code>src/engine.cpp</code></div>
+            </div>
+          </div>
+
+          <div class="qa-card">
+            <div class="qa-header">
+              <span class="qa-num">Q05</span>
+              <p class="qa-q">Walk me through what happens if the server receives <code>SIGKILL</code> mid-transaction or mid-WAL write.</p>
+            </div>
+            <div class="qa-body">
+              <div class="qa-meta-row"><span class="qa-label">Testing:</span> Atomicity of WAL records, CRC32 verification, and index reconstruction on boot.</div>
+              <div class="qa-meta-row"><span class="qa-label">30s Answer:</span> Every WAL record carries a CRC32 checksum over its physical <code>TxDiff</code> payload. On restart, <code>SnapshotManager</code> loads the latest consistent 64 KiB page snapshot, and <code>WalReader</code> replays subsequent WAL segments sequentially. Any torn or partially written tail record fails CRC32 validation and is cleanly truncated/ignored, so uncommitted or half-flushed mutations never survive. Finally, all in-memory indexes (<code>UniqueDirect</code>, <code>Hash</code>, <code>BTree</code>) are rebuilt deterministically from the recovered pages&mdash;verified by our <code>test_crash_recovery_sigkill</code> suite (1.70 ms recovery for 5,000 rows + 500 WAL txs).</div>
+              <div><span class="qa-label">Cite:</span> <code>src/storage/snapshot_manager.cpp</code>, <code>src/storage/wal_reader.cpp</code>, <code>tests/test_crash_recovery_sigkill.cpp</code></div>
+            </div>
+          </div>
+
+          <div class="qa-card">
+            <div class="qa-header">
+              <span class="qa-num">Q06</span>
+              <p class="qa-q">What is the exact durability contract difference between <code>ephemeral</code>, <code>relaxed</code>, and <code>strict</code>?</p>
+            </div>
+            <div class="qa-body">
+              <div class="qa-meta-row"><span class="qa-label">Testing:</span> Precision about OS page cache vs physical media flush.</div>
+              <div class="qa-meta-row"><span class="qa-label">30s Answer:</span> <code>ephemeral</code> performs zero disk I/O&mdash;all state is lost on process exit. <code>relaxed</code> (default) appends physical <code>TxDiff</code> records to the WAL via buffered OS writes and replies immediately; it survives process crashes (<code>SIGKILL</code>) once data is in the OS page cache, but can lose the last few milliseconds on a sudden power loss. <code>strict</code> holds the client reply and subscription push until <code>fdatasync()</code> confirms the transaction&rsquo;s LSN is on persistent storage, guaranteeing zero acknowledged data loss on power failure.</div>
+              <div><span class="qa-label">Cite:</span> <code>src/storage/durability.cpp</code>, <code>src/storage/wal_manager.cpp</code>, <code>docs/user-guide.md</code></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Category 3 -->
+        <div class="qa-category" id="qa-wasm">
+          <h3>2.3 WASM Sandbox &amp; Security</h3>
+
+          <div class="qa-card">
+            <div class="qa-header">
+              <span class="qa-num">Q07</span>
+              <p class="qa-q">Since WASM runs inside the single-writer Engine Actor thread, how do you stop a buggy or malicious module from hanging the entire database in an infinite loop?</p>
+            </div>
+            <div class="qa-body">
+              <div class="qa-meta-row"><span class="qa-label">Testing:</span> Denial-of-service protection on a single-threaded event/actor loop.</div>
+              <div class="qa-meta-row"><span class="qa-label">30s Answer:</span> We use two Wasmtime mechanisms: first, a dedicated background <code>epoch_thread_</code> periodically calls <code>wasmtime_engine_increment_epoch()</code>, and each call sets a deadline via <code>wasmtime_context_set_epoch_deadline()</code> based on <code>max_exec_ms</code>, trapping runaway loops within milliseconds. Second, optional deterministic fuel metering (<code>wasmtime_context_set_fuel()</code>) caps total instructions executed per call. When a trap fires, the active <code>Datastore</code> transaction rolls back atomically so partial writes never leak.</div>
+              <div><span class="qa-label">Cite:</span> <code>src/wasm/wasm_runtime.cpp</code>, <code>tests/test_wasm_sandbox_safety.cpp</code></div>
+            </div>
+          </div>
+
+          <div class="qa-card">
+            <div class="qa-header">
+              <span class="qa-num">Q08</span>
+              <p class="qa-q">How do you prevent a WASM guest from exhausting host RAM or reading host C++ memory via out-of-bounds pointers?</p>
+            </div>
+            <div class="qa-body">
+              <div class="qa-meta-row"><span class="qa-label">Testing:</span> Memory isolation, Wasmtime linear memory bounds, and host ABI pointer validation.</div>
+              <div class="qa-meta-row"><span class="qa-label">30s Answer:</span> Wasmtime enforces hardware guard pages (64 KiB) and a configured linear memory cap per instance (2 MiB warm pooling slots by default, configurable), preventing unbounded <code>memory.grow</code> OOMs. On every host ABI call in <code>host_abi.cpp</code>, guest-supplied pointers and byte lengths are explicitly bounds-checked against the guest&rsquo;s current linear memory size before any host <code>memcpy</code> or read occurs. An out-of-bounds pointer returns an error code or traps cleanly without touching host C++ memory.</div>
+              <div><span class="qa-label">Cite:</span> <code>src/wasm/host_abi.cpp</code>, <code>src/wasm/wasm_runtime.cpp</code>, <code>tests/test_wasm_sandbox_safety.cpp</code></div>
+            </div>
+          </div>
+
+          <div class="qa-card">
+            <div class="qa-header">
+              <span class="qa-num">Q09</span>
+              <p class="qa-q">Why build a Direct Zero-SQL ABI (<code>TypedTable</code> / <code>load_all&lt;N&gt;().commit()</code>) instead of letting WASM modules send SQL strings to the host?</p>
+            </div>
+            <div class="qa-body">
+              <div class="qa-meta-row"><span class="qa-label">Testing:</span> Overhead breakdown of SQL parsing/planning vs direct binary ABI.</div>
+              <div class="qa-meta-row"><span class="qa-label">30s Answer:</span> Our <code>whisk_bench</code> numbers show the exact cost: a direct binary point lookup takes <strong>0.05 &micro;s</strong> vs <strong>1.81 &micro;s</strong> through the SQL frontend (<strong>36.2&times;</strong> slower), and an indexed range scan takes <strong>4.14 &micro;s</strong> vs <strong>45.84 &micro;s</strong> (<strong>11.1&times;</strong> slower). For a 512-ball physics tick or hot-item bid, lexing, parsing, planning, and binding SQL on every call would burn milliseconds. Instead, <code>whisk_guest.hpp</code> maps packed C++ structs directly to table columns over linear memory, and <code>load_all&lt;N&gt;().commit()</code> transfers batches in bulk.</div>
+              <div><span class="qa-label">Cite:</span> <code>include/sdk/whisk_guest.hpp</code>, <code>src/wasm/host_abi.cpp</code>, <code>app/whisk_bench.cpp</code></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Category 4 -->
+        <div class="qa-category" id="qa-bench">
+          <h3>2.4 Benchmark Fairness &amp; Methodology</h3>
+
+          <div class="qa-card">
+            <div class="qa-header">
+              <span class="qa-num">Q10</span>
+              <p class="qa-q">Wait &mdash; you tested SpacetimeDB with JSON WebSockets (<code>v1.json.spacetimedb</code>) while WhiskDB used binary WBIN. Isn&rsquo;t that unfair?</p>
+            </div>
+            <div class="qa-body">
+              <div class="qa-meta-row"><span class="qa-label">Testing:</span> Scientific honesty and whether you recognize protocol confounding variables.</div>
+              <div class="qa-meta-row"><span class="qa-label">30s Answer:</span> Yes, that is a real caveat we explicitly disclose. We used SpacetimeDB&rsquo;s JSON WebSocket subprotocol because it was the simplest interoperable Node 22 harness target, whereas WhiskDB used binary WBIN. SpacetimeDB also supports BSATN binary encoding, which would likely improve its throughput on large payloads like <code>N=512</code> balls. We still know the architectural gap isn&rsquo;t <em>just</em> JSON, because on low-concurrency auctions (<code>B=1..16</code>) SpacetimeDB actually beat WhiskDB <code>strict</code> even with JSON, and on <code>N=512</code> balls WhiskDB&rsquo;s <code>2.01 ms</code> vs <code>4.10 ms</code> reflects both binary framing and zero-SQL bulk commit.</div>
+              <div><span class="qa-label">Cite:</span> <code>gcp-bench/results/summary.json</code></div>
+            </div>
+          </div>
+
+          <div class="qa-card">
+            <div class="qa-header">
+              <span class="qa-num">Q11</span>
+              <p class="qa-q">Why did <code>pgsql_2tier</code> beat <code>pgsql_plpgsql</code> on Balls Physics at N&ge;128, even though 2-tier has an extra network hop?</p>
+            </div>
+            <div class="qa-body">
+              <div class="qa-meta-row"><span class="qa-label">Testing:</span> Understanding JIT vs interpreted stored procedures.</div>
+              <div class="qa-meta-row"><span class="qa-label">30s Answer:</span> At <code>N=512</code>, the physics tick has 130,816 pairwise collision checks (<em>N(N&minus;1)/2</em>). PL/pgSQL is an interpreted language inside PostgreSQL, so executing nested floating-point loops in PL/pgSQL took <strong>61.10 ms</strong>. In <code>pgsql_2tier</code>, Node.js (V8 JIT) compiled that loop to native x86-64 machine code, dropping the tick to <strong>10.68 ms</strong> despite the network round-trip. WhiskDB gets the best of both worlds: Cranelift JIT native execution <em>inside</em> the database process with zero network round-trip, achieving <strong>2.01 ms</strong> (<code>relaxed</code>) and <strong>2.70 ms</strong> (<code>strict</code>).</div>
+              <div><span class="qa-label">Cite:</span> <code>gcp-bench/results/summary.json</code>, <code>gcp-bench/pgsql/</code></div>
+            </div>
+          </div>
+
+          <div class="qa-card">
+            <div class="qa-header">
+              <span class="qa-num">Q12</span>
+              <p class="qa-q">Why did WhiskDB <code>relaxed</code> (1,267 bids/s) and <code>strict</code> (1,279 bids/s) flatten to the exact same speed at <code>S=100</code> subscribers?</p>
+            </div>
+            <div class="qa-body">
+              <div class="qa-meta-row"><span class="qa-label">Testing:</span> Bottleneck analysis (disk vs network/fan-out serialization).</div>
+              <div class="qa-meta-row"><span class="qa-label">30s Answer:</span> At 100 subscribers, every single bid generates 100 WebSocket push events. Both <code>relaxed</code> and <code>strict</code> hit ~<strong>127,000 fan-out events/sec</strong> (126.6k and 127.8k) and SpacetimeDB hit 115.4k. At that rate, the single Asio I/O thread and the single-process Node 22 benchmark client parsing 127k WebSocket frames/sec became the bottleneck, completely masking the <code>fdatasync</code> cost of <code>strict</code> mode.</div>
+              <div><span class="qa-label">Cite:</span> <code>gcp-bench/results/summary.json</code> (<code>*_S100.json</code>)</div>
+            </div>
+          </div>
+
+          <div class="qa-card">
+            <div class="qa-header">
+              <span class="qa-num">Q13</span>
+              <p class="qa-q">Why did you run the benchmarks on GCP <code>n2-standard-4</code> with <code>pd-ssd</code> instead of your laptop? What was the network RTT?</p>
+            </div>
+            <div class="qa-body">
+              <div class="qa-meta-row"><span class="qa-label">Testing:</span> Experimental rigor, isolating client vs server CPU, and real storage latency.</div>
+              <div class="qa-meta-row"><span class="qa-label">30s Answer:</span> Loopback benchmarks on a laptop conflate client and server CPU contention and hit an idealized kernel loopback rather than real NIC/VPC framing. We deployed separate server and client <code>n2-standard-4</code> VMs in <code>us-central1-a</code> (4 vCPU Xeon @ 2.80 GHz, 16 GB RAM, 40 GB <code>pd-ssd</code>, zero swap) with a measured VPC RTT of <strong>0.447 ms</strong> avg (min 0.235 ms, max 1.181 ms). This gives realistic <code>fdatasync</code> latencies on cloud SSD and clean CPU isolation between the load generator and database.</div>
+              <div><span class="qa-label">Cite:</span> <code>gcp-bench/results/summary.json</code> (lines 1&ndash;26)</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Category 5 -->
+        <div class="qa-category" id="qa-prod">
+          <h3>2.5 Production Readiness &amp; Future Work</h3>
+
+          <div class="qa-card">
+            <div class="qa-header">
+              <span class="qa-num">Q14</span>
+              <p class="qa-q">What is missing before WhiskDB can be deployed in a production multi-node environment?</p>
+            </div>
+            <div class="qa-body">
+              <div class="qa-meta-row"><span class="qa-label">Testing:</span> Realistic engineering maturity and knowing the gap between a v0.2.0 thesis prototype and production HA.</div>
+              <div class="qa-meta-row"><span class="qa-label">30s Answer:</span> Four main things: (1) <strong>Consensus &amp; Replication</strong>&mdash;our WAL is local-only; we need Raft or async WAL streaming to standby replicas for high availability. (2) <strong>Multi-shard actors</strong>&mdash;partitioning tables across multiple Engine Actors to scale writes across cores. (3) <strong>Authentication &amp; TLS</strong>&mdash;currently plain TCP/<code>ws://</code> without TLS termination or per-module RBAC. (4) <strong>Backpressure/eviction</strong>&mdash;spilling cold pages to disk when working sets exceed RAM.</div>
+              <div><span class="qa-label">Cite:</span> <code>docs/development.md</code>, <code>docs/user-guide.md</code></div>
+            </div>
+          </div>
+
+          <div class="qa-card">
+            <div class="qa-header">
+              <span class="qa-num">Q15</span>
+              <p class="qa-q">Why did you replace SQLite with your own isolated SQL frontend in <code>src/sql/</code>? Isn&rsquo;t writing a SQL engine risky?</p>
+            </div>
+            <div class="qa-body">
+              <div class="qa-meta-row"><span class="qa-label">Testing:</span> Architectural motivation for eliminating SQLite and scoping the custom SQL layer safely.</div>
+              <div class="qa-meta-row"><span class="qa-label">30s Answer:</span> Keeping SQLite meant maintaining a second storage engine, virtual table glue, and SQLite&rsquo;s own locking/authorizer quirks. In v0.2.0 we removed SQLite completely and built a lean, zero-dependency lexer, Pratt parser, index-aware planner, and executor directly on top of <code>Datastore</code>. We kept it strictly scoped to single-table DDL/DML/DQL (no JOINs/subqueries) so it stays small, auditable, and even optional at compile time via <code>-DWHISKDB_DISABLE_SQL</code>.</div>
+              <div><span class="qa-label">Cite:</span> <code>src/sql/sql_frontend.cpp</code>, <code>src/sql/planner.cpp</code>, <code>docs/sql-reference.md</code></div>
+            </div>
+          </div>
+
+          <div class="qa-card">
+            <div class="qa-header">
+              <span class="qa-num">Q16</span>
+              <p class="qa-q">If Cranelift WASM is ~2.7&times; slower than native C++ on pure math loops, why not use native C++ plugins (<code>.so</code> / <code>dlopen</code>)?</p>
+            </div>
+            <div class="qa-body">
+              <div class="qa-meta-row"><span class="qa-label">Testing:</span> Safety vs raw speed trade-off.</div>
+              <div class="qa-meta-row"><span class="qa-label">30s Answer:</span> A native <code>.so</code> loaded via <code>dlopen</code> shares the host address space: a single null-pointer dereference, buffer overflow, or infinite loop crashes or corrupts the entire database, and it ties modules to Linux x86-64 ABI. Wasmtime gives us hardware-enforced memory isolation, epoch/fuel interruption, and portable compilation for a ~2.7&times; compute cost on tight FP loops (199 &micro;s vs 74 &micro;s for 256-ball physics), which is still <strong>4&ndash;30&times; faster</strong> than cross-network or interpreted DB architectures.</div>
+              <div><span class="qa-label">Cite:</span> <code>src/wasm/wasm_runtime.cpp</code>, <code>tests/test_wasm_sandbox_safety.cpp</code></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ========================================================= -->
+      <!-- SECTION 3: 4-DAY STUDY PLAN -->
+      <!-- ========================================================= -->
+      <section id="study-plan">
+        <h2>3. 4-Day Study Plan</h2>
+        <p>
+          Check off each item as you review the code and rehearse. Progress is saved automatically in your browser&rsquo;s <code>localStorage</code>.
+        </p>
+
+        <!-- Day 1 -->
+        <div class="day-card" id="day-1">
+          <div class="day-header">
+            <h3 class="day-title">Day 1 &mdash; Storage Engine, Indexes &amp; Durability</h3>
+            <span class="day-focus">Goal: Explain every byte on a 64 KiB page and every step of <code>SIGKILL</code> recovery</span>
+          </div>
+          <ul class="checklist">
+            <li>
+              <input type="checkbox" id="d1-1" data-study-id="d1-1" />
+              <label for="d1-1">Read <code>include/store/flat_hash_map.hpp</code> and <code>include/store/btree.hpp</code>: understand open-addressing hash probing vs B-Tree leaf layout and how <code>TypedIndex</code> selects <code>UniqueDirect</code>, <code>UniqueHash</code>, <code>Hash</code>, <code>UniqueBTree</code>, or <code>BTree</code>.</label>
+            </li>
+            <li>
+              <input type="checkbox" id="d1-2" data-study-id="d1-2" />
+              <label for="d1-2">Trace <code>src/store/datastore.cpp</code>: follow <code>InsertRow</code>, <code>UpdateRow</code>, <code>DeleteRow</code>, and how <code>TxDiff</code> captures physical page deltas + atomic rollback on abort.</label>
+            </li>
+            <li>
+              <input type="checkbox" id="d1-3" data-study-id="d1-3" />
+              <label for="d1-3">Study <code>src/storage/wal_manager.cpp</code>: trace the background writer thread, <code>durable_lsn_</code> atomic release/acquire, group commit batching, and <code>fdatasync()</code> in <code>strict</code> mode.</label>
+            </li>
+            <li>
+              <input type="checkbox" id="d1-4" data-study-id="d1-4" />
+              <label for="d1-4">Study <code>src/storage/snapshot_manager.cpp</code>: see how incremental 64 KiB dirty pages are checkpointed and how WAL segments are truncated afterward.</label>
+            </li>
+            <li>
+              <input type="checkbox" id="d1-5" data-study-id="d1-5" />
+              <label for="d1-5">Read <code>tests/test_crash_recovery_sigkill.cpp</code>: memorize what it proves (real <code>SIGKILL</code> mid-flight, CRC32 torn-tail handling, full index rebuild in ~1.7 ms).</label>
+            </li>
+          </ul>
+        </div>
+
+        <!-- Day 2 -->
+        <div class="day-card" id="day-2">
+          <div class="day-header">
+            <h3 class="day-title">Day 2 &mdash; WASM Direct ABI, Sandbox Safety &amp; Guest SDK v2.1</h3>
+            <span class="day-focus">Goal: Defend zero-SQL ABI speed and sandbox safety guarantees</span>
+          </div>
+          <ul class="checklist">
+            <li>
+              <input type="checkbox" id="d2-1" data-study-id="d2-1" />
+              <label for="d2-1">Read <code>src/wasm/host_abi.cpp</code>: trace how host functions validate guest linear-memory pointers/lengths before touching <code>Datastore</code>.</label>
+            </li>
+            <li>
+              <input type="checkbox" id="d2-2" data-study-id="d2-2" />
+              <label for="d2-2">Read <code>src/wasm/module_registry.cpp</code>: follow off-actor compilation (SHA-256 + Cranelift JIT + <code>.cwasm</code> disk cache) and warm instance pooling.</label>
+            </li>
+            <li>
+              <input type="checkbox" id="d2-3" data-study-id="d2-3" />
+              <label for="d2-3">Review <code>include/sdk/whisk_guest.hpp</code>: understand <code>WHISK_TABLE</code>, packed <code>TypedTable</code>, <code>load_all&lt;N&gt;().commit()</code>, and <code>WHISK_FUNC</code>.</label>
+            </li>
+            <li>
+              <input type="checkbox" id="d2-4" data-study-id="d2-4" />
+              <label for="d2-4">Walk through <code>examples/balls_physics_whisk.cpp</code> and <code>examples/auction_whisk.cpp</code>: be ready to show the exact C++23 guest code on a slide or in an editor.</label>
+            </li>
+            <li>
+              <input type="checkbox" id="d2-5" data-study-id="d2-5" />
+              <label for="d2-5">Read <code>tests/test_wasm_sandbox_safety.cpp</code>: verify the exact test cases for infinite loops (epoch/fuel), OOM memory caps, OOB pointer traps, and transaction rollback.</label>
+            </li>
+          </ul>
+        </div>
+
+        <!-- Day 3 -->
+        <div class="day-card" id="day-3">
+          <div class="day-header">
+            <h3 class="day-title">Day 3 &mdash; Wire Protocol v2, SubscriptionHub, Isolated SQL &amp; GCP Benchmarks</h3>
+            <span class="day-focus">Goal: Master the end-to-end request path and all honest benchmark numbers</span>
+          </div>
+          <ul class="checklist">
+            <li>
+              <input type="checkbox" id="d3-1" data-study-id="d3-1" />
+              <label for="d3-1">Trace <code>src/engine.cpp</code>: follow <code>CallWhisk</code>, SQL execution, and how <code>out.wait_lsn</code> coordinates with <code>Server</code>&rsquo;s non-blocking <code>strict</code> hold queue.</label>
+            </li>
+            <li>
+              <input type="checkbox" id="d3-2" data-study-id="d3-2" />
+              <label for="d3-2">Read <code>src/subscription_hub.cpp</code> and <code>src/network/ws_codec.cpp</code>: understand single-port TCP vs RFC 6455 WebSocket auto-detection (<code>"GET "</code> prefix) and gapless <code>TableSnapshot</code> + <code>TableDelta</code> fan-out.</label>
+            </li>
+            <li>
+              <input type="checkbox" id="d3-3" data-study-id="d3-3" />
+              <label for="d3-3">Skim <code>src/sql/sql_frontend.cpp</code>: know the pipeline (lexer &rarr; Pratt parser &rarr; index-aware planner &rarr; executor) and why SQLite3 was removed.</label>
+            </li>
+            <li>
+              <input type="checkbox" id="d3-4" data-study-id="d3-4" />
+              <label for="d3-4">Review <code>gcp-bench/results/summary.json</code> and Section 1 of this guide: memorize the 4 key wins, the 3 honest competitor wins, and the 6 caveats.</label>
+            </li>
+            <li>
+              <input type="checkbox" id="d3-5" data-study-id="d3-5" />
+              <label for="d3-5">Practice all 16 Q&amp;A answers out loud with a timer (aim for &le;30 seconds per initial answer, leaving room for follow-up discussion).</label>
+            </li>
+          </ul>
+        </div>
+
+        <!-- Day 4 -->
+        <div class="day-card" id="day-4">
+          <div class="day-header">
+            <h3 class="day-title">Day 4 &mdash; Live Demo Rehearsal, Timing &amp; Emergency Fallbacks</h3>
+            <span class="day-focus">Goal: Zero-surprise live demo + crisp 15-minute presentation pacing</span>
+          </div>
+          <ul class="checklist">
+            <li>
+              <input type="checkbox" id="d4-1" data-study-id="d4-1" />
+              <label for="d4-1">Run the exact server + module publish + browser demo sequence twice end-to-end (commands below) and verify both <code>demos/balls-live.html</code> and <code>demos/auction-dashboard.html</code> connect to <code>ws://localhost:8080</code>.</label>
+            </li>
+            <li>
+              <input type="checkbox" id="d4-2" data-study-id="d4-2" />
+              <label for="d4-2">Rehearse the full 15-minute presentation with the timing breakdown below.</label>
+            </li>
+            <li>
+              <input type="checkbox" id="d4-3" data-study-id="d4-3" />
+              <label for="d4-3">Prepare the offline fallback (pre-recorded 60s screencast + printed/local <code>docs/defense-study-guide.html</code>) in case of projector/OS hiccups.</label>
+            </li>
+          </ul>
+
+          <h4>Exact Live Demo Commands</h4>
+<pre><code># Terminal 1: Start WhiskDB v0.2.0 (clean data dir, relaxed mode)
+rm -rf /tmp/whisk-demo &amp;&amp; mkdir -p /tmp/whisk-demo
+./build/release/whiskdb --host 127.0.0.1 --port 8080 --data-dir /tmp/whisk-demo --durability relaxed
+
+# Terminal 2: Verify health, publish pre-built WASM modules, inspect tables
+./build/release/whisk ping
+./build/release/whisk publish balls_physics examples/balls_physics_whisk.wasm
+./build/release/whisk publish auction examples/auction_whisk.wasm
+./build/release/whisk tables
+
+# Terminal 2 (optional): Verify isolated SQL &amp; quick microbenchmarks
+./build/release/whisk sql "SHOW TABLES;"
+./build/release/whisk_bench --quick
+
+# Browser: Open the two zero-build WebSocket demos (connects to ws://localhost:8080)
+xdg-open demos/balls-live.html
+xdg-open demos/auction-dashboard.html</code></pre>
+
+          <h4>15-Minute Defense Slide Timing Breakdown</h4>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Time</th>
+                  <th>Segment</th>
+                  <th>Key Message</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td class="num">0:00 &ndash; 2:00</td>
+                  <td>Problem &amp; Motivation</td>
+                  <td>2-tier serialization + network RTT kills reactive workloads (60 Hz physics, hot-key contention).</td>
+                </tr>
+                <tr>
+                  <td class="num">2:00 &ndash; 5:30</td>
+                  <td>Architecture</td>
+                  <td>Single-writer Engine Actor, 64 KiB dual-growing pages, Direct Zero-SQL WASM ABI, <code>strict</code> group commit, isolated SQL.</td>
+                </tr>
+                <tr>
+                  <td class="num">5:30 &ndash; 8:00</td>
+                  <td>Live Demo</td>
+                  <td><code>balls-live.html</code> (60+ Hz WBIN <code>TableDelta</code>) + <code>auction-dashboard.html</code> (hot-key bids).</td>
+                </tr>
+                <tr>
+                  <td class="num">8:00 &ndash; 12:30</td>
+                  <td>GCP Evaluation &amp; Caveats</td>
+                  <td>83 GCP runs: show wins (N=512 balls, I=1 hot auction, B=64, 22.6 MB RSS) <em>and</em> honest losses/caveats (low-B <code>strict</code> vs SpacetimeDB, JSON vs WBIN, S=100 saturation).</td>
+                </tr>
+                <tr>
+                  <td class="num">12:30 &ndash; 15:00</td>
+                  <td>Verification &amp; Future Work</td>
+                  <td>11/11 Release + ASAN/UBSAN/LSAN, <code>SIGKILL</code> recovery, Raft replication &amp; BSATN roadmap.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="callout callout-navy">
+            <div class="callout-title">Emergency Fallback Plan</div>
+            <p style="margin-bottom:0;">
+              If <code>whiskdb</code> fails to bind port 8080 during the live demo (e.g., stale process): run <code>pkill -f whiskdb</code> or switch to <code>--port 8081</code> and append <code>?url=ws://localhost:8081</code> to both demo HTML URLs. If the live demo machine freezes, switch immediately to a pre-recorded 60-second MP4 of <code>balls-live.html</code> + <code>auction-dashboard.html</code> so you stay within your 15-minute slot.
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <!-- ========================================================= -->
+      <!-- SECTION 4: ONE-PAGE DEFENSE CHEAT SHEET -->
+      <!-- ========================================================= -->
+      <section id="cheat-sheet">
+        <h2>4. One-Page Defense Cheat Sheet</h2>
+        <p>Compact reference of all verified GCP numbers, local microbenchmarks, and engineering verification stats.</p>
+
+        <div class="cheat-grid">
+          <div class="stat-box">
+            <div class="stat-val">11 / 11</div>
+            <div class="stat-lbl">Test suites passing (Release &amp; Debug ASAN/UBSAN/LSAN, 0 warnings)</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-val">83 / 83</div>
+            <div class="stat-lbl">GCP benchmark runs completed with <strong>0 errors</strong></div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-val">22.6 MB</div>
+            <div class="stat-lbl">WhiskDB idle RSS (2.3 MB binary) vs 121.7 MB SpacetimeDB</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-val">0.447 ms</div>
+            <div class="stat-lbl">GCP <code>us-central1-a</code> VPC RTT avg (<code>n2-standard-4</code>, <code>pd-ssd</code>)</div>
+          </div>
+        </div>
+
+        <h3>4.1 GCP Balls Physics (<code>S=10</code> subscribers, mean tick ms / max Hz)</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Engine &amp; Mode</th>
+                <th class="num">N = 64</th>
+                <th class="num">N = 128</th>
+                <th class="num">N = 256</th>
+                <th class="num">N = 512</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr class="highlight-row">
+                <td>WhiskDB <code>relaxed</code></td>
+                <td class="num">0.90 ms / 1,115 Hz</td>
+                <td class="num">1.02 ms / 981 Hz</td>
+                <td class="num">1.36 ms / 738 Hz</td>
+                <td class="num">2.01 ms / 498 Hz</td>
+              </tr>
+              <tr>
+                <td>WhiskDB <code>ephemeral</code></td>
+                <td class="num">0.83 ms / 1,207 Hz</td>
+                <td class="num">0.97 ms / 1,026 Hz</td>
+                <td class="num">1.23 ms / 810 Hz</td>
+                <td class="num">2.10 ms / 475 Hz</td>
+              </tr>
+              <tr>
+                <td>WhiskDB <code>strict</code></td>
+                <td class="num">1.96 ms / 510 Hz</td>
+                <td class="num">1.81 ms / 554 Hz</td>
+                <td class="num">2.18 ms / 460 Hz</td>
+                <td class="num">2.70 ms / 370 Hz</td>
+              </tr>
+              <tr>
+                <td>SpacetimeDB <code>durable</code></td>
+                <td class="num">1.30 ms / 771 Hz</td>
+                <td class="num">1.82 ms / 548 Hz</td>
+                <td class="num">2.44 ms / 409 Hz</td>
+                <td class="num">4.10 ms / 244 Hz</td>
+              </tr>
+              <tr>
+                <td>SpacetimeDB <code>inmemory</code></td>
+                <td class="num">1.21 ms / 827 Hz</td>
+                <td class="num">1.74 ms / 576 Hz</td>
+                <td class="num">2.41 ms / 414 Hz</td>
+                <td class="num">4.23 ms / 237 Hz</td>
+              </tr>
+              <tr>
+                <td>PostgreSQL 2-tier <code>sync_on</code></td>
+                <td class="num">3.59 ms / 279 Hz</td>
+                <td class="num">4.80 ms / 208 Hz</td>
+                <td class="num">5.95 ms / 168 Hz</td>
+                <td class="num">10.68 ms / 94 Hz</td>
+              </tr>
+              <tr>
+                <td>PostgreSQL PL/pgSQL <code>sync_on</code></td>
+                <td class="num">2.48 ms / 403 Hz</td>
+                <td class="num">5.72 ms / 175 Hz</td>
+                <td class="num">17.32 ms / 58 Hz (Fail)</td>
+                <td class="num">61.10 ms / 16 Hz (Fail)</td>
+              </tr>
+              <tr>
+                <td>PostgreSQL PL/pgSQL <code>sync_off</code></td>
+                <td class="num">1.93 ms / 519 Hz</td>
+                <td class="num">5.24 ms / 191 Hz</td>
+                <td class="num">16.63 ms / 60 Hz (Fail)</td>
+                <td class="num">60.19 ms / 17 Hz (Fail)</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3>4.2 GCP Auction Throughput (<code>bids/s</code>)</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Workload</th>
+                <th class="num">WhiskDB <code>relaxed</code></th>
+                <th class="num">WhiskDB <code>strict</code></th>
+                <th class="num">SpacetimeDB <code>durable</code></th>
+                <th class="num">PG PL/pgSQL <code>sync_on</code></th>
+                <th class="num">Note</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr class="highlight-row">
+                <td>Hot Item (<code>I=1, B=32, S=20</code>)</td>
+                <td class="num">5,865</td>
+                <td class="num">5,568</td>
+                <td class="num">5,304</td>
+                <td class="num">1,245 (2-tier: 549)</td>
+                <td><span class="badge badge-win">Whisk Wins</span> 4.5&times; / 10.1&times; PG</td>
+              </tr>
+              <tr>
+                <td>Uniform <code>B=1, S=20</code></td>
+                <td class="num">1,892</td>
+                <td class="num">645</td>
+                <td class="num">876</td>
+                <td class="num">1,002</td>
+                <td><span class="badge badge-loss">Strict Loss</span> fdatasync @ B=1</td>
+              </tr>
+              <tr>
+                <td>Uniform <code>B=8, S=20</code></td>
+                <td class="num">4,844</td>
+                <td class="num">2,862</td>
+                <td class="num">3,569</td>
+                <td class="num">2,116</td>
+                <td><span class="badge badge-loss">Strict Loss</span> STDB WAL faster</td>
+              </tr>
+              <tr>
+                <td>Uniform <code>B=32, S=20</code></td>
+                <td class="num">5,893</td>
+                <td class="num">5,336</td>
+                <td class="num">5,432</td>
+                <td class="num">1,951</td>
+                <td><span class="badge badge-tie">Near Tie</span> STDB +1.8% vs strict</td>
+              </tr>
+              <tr class="highlight-row">
+                <td>Uniform <code>B=64, S=20</code></td>
+                <td class="num">6,202</td>
+                <td class="num">6,258</td>
+                <td class="num">5,375</td>
+                <td class="num">1,862</td>
+                <td><span class="badge badge-win">Whisk Wins</span> Group commit</td>
+              </tr>
+              <tr>
+                <td>Fan-out <code>B=16, S=1</code></td>
+                <td class="num">23,047</td>
+                <td class="num">7,240</td>
+                <td class="num">8,714</td>
+                <td class="num">2,225</td>
+                <td><span class="badge badge-loss">Strict Loss</span> Relaxed 23k peak</td>
+              </tr>
+              <tr>
+                <td>Fan-out <code>B=16, S=10</code></td>
+                <td class="num">8,895</td>
+                <td class="num">6,016</td>
+                <td class="num">6,914</td>
+                <td class="num">2,001 (off: 6,728)</td>
+                <td><span class="badge badge-loss">Strict Loss</span> Relaxed &gt; PG off</td>
+              </tr>
+              <tr>
+                <td>Fan-out <code>B=16, S=50</code></td>
+                <td class="num">2,476</td>
+                <td class="num">2,331</td>
+                <td class="num">2,237</td>
+                <td class="num">1,430</td>
+                <td><span class="badge badge-win">Whisk Wins</span> ~124k events/s</td>
+              </tr>
+              <tr>
+                <td>Fan-out <code>B=16, S=100</code></td>
+                <td class="num">1,267</td>
+                <td class="num">1,279</td>
+                <td class="num">1,155</td>
+                <td class="num">865</td>
+                <td><span class="badge badge-tie">Client Cap</span> ~127k events/s</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3>4.3 Local Microbenchmarks (<code>whisk_bench --quick</code>)</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Metric</th>
+                <th class="num">Observed Result</th>
+                <th>Takeaway for Defense</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>UniqueDirect</code> lookup (2,048 rows)</td>
+                <td class="num">0.05 &micro;s</td>
+                <td>36.2&times; faster than SQL point lookup (1.81 &micro;s).</td>
+              </tr>
+              <tr>
+                <td><code>physics_tick_256</code> (WASM vs Native C++)</td>
+                <td class="num">199.48 &micro;s vs 74.32 &micro;s</td>
+                <td>Cranelift WASM is ~2.68&times; slower than native C++, but sandboxed.</td>
+              </tr>
+              <tr>
+                <td>Live TCP 1-RTT <code>WhiskCall</code> vs 4-RTT CRUD</td>
+                <td class="num">70.62 &micro;s vs 284.10 &micro;s</td>
+                <td>4.0&times; latency win on localhost just from co-location.</td>
+              </tr>
+              <tr>
+                <td><code>cached_cwasm_reload</code> / <code>durable_recovery_boot</code></td>
+                <td class="num">280.45 &micro;s / 1.70 ms</td>
+                <td>Sub-millisecond module reload; 5k-row + 500-tx recovery in 1.7 ms.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script>
+    (function () {
+      var STORAGE_KEY = "whiskdb_defense_study_v020";
+      var checkboxes = Array.prototype.slice.call(
+        document.querySelectorAll('input[type="checkbox"][data-study-id]')
+      );
+      var progressText = document.getElementById("progressText");
+      var progressFill = document.getElementById("progressFill");
+      var resetBtn = document.getElementById("resetProgressBtn");
+
+      function loadState() {
+        try {
+          var raw = window.localStorage.getItem(STORAGE_KEY);
+          return raw ? JSON.parse(raw) : {};
+        } catch (e) {
+          return {};
+        }
+      }
+
+      function saveState(state) {
+        try {
+          window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+        } catch (e) {
+          // Ignore storage quota or private-mode errors
+        }
+      }
+
+      function updateUI() {
+        var total = checkboxes.length;
+        var done = 0;
+        for (var i = 0; i < total; i++) {
+          var cb = checkboxes[i];
+          var li = cb.closest("li");
+          if (cb.checked) {
+            done++;
+            if (li) li.classList.add("checked");
+          } else {
+            if (li) li.classList.remove("checked");
+          }
+        }
+        var pct = total > 0 ? Math.round((done / total) * 100) : 0;
+        if (progressText) {
+          progressText.textContent = done + " / " + total + " study items completed";
+        }
+        if (progressFill) {
+          progressFill.style.width = pct + "%";
+        }
+      }
+
+      var state = loadState();
+      for (var i = 0; i < checkboxes.length; i++) {
+        var cb = checkboxes[i];
+        var id = cb.getAttribute("data-study-id");
+        cb.checked = Boolean(state[id]);
+        cb.addEventListener("change", function (ev) {
+          var target = ev.target;
+          var key = target.getAttribute("data-study-id");
+          state[key] = target.checked;
+          saveState(state);
+          updateUI();
+        });
+      }
+
+      if (resetBtn) {
+        resetBtn.addEventListener("click", function () {
+          state = {};
+          saveState(state);
+          for (var j = 0; j < checkboxes.length; j++) {
+            checkboxes[j].checked = false;
+          }
+          updateUI();
+        });
+      }
+
+      updateUI();
+    })();
+  </script>
+</body>
+</html>

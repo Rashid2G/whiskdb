@@ -1,0 +1,30 @@
+{
+  "engine": "whiskdb",
+  "scenario": "auction",
+  "durability": "strict",
+  "params": {
+    "items": 1,
+    "subscribers": 20,
+    "bidders": 32,
+    "duration": 10,
+    "warmup": 2,
+    "skew": "hot"
+  },
+  "throughput_bids_per_sec": 5567.61,
+  "total_bids": 55681,
+  "errors": 0,
+  "bid_latency_ms": {
+    "mean": 5.7462,
+    "p50": 5.962,
+    "p95": 7.494,
+    "p99": 9.2428
+  },
+  "fanout_push_latency_ms": {
+    "mean": 4.1917,
+    "p50": 4.194,
+    "p95": 6.039,
+    "p99": 6.99
+  },
+  "fanout_events_received": 1113137,
+  "fanout_events_per_sec": 111303.81
+}

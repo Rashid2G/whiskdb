@@ -1,0 +1,28 @@
+{
+  "engine": "spacetimedb",
+  "scenario": "balls",
+  "durability": "inmemory",
+  "params": {
+    "balls": 64,
+    "subscribers": 10,
+    "ticks": 120,
+    "warmup": 10
+  },
+  "tick_latency_ms": {
+    "mean": 1.2088,
+    "p50": 1.2543,
+    "p95": 1.5424,
+    "p99": 1.7834,
+    "min": 0.7321,
+    "max": 2.0487
+  },
+  "max_hz": 827.27,
+  "meets_60hz": true,
+  "fanout_delivery_ms": {
+    "mean": 1.3729,
+    "p50": 1.3341,
+    "p95": 1.975,
+    "p99": 2.2373
+  },
+  "subscriber_events_received": 1200
+}

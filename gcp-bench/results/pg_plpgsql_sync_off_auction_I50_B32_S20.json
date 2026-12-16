@@ -1,0 +1,30 @@
+{
+  "engine": "pgsql_plpgsql",
+  "scenario": "auction",
+  "durability": "sync_off",
+  "params": {
+    "items": 50,
+    "subscribers": 20,
+    "bidders": 32,
+    "duration": 10,
+    "warmup": 2,
+    "skew": "uniform"
+  },
+  "throughput_bids_per_sec": 4458.48,
+  "total_bids": 44585,
+  "errors": 0,
+  "bid_latency_ms": {
+    "mean": 7.1766,
+    "p50": 7.1597,
+    "p95": 8.8277,
+    "p99": 10.0385
+  },
+  "fanout_push_latency_ms": {
+    "mean": 7.0783,
+    "p50": 7.094,
+    "p95": 8.648,
+    "p99": 9.72
+  },
+  "fanout_events_received": 891061,
+  "fanout_events_per_sec": 89105.72
+}

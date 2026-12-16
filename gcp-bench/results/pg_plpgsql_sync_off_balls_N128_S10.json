@@ -1,0 +1,28 @@
+{
+  "engine": "pgsql_plpgsql",
+  "scenario": "balls",
+  "durability": "sync_off",
+  "params": {
+    "balls": 128,
+    "subscribers": 10,
+    "ticks": 120,
+    "warmup": 10
+  },
+  "tick_latency_ms": {
+    "mean": 5.2431,
+    "p50": 5.213,
+    "p95": 5.6113,
+    "p99": 5.8869,
+    "min": 4.9112,
+    "max": 6.1863
+  },
+  "max_hz": 190.73,
+  "meets_60hz": true,
+  "fanout_delivery_ms": {
+    "mean": 5.189,
+    "p50": 5.1531,
+    "p95": 5.5869,
+    "p99": 5.9838
+  },
+  "subscriber_events_received": 1200
+}

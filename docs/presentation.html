@@ -1,0 +1,1573 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>WhiskDB v0.2.0 — Graduation Project Defense</title>
+<style>
+  :root {
+    --bg-viewport: #f1f5f9;
+    --bg-slide: #ffffff;
+    --navy: #1e3a5f;
+    --navy-light: #e8eef5;
+    --steel: #3b82f6;
+    --teal: #0d9488;
+    --amber: #b45309;
+    --slate: #64748b;
+    --text-main: #1e293b;
+    --text-muted: #475569;
+    --border: #cbd5e1;
+    --border-light: #e2e8f0;
+    --surface: #f8fafc;
+    --font-serif: Georgia, "Times New Roman", "Liberation Serif", serif;
+    --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Liberation Sans", sans-serif;
+    --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  html, body {
+    height: 100%;
+    background: var(--bg-viewport);
+    color: var(--text-main);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  body {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+  }
+
+  /* Deck Container */
+  .deck-stage {
+    width: 100vw;
+    height: calc(100vh - 52px);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px 24px;
+  }
+
+  .slide {
+    display: none;
+    width: 100%;
+    max-width: 1220px;
+    height: 100%;
+    max-height: 700px;
+    background: var(--bg-slide);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    box-shadow: 0 4px 20px rgba(15, 23, 42, 0.06);
+    padding: 36px 46px 30px 46px;
+    flex-direction: column;
+    justify-content: space-between;
+    overflow: hidden;
+    position: relative;
+  }
+
+  .slide.active {
+    display: flex;
+  }
+
+  /* Slide Header */
+  .slide-header {
+    border-bottom: 2px solid var(--navy);
+    padding-bottom: 10px;
+    margin-bottom: 16px;
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    flex-shrink: 0;
+  }
+
+  .slide-title {
+    font-family: var(--font-serif);
+    font-size: 1.65rem;
+    font-weight: 700;
+    color: var(--navy);
+    letter-spacing: -0.01em;
+    line-height: 1.2;
+  }
+
+  .slide-tag {
+    font-family: var(--font-mono);
+    font-size: 0.75rem;
+    color: var(--slate);
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    white-space: nowrap;
+    margin-left: 16px;
+  }
+
+  .slide-body {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    min-height: 0;
+  }
+
+  .slide-footer {
+    margin-top: 12px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border-light);
+    display: flex;
+    justify-content: space-between;
+    font-size: 0.74rem;
+    color: var(--slate);
+    flex-shrink: 0;
+  }
+
+  /* Typography & Layout Helpers */
+  h3 {
+    font-family: var(--font-serif);
+    font-size: 1.05rem;
+    color: var(--navy);
+    margin-bottom: 8px;
+  }
+
+  p, li {
+    font-size: 0.92rem;
+    line-height: 1.48;
+    color: var(--text-main);
+  }
+
+  ul {
+    padding-left: 18px;
+  }
+
+  li {
+    margin-bottom: 6px;
+  }
+
+  .mono {
+    font-family: var(--font-mono);
+    font-size: 0.85em;
+    background: var(--surface);
+    padding: 1px 4px;
+    border-radius: 3px;
+    border: 1px solid var(--border-light);
+  }
+
+  .grid-2 {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 22px;
+    align-items: stretch;
+    flex: 1;
+    min-height: 0;
+  }
+
+  .grid-2-wide-left {
+    display: grid;
+    grid-template-columns: 1.35fr 0.95fr;
+    gap: 22px;
+    align-items: stretch;
+    flex: 1;
+    min-height: 0;
+  }
+
+  .grid-2-wide-right {
+    display: grid;
+    grid-template-columns: 0.85fr 1.45fr;
+    gap: 22px;
+    align-items: stretch;
+    flex: 1;
+    min-height: 0;
+  }
+
+  .grid-3 {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 16px;
+  }
+
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border-light);
+    border-radius: 5px;
+    padding: 14px 16px;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .card-accent {
+    border-left: 3.5px solid var(--navy);
+  }
+
+  .card-teal {
+    border-left: 3.5px solid var(--teal);
+  }
+
+  .card-amber {
+    border-left: 3.5px solid var(--amber);
+  }
+
+  .card-slate {
+    border-left: 3.5px solid var(--slate);
+  }
+
+  .callout {
+    background: var(--navy-light);
+    border-left: 4px solid var(--navy);
+    padding: 10px 14px;
+    border-radius: 0 4px 4px 0;
+    font-size: 0.86rem;
+    line-height: 1.45;
+    color: var(--text-main);
+  }
+
+  .callout-note {
+    background: #fffbeb;
+    border-left: 4px solid var(--amber);
+    padding: 9px 13px;
+    border-radius: 0 4px 4px 0;
+    font-size: 0.83rem;
+    line-height: 1.42;
+    color: #451a03;
+  }
+
+  .chart-wrap {
+    background: #ffffff;
+    border: 1px solid var(--border-light);
+    border-radius: 5px;
+    padding: 10px 12px 6px 12px;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    min-height: 0;
+    height: 100%;
+  }
+
+  .chart-wrap svg {
+    width: 100%;
+    height: 100%;
+    max-height: 410px;
+    display: block;
+  }
+
+  /* Tables */
+  table.academic {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.84rem;
+  }
+
+  table.academic th {
+    text-align: left;
+    padding: 7px 10px;
+    border-top: 2px solid var(--navy);
+    border-bottom: 1.5px solid var(--navy);
+    color: var(--navy);
+    font-weight: 600;
+    background: var(--surface);
+  }
+
+  table.academic td {
+    padding: 6px 10px;
+    border-bottom: 1px solid var(--border-light);
+    color: var(--text-main);
+  }
+
+  table.academic tr:last-child td {
+    border-bottom: 1.5px solid var(--navy);
+  }
+
+  .num {
+    font-family: var(--font-mono);
+    text-align: right;
+  }
+
+  /* Title Slide Specifics */
+  .title-slide {
+    justify-content: center;
+    padding: 48px 58px;
+  }
+
+  .title-kicker {
+    font-family: var(--font-mono);
+    font-size: 0.82rem;
+    color: var(--teal);
+    text-transform: uppercase;
+    letter-spacing: 0.1em;
+    margin-bottom: 14px;
+    font-weight: 600;
+  }
+
+  .title-main {
+    font-family: var(--font-serif);
+    font-size: 2.55rem;
+    line-height: 1.15;
+    color: var(--navy);
+    margin-bottom: 16px;
+    font-weight: 700;
+  }
+
+  .title-sub {
+    font-size: 1.12rem;
+    line-height: 1.5;
+    color: var(--text-muted);
+    max-width: 820px;
+    margin-bottom: 30px;
+  }
+
+  .kpi-strip {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 14px;
+    border-top: 1.5px solid var(--border);
+    padding-top: 22px;
+  }
+
+  .kpi-box {
+    background: var(--surface);
+    border: 1px solid var(--border-light);
+    border-radius: 5px;
+    padding: 12px 14px;
+  }
+
+  .kpi-val {
+    font-family: var(--font-mono);
+    font-size: 1.35rem;
+    font-weight: 700;
+    color: var(--navy);
+  }
+
+  .kpi-lbl {
+    font-size: 0.78rem;
+    color: var(--text-muted);
+    margin-top: 3px;
+  }
+
+  /* Navigation Bar */
+  .nav-bar {
+    width: 100%;
+    height: 52px;
+    background: #ffffff;
+    border-top: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 24px;
+    position: relative;
+    flex-shrink: 0;
+  }
+
+  .progress-track {
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 100%;
+    height: 3px;
+    background: var(--border-light);
+  }
+
+  .progress-fill {
+    height: 100%;
+    background: var(--navy);
+    width: 0%;
+    transition: width 0.2s ease;
+  }
+
+  .nav-controls {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .nav-btn {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    color: var(--navy);
+    padding: 5px 12px;
+    border-radius: 4px;
+    font-size: 0.82rem;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .nav-btn:hover:not(:disabled) {
+    background: var(--navy-light);
+    border-color: var(--navy);
+  }
+
+  .nav-btn:disabled {
+    opacity: 0.4;
+    cursor: default;
+  }
+
+  .slide-counter {
+    font-family: var(--font-mono);
+    font-size: 0.82rem;
+    color: var(--text-muted);
+  }
+
+  .nav-hint {
+    font-size: 0.76rem;
+    color: var(--slate);
+  }
+
+  /* Overview Grid Overlay */
+  .overview-overlay {
+    display: none;
+    position: fixed;
+    inset: 0;
+    background: rgba(15, 23, 42, 0.72);
+    z-index: 100;
+    padding: 28px;
+    overflow-y: auto;
+  }
+
+  .overview-overlay.open {
+    display: block;
+  }
+
+  .overview-header {
+    max-width: 1200px;
+    margin: 0 auto 18px auto;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    color: #ffffff;
+  }
+
+  .overview-grid {
+    max-width: 1200px;
+    margin: 0 auto;
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+    gap: 14px;
+  }
+
+  .overview-card {
+    background: #ffffff;
+    border-radius: 5px;
+    padding: 14px;
+    cursor: pointer;
+    border: 2px solid transparent;
+    transition: border-color 0.15s;
+  }
+
+  .overview-card:hover, .overview-card.current {
+    border-color: var(--steel);
+  }
+
+  .overview-num {
+    font-family: var(--font-mono);
+    font-size: 0.75rem;
+    color: var(--slate);
+    margin-bottom: 4px;
+  }
+
+  .overview-title {
+    font-family: var(--font-serif);
+    font-size: 0.95rem;
+    font-weight: 700;
+    color: var(--navy);
+  }
+
+  /* Print Styles */
+  @media print {
+    @page {
+      size: landscape;
+      margin: 0.4in;
+    }
+    html, body {
+      height: auto;
+      overflow: visible;
+      background: #ffffff;
+    }
+    .nav-bar, .overview-overlay {
+      display: none !important;
+    }
+    .deck-stage {
+      display: block;
+      width: 100%;
+      height: auto;
+      padding: 0;
+    }
+    .slide {
+      display: flex !important;
+      width: 100%;
+      max-width: none;
+      height: 6.7in;
+      max-height: none;
+      box-shadow: none;
+      border: 1px solid #cbd5e1;
+      page-break-after: always;
+      break-after: page;
+      margin-bottom: 0;
+    }
+    .slide:last-child {
+      page-break-after: auto;
+      break-after: auto;
+    }
+  }
+</style>
+</head>
+<body>
+
+<main class="deck-stage" id="deck">
+
+  <!-- SLIDE 1: TITLE -->
+  <section class="slide title-slide active" data-title="Title: WhiskDB v0.2.0">
+    <div>
+      <div class="title-kicker">Graduation Project Defense · Systems &amp; Database Engineering</div>
+      <h1 class="title-main">WhiskDB v0.2.0: Embedded WebAssembly Compute &amp; Real-Time Subscriptions over an In-Memory Relational Engine</h1>
+      <p class="title-sub">Eliminating two-tier serialization, network round-trips, and row-lock contention by co-locating deterministic Wasmtime reducers with an in-memory relational store and native binary WebSocket fan-out.</p>
+    </div>
+    <div class="kpi-strip">
+      <div class="kpi-box">
+        <div class="kpi-val">2.70 ms</div>
+        <div class="kpi-lbl">512-ball physics tick (370 Hz, strict WAL)</div>
+      </div>
+      <div class="kpi-box">
+        <div class="kpi-val">5,568 / s</div>
+        <div class="kpi-lbl">Hot-item auction bids (10.1&times; vs PG 2-tier)</div>
+      </div>
+      <div class="kpi-box">
+        <div class="kpi-val">22.6 MB</div>
+        <div class="kpi-lbl">Idle RSS (2.3 MB binary, 5.4&times; &lt; SpacetimeDB)</div>
+      </div>
+      <div class="kpi-box">
+        <div class="kpi-val">83 / 83</div>
+        <div class="kpi-lbl">Zero-error GCP n2-standard-4 benchmark runs</div>
+      </div>
+    </div>
+    <div class="slide-footer">
+      <span>WhiskDB v0.2.0 (C++23 &amp; Wasmtime v50.0.1)</span>
+      <span>Verified against SpacetimeDB 2.18.0 &amp; PostgreSQL 16.16 on GCP</span>
+    </div>
+  </section>
+
+  <!-- SLIDE 2: MOTIVATION -->
+  <section class="slide" data-title="Motivation &amp; Problem Statement">
+    <div class="slide-header">
+      <h2 class="slide-title">Motivation &amp; Problem Statement</h2>
+      <span class="slide-tag">1 · Background</span>
+    </div>
+    <div class="slide-body">
+      <div class="grid-2">
+        <div class="card card-slate">
+          <h3>The Two-Tier Bottleneck in Real-Time Apps</h3>
+          <ul>
+            <li><strong>Network RTT Tax:</strong> Every state read-modify-write crosses a VPC socket (<span class="mono">0.447 ms</span> avg RTT per hop), compounding across multi-step game ticks or auctions.</li>
+            <li><strong>SQL Parsing &amp; Serialization:</strong> Repeatedly marshaling relational rows into application objects (ORM / JSON / TCP) burns CPU before business logic even runs.</li>
+            <li><strong>Row-Lock Contention:</strong> Under hot-key skew (e.g., 32 bidders on 1 item), MVCC row locks serialize transactions into convoying stalls (<span class="mono">177.5 ms</span> p95 in PG 2-tier).</li>
+            <li><strong>Bolted-On Pub/Sub:</strong> External <span class="mono">LISTEN/NOTIFY</span> or Redis fan-out adds an extra serialization hop and decouples commit order from subscriber delivery.</li>
+          </ul>
+        </div>
+        <div class="card card-accent">
+          <h3>The Embedded Compute Thesis</h3>
+          <ul>
+            <li><strong>Co-Locate Compute with State:</strong> Execute application reducers directly inside the database process via a sandboxed WebAssembly runtime (Wasmtime v50.0.1).</li>
+            <li><strong>Single-Writer Determinism:</strong> Serialize mutations through a lock-free actor queue—zero row locks, zero deadlocks, invariant under hot-key skew.</li>
+            <li><strong>Zero-Copy Table Access:</strong> Expose indexed in-memory tables to WASM guests via direct ABI calls and <span class="mono">LazyTableScan</span> without SQL parsing.</li>
+            <li><strong>Native Binary Subscriptions:</strong> Compute row deltas at commit time and push compact binary <span class="mono">TableDelta</span> frames directly over WebSockets.</li>
+          </ul>
+        </div>
+      </div>
+      <div class="callout" style="margin-top: 14px;">
+        <strong>Core Research Question:</strong> Can a lightweight C++23 in-memory relational engine with embedded Wasmtime reducers match or surpass Rust-based SpacetimeDB while outperforming traditional PostgreSQL two-tier and PL/pgSQL architectures on real-time physics and high-contention workloads?
+      </div>
+    </div>
+    <div class="slide-footer">
+      <span>WhiskDB v0.2.0 Defense</span>
+      <span>Slide 2</span>
+    </div>
+  </section>
+
+  <!-- SLIDE 3: ARCHITECTURE -->
+  <section class="slide" data-title="WhiskDB v0.2.0 System Architecture">
+    <div class="slide-header">
+      <h2 class="slide-title">WhiskDB v0.2.0 System Architecture</h2>
+      <span class="slide-tag">2 · Architecture</span>
+    </div>
+    <div class="slide-body">
+      <div class="chart-wrap" style="padding: 12px 16px;">
+        <svg viewBox="0 0 1060 400" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="WhiskDB v0.2.0 Architecture Diagram">
+          <defs>
+            <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#1e3a5f"/>
+            </marker>
+            <marker id="arrow-teal" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#0d9488"/>
+            </marker>
+          </defs>
+
+          <!-- Outer Engine Boundary -->
+          <rect x="235" y="16" width="595" height="368" rx="8" fill="#f8fafc" stroke="#1e3a5f" stroke-width="2" stroke-dasharray="6,4"/>
+          <text x="252" y="38" font-family="Georgia, serif" font-size="14" font-weight="bold" fill="#1e3a5f">WhiskDB v0.2.0 Process (22.6 MB Idle RSS · 2.3 MB Binary · C++23)</text>
+
+          <!-- Clients -->
+          <rect x="20" y="55" width="165" height="78" rx="5" fill="#ffffff" stroke="#64748b" stroke-width="1.5"/>
+          <text x="102" y="82" text-anchor="middle" font-size="13" font-weight="bold" fill="#1e293b">Browser / Game Clients</text>
+          <text x="102" y="101" text-anchor="middle" font-size="11" fill="#475569">Native Binary WebSocket</text>
+          <text x="102" y="117" text-anchor="middle" font-size="11" fill="#475569">CallReducer + TableDelta</text>
+
+          <rect x="20" y="210" width="165" height="72" rx="5" fill="#ffffff" stroke="#64748b" stroke-width="1.5"/>
+          <text x="102" y="238" text-anchor="middle" font-size="13" font-weight="bold" fill="#1e293b">Ad-Hoc SQL Clients</text>
+          <text x="102" y="256" text-anchor="middle" font-size="11" fill="#475569">Isolated SQL Frontend</text>
+          <text x="102" y="271" text-anchor="middle" font-size="11" fill="#475569">(Zero impact on hot path)</text>
+
+          <!-- SubscriptionHub -->
+          <rect x="258" y="55" width="185" height="78" rx="5" fill="#e8eef5" stroke="#1e3a5f" stroke-width="1.5"/>
+          <text x="350" y="80" text-anchor="middle" font-size="13" font-weight="bold" fill="#1e3a5f">SubscriptionHub</text>
+          <text x="350" y="99" text-anchor="middle" font-size="11" fill="#334155">Per-table binary delta</text>
+          <text x="350" y="115" text-anchor="middle" font-size="11" fill="#334155">fan-out &amp; query snapshots</text>
+
+          <!-- SQL Frontend -->
+          <rect x="258" y="210" width="185" height="72" rx="5" fill="#ffffff" stroke="#64748b" stroke-width="1.5"/>
+          <text x="350" y="236" text-anchor="middle" font-size="13" font-weight="bold" fill="#1e293b">SQL Parser &amp; Planner</text>
+          <text x="350" y="254" text-anchor="middle" font-size="11" fill="#475569">DDL / DML / Diagnostics</text>
+          <text x="350" y="269" text-anchor="middle" font-size="11" fill="#475569">Dispatches to Actor</text>
+
+          <!-- Single-Writer Actor -->
+          <rect x="490" y="55" width="315" height="105" rx="6" fill="#1e3a5f" stroke="#1e3a5f" stroke-width="1.5"/>
+          <text x="647" y="80" text-anchor="middle" font-size="14" font-weight="bold" fill="#ffffff">Single-Writer Actor &amp; Group Commit</text>
+          <text x="647" y="100" text-anchor="middle" font-size="11.5" fill="#e2e8f0">Deterministic serialized execution (no row locks)</text>
+          <text x="647" y="118" text-anchor="middle" font-size="11.5" fill="#e2e8f0">Batches concurrent writes into single fsync (strict)</text>
+          <text x="647" y="136" text-anchor="middle" font-size="11" fill="#93c5fd">Emits commit delta set &rarr; SubscriptionHub</text>
+
+          <!-- Wasmtime Sandbox -->
+          <rect x="490" y="182" width="315" height="88" rx="6" fill="#ffffff" stroke="#0d9488" stroke-width="2"/>
+          <text x="647" y="205" text-anchor="middle" font-size="13.5" font-weight="bold" fill="#0d9488">Wasmtime v50.0.1 Direct-ABI Sandbox</text>
+          <text x="647" y="224" text-anchor="middle" font-size="11.5" fill="#334155">Guest reducers (Rust / C++ &rarr; WASM)</text>
+          <text x="647" y="241" text-anchor="middle" font-size="11.5" fill="#334155">Zero-copy LazyTableScan · Fuel &amp; Memory Bounds</text>
+          <text x="647" y="257" text-anchor="middle" font-size="11" fill="#475569">Host ABI: get_row, update_row, insert_row, index_scan</text>
+
+          <!-- Storage Engine -->
+          <rect x="490" y="290" width="315" height="76" rx="6" fill="#e8eef5" stroke="#1e3a5f" stroke-width="1.5"/>
+          <text x="647" y="313" text-anchor="middle" font-size="13.5" font-weight="bold" fill="#1e3a5f">Arena / Columnar In-Memory Store</text>
+          <text x="647" y="332" text-anchor="middle" font-size="11.5" fill="#334155">Robin Hood Hash Index (O(1) PK) &amp; B+Tree Index</text>
+          <text x="647" y="349" text-anchor="middle" font-size="11.5" fill="#334155">Cache-friendly contiguous tuples</text>
+
+          <!-- Dual-Path Durability -->
+          <rect x="865" y="95" width="175" height="175" rx="6" fill="#ffffff" stroke="#b45309" stroke-width="1.5"/>
+          <text x="952" y="120" text-anchor="middle" font-size="13" font-weight="bold" fill="#b45309">Dual-Path Durability</text>
+          <line x1="880" y1="130" x2="1025" y2="130" stroke="#e2e8f0" stroke-width="1"/>
+          <text x="952" y="150" text-anchor="middle" font-size="11.5" font-weight="bold" fill="#1e293b">ephemeral</text>
+          <text x="952" y="164" text-anchor="middle" font-size="10.5" fill="#475569">Pure RAM, zero disk I/O</text>
+          <text x="952" y="188" text-anchor="middle" font-size="11.5" font-weight="bold" fill="#1e293b">relaxed</text>
+          <text x="952" y="202" text-anchor="middle" font-size="10.5" fill="#475569">Async buffered WAL</text>
+          <text x="952" y="226" text-anchor="middle" font-size="11.5" font-weight="bold" fill="#1e293b">strict</text>
+          <text x="952" y="240" text-anchor="middle" font-size="10.5" fill="#475569">Group-commit fsync</text>
+          <text x="952" y="258" text-anchor="middle" font-size="10.5" fill="#475569">+ Checkpointed Snapshots</text>
+
+          <!-- Arrows -->
+          <line x1="185" y1="84" x2="255" y2="84" stroke="#1e3a5f" stroke-width="1.8" marker-end="url(#arrow)"/>
+          <line x1="255" y1="106" x2="185" y2="106" stroke="#0d9488" stroke-width="1.8" marker-end="url(#arrow-teal)"/>
+          <line x1="185" y1="246" x2="255" y2="246" stroke="#1e3a5f" stroke-width="1.6" marker-end="url(#arrow)"/>
+          <line x1="443" y1="84" x2="486" y2="84" stroke="#1e3a5f" stroke-width="1.8" marker-end="url(#arrow)"/>
+          <line x1="486" y1="112" x2="443" y2="112" stroke="#0d9488" stroke-width="1.8" marker-end="url(#arrow-teal)"/>
+          <path d="M 443 246 L 468 246 L 468 128 L 486 128" fill="none" stroke="#1e3a5f" stroke-width="1.5" marker-end="url(#arrow)"/>
+          <line x1="647" y1="160" x2="647" y2="179" stroke="#1e3a5f" stroke-width="1.8" marker-end="url(#arrow)"/>
+          <line x1="647" y1="270" x2="647" y2="287" stroke="#0d9488" stroke-width="1.8" marker-end="url(#arrow-teal)"/>
+          <line x1="805" y1="128" x2="862" y2="148" stroke="#1e3a5f" stroke-width="1.8" marker-end="url(#arrow)"/>
+        </svg>
+      </div>
+    </div>
+    <div class="slide-footer">
+      <span>WhiskDB v0.2.0 Defense</span>
+      <span>Slide 3</span>
+    </div>
+  </section>
+
+  <!-- SLIDE 4: METHODOLOGY & TESTBED -->
+  <section class="slide" data-title="Experimental Methodology &amp; GCP Testbed">
+    <div class="slide-header">
+      <h2 class="slide-title">Experimental Methodology &amp; GCP Testbed</h2>
+      <span class="slide-tag">3 · Testbed</span>
+    </div>
+    <div class="slide-body">
+      <div class="grid-2">
+        <div class="card card-accent">
+          <h3>GCP Hardware &amp; Network (<span class="mono">us-central1-a</span>)</h3>
+          <table class="academic" style="margin-top: 4px;">
+            <tbody>
+              <tr><td><strong>Database VM</strong></td><td class="num">n2-standard-4 (4 vCPU Xeon @ 2.80 GHz)</td></tr>
+              <tr><td><strong>Memory &amp; Disk</strong></td><td class="num">16 GB RAM, 40 GB pd-ssd (ext4), 0 swap</td></tr>
+              <tr><td><strong>Client VM</strong></td><td class="num">n2-standard-4 (4 vCPU, 16 GB RAM, Node v22.24.0)</td></tr>
+              <tr><td><strong>VPC RTT</strong></td><td class="num">0.447 ms avg (0.235 min / 1.181 max)</td></tr>
+              <tr><td><strong>Total Runs</strong></td><td class="num">83 runs · 0 errors</td></tr>
+            </tbody>
+          </table>
+          <h3 style="margin-top: 14px;">Engines Under Test</h3>
+          <table class="academic">
+            <thead>
+              <tr><th>Engine</th><th>Version &amp; Config</th><th class="num">Idle RSS</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><strong>WhiskDB</strong></td><td>v0.2.0 (C++23, Wasmtime v50.0.1)</td><td class="num">22.6 MB</td></tr>
+              <tr><td><strong>SpacetimeDB</strong></td><td>2.18.0 (Rust, Wasmtime, JSON WS)</td><td class="num">121.7 MB</td></tr>
+              <tr><td><strong>PostgreSQL</strong></td><td>16.16 (4GB buf, 300 conn, NOTIFY)</td><td class="num">—</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div style="display: flex; flex-direction: column; gap: 12px;">
+          <div class="card card-teal">
+            <h3>Two Real-Time Workloads</h3>
+            <ul>
+              <li><strong>Scenario 1 — Live 2D Balls Physics:</strong> <span class="mono">O(N&sup2;)</span> pairwise elastic collisions for <span class="mono">N &isin; {64, 128, 256, 512}</span> balls with <span class="mono">S = 10</span> live WebSocket subscribers. Evaluates 60 Hz frame budget (<span class="mono">&le; 16.67 ms</span>).</li>
+              <li><strong>Scenario 2 — Live Auction &amp; Fan-Out:</strong> Concurrent bidders (<span class="mono">B = 1..64</span>) placing atomic highest-bid updates across <span class="mono">I = 50/100</span> uniform items or <span class="mono">I = 1</span> hot item, fanning out to <span class="mono">S = 1..100</span> subscribers.</li>
+            </ul>
+          </div>
+          <div class="callout-note">
+            <strong>Honest Protocol &amp; Fairness Disclosures:</strong>
+            <ul style="margin-top: 4px;">
+              <li>SpacetimeDB 2.18.0 was benchmarked over its <span class="mono">v1.json.spacetimedb</span> text WebSocket protocol (not BSATN binary), whereas WhiskDB uses its native binary WebSocket protocol.</li>
+              <li>PostgreSQL was tested in two modes: <strong>PL/pgSQL</strong> (in-DB stored procedure + <span class="mono">NOTIFY</span>) and <strong>2-Tier</strong> (Node.js V8 app server + PG SQL + <span class="mono">NOTIFY</span>), across <span class="mono">sync_on</span> and <span class="mono">sync_off</span>.</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="slide-footer">
+      <span>Source: gcp-bench/results/summary.json</span>
+      <span>Slide 4</span>
+    </div>
+  </section>
+
+  <!-- SLIDE 5: SCENARIO 1 TICK LATENCY -->
+  <section class="slide" data-title="Scenario 1: Physics Tick Latency &amp; 60 Hz Budget">
+    <div class="slide-header">
+      <h2 class="slide-title">Scenario 1 — 2D Physics: Tick Latency &amp; 60 Hz Budget</h2>
+      <span class="slide-tag">4 · Physics Tick</span>
+    </div>
+    <div class="slide-body">
+      <div class="grid-2-wide-left">
+        <div class="chart-wrap">
+          <svg id="chart-balls-tick" viewBox="0 0 640 380" xmlns="http://www.w3.org/2000/svg"></svg>
+        </div>
+        <div style="display: flex; flex-direction: column; gap: 12px;">
+          <div class="card card-accent">
+            <h3>N = 512 Balls, S = 10 Subscribers</h3>
+            <table class="academic">
+              <thead>
+                <tr><th>Engine (Mode)</th><th class="num">Mean</th><th class="num">Max Hz</th><th class="num">60 Hz?</th></tr>
+              </thead>
+              <tbody>
+                <tr><td>WhiskDB (strict)</td><td class="num">2.70 ms</td><td class="num">370.4</td><td class="num">PASS</td></tr>
+                <tr><td>WhiskDB (relaxed)</td><td class="num">2.01 ms</td><td class="num">498.2</td><td class="num">PASS</td></tr>
+                <tr><td>SpacetimeDB (durable)</td><td class="num">4.10 ms</td><td class="num">244.0</td><td class="num">PASS</td></tr>
+                <tr><td>PG 2-Tier (sync_on)</td><td class="num">10.68 ms</td><td class="num">93.7</td><td class="num">PASS</td></tr>
+                <tr><td>PG PL/pgSQL (sync_on)</td><td class="num">61.10 ms</td><td class="num">16.4</td><td class="num">FAIL</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="callout">
+            <strong>Key Takeaway:</strong> WhiskDB <span class="mono">strict</span> sustains <strong>370 Hz</strong> at 512 balls (<strong>1.52&times;</strong> faster than SpacetimeDB <span class="mono">durable</span>, <strong>3.95&times;</strong> faster than PG 2-Tier), staying 6.2&times; under the 16.67 ms 60 Hz frame budget.
+          </div>
+          <div class="callout-note">
+            <strong>Why PG 2-Tier beat PL/pgSQL:</strong> Node.js V8 JIT executes <span class="mono">O(N&sup2;)</span> floating-point collision loops in ~10 ms, whereas interpreted PL/pgSQL loop dispatch degrades to 61.1 ms (failing 60 Hz at <span class="mono">N &ge; 256</span>).
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="slide-footer">
+      <span>Scenario 1: N = 64, 128, 256, 512 balls, S = 10 subscribers</span>
+      <span>Slide 5</span>
+    </div>
+  </section>
+
+  <!-- SLIDE 6: SCENARIO 1 FANOUT LATENCY -->
+  <section class="slide" data-title="Scenario 1: Subscriber Fan-Out Delivery Latency">
+    <div class="slide-header">
+      <h2 class="slide-title">Scenario 1 — Real-Time Subscriber Fan-Out Latency</h2>
+      <span class="slide-tag">5 · Physics Fan-Out</span>
+    </div>
+    <div class="slide-body">
+      <div class="grid-2-wide-left">
+        <div class="chart-wrap">
+          <svg id="chart-balls-fanout" viewBox="0 0 640 380" xmlns="http://www.w3.org/2000/svg"></svg>
+        </div>
+        <div style="display: flex; flex-direction: column; gap: 12px;">
+          <div class="card card-accent">
+            <h3>End-to-End p95 Delivery (S = 10)</h3>
+            <table class="academic">
+              <thead>
+                <tr><th>Engine (Mode)</th><th class="num">N=64</th><th class="num">N=256</th><th class="num">N=512</th></tr>
+              </thead>
+              <tbody>
+                <tr><td>WhiskDB (relaxed)</td><td class="num">1.07 ms</td><td class="num">1.52 ms</td><td class="num">2.23 ms</td></tr>
+                <tr><td>WhiskDB (strict)</td><td class="num">2.66 ms</td><td class="num">3.05 ms</td><td class="num">3.84 ms</td></tr>
+                <tr><td>SpacetimeDB (durable)</td><td class="num">1.93 ms</td><td class="num">3.74 ms</td><td class="num">6.22 ms</td></tr>
+                <tr><td>PG 2-Tier (sync_on)</td><td class="num">4.75 ms</td><td class="num">7.24 ms</td><td class="num">11.50 ms</td></tr>
+                <tr><td>PG PL/pgSQL (sync_on)</td><td class="num">2.80 ms</td><td class="num">17.89 ms</td><td class="num">62.33 ms</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="callout">
+            <strong>Native Binary Push Advantage:</strong> At <span class="mono">N=512</span>, WhiskDB <span class="mono">strict</span> delivers p95 state updates to all 10 subscribers in <strong>3.84 ms</strong> (<span class="mono">relaxed</span>: <strong>2.23 ms</strong>)—<strong>1.62&times;</strong> lower p95 tail than SpacetimeDB <span class="mono">durable</span> (6.22 ms) and <strong>2.99&times;</strong> lower than PG 2-Tier (11.50 ms).
+          </div>
+          <p style="font-size: 0.85rem; color: var(--text-muted);">
+            Because WhiskDB's <span class="mono">SubscriptionHub</span> serializes dirty row slices directly from the committed arena into binary WebSocket frames, delivery latency grows sub-linearly with entity count.
+          </p>
+        </div>
+      </div>
+    </div>
+    <div class="slide-footer">
+      <span>Metric: fanout_delivery_ms.p95 across N = 64..512 (S = 10)</span>
+      <span>Slide 6</span>
+    </div>
+  </section>
+
+  <!-- SLIDE 7: SCENARIO 2 HOT VS UNIFORM -->
+  <section class="slide" data-title="Scenario 2: Uniform vs Hot-Item Contention">
+    <div class="slide-header">
+      <h2 class="slide-title">Scenario 2 — Live Auction: Uniform vs Hot-Item Contention</h2>
+      <span class="slide-tag">6 · Contention</span>
+    </div>
+    <div class="slide-body">
+      <div class="grid-2-wide-left">
+        <div class="chart-wrap">
+          <svg id="chart-auction-hot" viewBox="0 0 640 380" xmlns="http://www.w3.org/2000/svg"></svg>
+        </div>
+        <div style="display: flex; flex-direction: column; gap: 12px;">
+          <div class="card card-accent">
+            <h3>Throughput &amp; p95 Latency (B = 32, S = 20)</h3>
+            <table class="academic">
+              <thead>
+                <tr><th>Engine (Mode)</th><th class="num">Uniform</th><th class="num">Hot (I=1)</th><th class="num">Hot p95</th></tr>
+              </thead>
+              <tbody>
+                <tr><td>WhiskDB (relaxed)</td><td class="num">5,850/s</td><td class="num">5,865/s</td><td class="num">8.98 ms</td></tr>
+                <tr><td>WhiskDB (strict)</td><td class="num">5,379/s</td><td class="num">5,568/s</td><td class="num">7.49 ms</td></tr>
+                <tr><td>SpacetimeDB (durable)</td><td class="num">5,049/s</td><td class="num">5,304/s</td><td class="num">9.72 ms</td></tr>
+                <tr><td>PG PL/pgSQL (sync_on)</td><td class="num">1,987/s</td><td class="num">1,245/s</td><td class="num">84.06 ms</td></tr>
+                <tr><td>PG 2-Tier (sync_on)</td><td class="num">—</td><td class="num">549/s</td><td class="num">177.47 ms</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="callout">
+            <strong>Zero Lock-Contention Invariance:</strong> Under extreme single-item contention (<span class="mono">I=1, B=32</span>), WhiskDB <span class="mono">strict</span> sustains <strong>5,568 bids/s</strong> (vs 5,379 uniform)—<strong>4.47&times;</strong> higher than PG PL/pgSQL and <strong>10.14&times;</strong> higher than PG 2-Tier, with <strong>23.7&times;</strong> lower p95 tail latency than PG 2-Tier.
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="slide-footer">
+      <span>Scenario 2: B = 32 concurrent bidders, S = 20 subscribers, 10s duration</span>
+      <span>Slide 7</span>
+    </div>
+  </section>
+
+  <!-- SLIDE 8: SCENARIO 2 FANOUT SCALING -->
+  <section class="slide" data-title="Scenario 2: Subscriber Fan-Out Scaling">
+    <div class="slide-header">
+      <h2 class="slide-title">Scenario 2 — Subscriber Fan-Out Scaling (S = 1..100)</h2>
+      <span class="slide-tag">7 · Fan-Out Scaling</span>
+    </div>
+    <div class="slide-body">
+      <div class="grid-2">
+        <div class="chart-wrap">
+          <svg id="chart-fanout-tput" viewBox="0 0 540 340" xmlns="http://www.w3.org/2000/svg"></svg>
+        </div>
+        <div class="chart-wrap">
+          <svg id="chart-fanout-lat" viewBox="0 0 540 340" xmlns="http://www.w3.org/2000/svg"></svg>
+        </div>
+      </div>
+      <div class="callout-note" style="margin-top: 12px;">
+        <strong>S = 100 Convergence Note:</strong> At <span class="mono">S = 100</span> subscribers (<span class="mono">I=50, B=16</span>), outbound event volume reaches ~127k events/s across engines (WhiskDB <span class="mono">strict</span>: 127,788 ev/s @ 13.24 ms push p95; <span class="mono">relaxed</span>: 126,587 ev/s @ 12.08 ms; SpacetimeDB <span class="mono">durable</span>: 115,369 ev/s @ 17.10 ms). Throughput converges because the single Node.js client VM's socket framing saturates at ~127k msg/s.
+      </div>
+    </div>
+    <div class="slide-footer">
+      <span>Scenario 2: I = 50 items, B = 16 bidders, S &isin; {1, 10, 50, 100}</span>
+      <span>Slide 8</span>
+    </div>
+  </section>
+
+  <!-- SLIDE 9: SCENARIO 2 BIDDER CONCURRENCY -->
+  <section class="slide" data-title="Scenario 2: Bidder Concurrency &amp; Group Commit">
+    <div class="slide-header">
+      <h2 class="slide-title">Scenario 2 — Bidder Concurrency &amp; Group Commit (B = 1..64)</h2>
+      <span class="slide-tag">8 · Group Commit</span>
+    </div>
+    <div class="slide-body">
+      <div class="grid-2-wide-left">
+        <div class="chart-wrap">
+          <svg id="chart-bidder-scale" viewBox="0 0 640 380" xmlns="http://www.w3.org/2000/svg"></svg>
+        </div>
+        <div style="display: flex; flex-direction: column; gap: 12px;">
+          <div class="card card-accent">
+            <h3>Throughput Scaling (I = 50, S = 20)</h3>
+            <table class="academic">
+              <thead>
+                <tr><th>Engine (Mode)</th><th class="num">B=1</th><th class="num">B=8</th><th class="num">B=32</th><th class="num">B=64</th></tr>
+              </thead>
+              <tbody>
+                <tr><td>WhiskDB (strict)</td><td class="num">645/s</td><td class="num">2,862/s</td><td class="num">5,336/s</td><td class="num">6,258/s</td></tr>
+                <tr><td>WhiskDB (relaxed)</td><td class="num">1,892/s</td><td class="num">4,844/s</td><td class="num">5,893/s</td><td class="num">6,202/s</td></tr>
+                <tr><td>SpacetimeDB (durable)</td><td class="num">876/s</td><td class="num">3,569/s</td><td class="num">5,432/s</td><td class="num">5,375/s</td></tr>
+                <tr><td>PG PL/pgSQL (sync_on)</td><td class="num">1,002/s</td><td class="num">2,116/s</td><td class="num">1,951/s</td><td class="num">1,862/s</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="callout">
+            <strong>9.71&times; Group-Commit Scaling:</strong> At <span class="mono">B=1</span>, <span class="mono">strict</span> mode pays one <span class="mono">fsync</span> per bid (645 bids/s). At <span class="mono">B=64</span>, WhiskDB's actor batches concurrent commits into a single <span class="mono">fsync</span>, scaling to <strong>6,258 bids/s</strong>—overtaking SpacetimeDB <span class="mono">durable</span> (5,375 bids/s) with lower p95 latency (13.25 ms vs 19.15 ms).
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="slide-footer">
+      <span>Scenario 2: I = 50 items, S = 20 subscribers, B &isin; {1, 8, 32, 64}</span>
+      <span>Slide 9</span>
+    </div>
+  </section>
+
+  <!-- SLIDE 10: DURABILITY & RESOURCE FOOTPRINT -->
+  <section class="slide" data-title="Durability Modes &amp; Resource Footprint">
+    <div class="slide-header">
+      <h2 class="slide-title">Durability Modes &amp; Resource Footprint</h2>
+      <span class="slide-tag">9 · Durability &amp; Footprint</span>
+    </div>
+    <div class="slide-body">
+      <div class="grid-2-wide-left">
+        <div class="chart-wrap">
+          <svg id="chart-durability" viewBox="0 0 640 380" xmlns="http://www.w3.org/2000/svg"></svg>
+        </div>
+        <div style="display: flex; flex-direction: column; gap: 12px;">
+          <div class="card card-accent">
+            <h3>Memory &amp; Binary Footprint</h3>
+            <table class="academic">
+              <thead>
+                <tr><th>Metric</th><th class="num">WhiskDB v0.2.0</th><th class="num">SpacetimeDB 2.18</th></tr>
+              </thead>
+              <tbody>
+                <tr><td>Idle Resident Memory (RSS)</td><td class="num"><strong>22.6 MB</strong></td><td class="num">121.7 MB</td></tr>
+                <tr><td>Server Binary Size</td><td class="num"><strong>2.3 MB</strong></td><td class="num">—</td></tr>
+                <tr><td>RSS Ratio</td><td class="num"><strong>5.38&times; smaller</strong></td><td class="num">1.00&times;</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="card card-teal">
+            <h3>Durability Trade-Off Summary</h3>
+            <ul>
+              <li><strong>WhiskDB <span class="mono">ephemeral</span> / <span class="mono">relaxed</span>:</strong> 2.10 ms / 2.01 ms physics ticks (475–498 Hz); 5,896 / 5,893 bids/s at B=32.</li>
+              <li><strong>WhiskDB <span class="mono">strict</span>:</strong> Only +0.69 ms over <span class="mono">relaxed</span> on N=512 physics (370 Hz) and &lt;9% overhead on B=32 auctions (5,336 bids/s) with full <span class="mono">fsync</span> durability.</li>
+              <li><strong>PG <span class="mono">sync_off</span> vs <span class="mono">sync_on</span>:</strong> Disabling <span class="mono">synchronous_commit</span> lifts PG uniform auctions (1,987 &rarr; 4,458 bids/s), but still stalls under hot-key locks (3,058 bids/s).</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="slide-footer">
+      <span>Comparison across durability tiers on GCP n2-standard-4</span>
+      <span>Slide 10</span>
+    </div>
+  </section>
+
+  <!-- SLIDE 11: INTERACTIVE LIVE DEMOS -->
+  <section class="slide" data-title="Interactive Live Demos">
+    <div class="slide-header">
+      <h2 class="slide-title">Interactive Live Demos (Native Binary WebSocket)</h2>
+      <span class="slide-tag">10 · Live Demos</span>
+    </div>
+    <div class="slide-body">
+      <div class="grid-2">
+        <div class="card card-accent">
+          <h3>Demo 1: <span class="mono">demos/balls-live.html</span></h3>
+          <p style="margin-bottom: 10px; color: var(--text-muted);"><em>WhiskDB v2 — Live Physics &amp; TableDelta Sync</em></p>
+          <ul>
+            <li>Connects directly from browser to any WhiskDB server via <span class="mono">demos/whiskdb-browser.js</span> over the native binary WebSocket protocol.</li>
+            <li>Triggers WASM physics step reducers (<span class="mono">CallReducer</span>) and renders live 2D elastic collisions on HTML5 Canvas driven exclusively by incoming <span class="mono">TableDelta</span> frames.</li>
+            <li>Displays real-time server tick latency, achieved Hz, and delta byte rate without any intermediate Node.js or REST backend.</li>
+          </ul>
+        </div>
+        <div class="card card-teal">
+          <h3>Demo 2: <span class="mono">demos/auction-dashboard.html</span></h3>
+          <p style="margin-bottom: 10px; color: var(--text-muted);"><em>WhiskDB v2 — Live Auction Load &amp; Fan-Out Dashboard</em></p>
+          <ul>
+            <li>Simulates interactive multi-bidder load (uniform or hot-item skew) directly against the WhiskDB auction WASM module.</li>
+            <li>Streams live <span class="mono">TableDelta</span> item price/winner updates to an order-book style dashboard in real time.</li>
+            <li>Demonstrates zero-copy binary state synchronization and deterministic conflict resolution in a single browser tab.</li>
+          </ul>
+        </div>
+      </div>
+      <div class="callout" style="margin-top: 14px;">
+        <strong>Architecture in Action:</strong> Both demos require <strong>zero application server</strong>—the browser speaks WhiskDB's binary WebSocket framing directly to the C++23 engine, which executes Wasmtime reducers and pushes row-level <span class="mono">TableDelta</span> diffs.
+      </div>
+    </div>
+    <div class="slide-footer">
+      <span>Files: demos/balls-live.html, demos/auction-dashboard.html, demos/whiskdb-browser.js</span>
+      <span>Slide 11</span>
+    </div>
+  </section>
+
+  <!-- SLIDE 12: LIMITATIONS & THREATS TO VALIDITY -->
+  <section class="slide" data-title="Honest Limitations &amp; Threats to Validity">
+    <div class="slide-header">
+      <h2 class="slide-title">Honest Limitations &amp; Threats to Validity</h2>
+      <span class="slide-tag">11 · Validity &amp; Limits</span>
+    </div>
+    <div class="slide-body">
+      <div class="grid-2">
+        <div class="card card-amber">
+          <h3>Architectural &amp; Scope Limitations</h3>
+          <ul>
+            <li><strong>Cranelift vs. Native Compute Gap:</strong> Wasmtime's Cranelift JIT trades peak SIMD/vectorization speed for fast compilation and sandboxing compared to native C++/Rust.</li>
+            <li><strong>Single-Writer CPU Ceiling:</strong> All mutations serialize on one actor thread; vertical scaling is bounded by single-core throughput rather than multi-core sharding.</li>
+            <li><strong>RAM-Bound Working Set:</strong> Designed for hot, in-memory state; datasets exceeding physical RAM are not supported (no buffer pool / disk-spilling).</li>
+            <li><strong>Single-Node Only:</strong> No Raft consensus, geo-replication, or multi-node clustering in v0.2.0.</li>
+            <li><strong>SQL Subset:</strong> The isolated SQL frontend supports core DDL/DML/diagnostics, not full PostgreSQL SQL compatibility (e.g., complex CTEs/windowing).</li>
+          </ul>
+        </div>
+        <div class="card card-slate">
+          <h3>Benchmark Threats to Validity</h3>
+          <ul>
+            <li><strong>SpacetimeDB Wire Protocol:</strong> SpacetimeDB 2.18.0 was driven via its <span class="mono">v1.json.spacetimedb</span> JSON WebSocket subprotocol, whereas WhiskDB used its compact binary WebSocket protocol.</li>
+            <li><strong>Client-Side Saturation at S = 100:</strong> A single <span class="mono">n2-standard-4</span> client VM runs all bidders and 100 subscriber sockets; Node.js socket framing saturates around ~127k events/s across all engines.</li>
+            <li><strong>Workload Scope:</strong> Benchmarks evaluate two specific real-time patterns (O(N&sup2;) physics and point-update auctions); analytical OLAP scans are out of scope.</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+    <div class="slide-footer">
+      <span>Transparent engineering evaluation</span>
+      <span>Slide 12</span>
+    </div>
+  </section>
+
+  <!-- SLIDE 13: VERIFICATION & CONCLUSION -->
+  <section class="slide" data-title="Engineering Verification &amp; Conclusion">
+    <div class="slide-header">
+      <h2 class="slide-title">Engineering Verification &amp; Conclusion</h2>
+      <span class="slide-tag">12 · Verification &amp; Conclusion</span>
+    </div>
+    <div class="slide-body">
+      <div class="grid-2">
+        <div class="card card-teal">
+          <h3>Verification &amp; Correctness Suite</h3>
+          <ul>
+            <li><strong>11 / 11 Test Suites Passing:</strong> Full unit and integration suite verified in both <strong>Release</strong> and <strong>ASAN + UBSAN + LSAN</strong> sanitizer builds (zero memory leaks or undefined behavior).</li>
+            <li><strong>SIGKILL Crash Recovery:</strong> Verified WAL + snapshot replay integrity after abrupt <span class="mono">SIGKILL</span> termination in <span class="mono">strict</span> mode.</li>
+            <li><strong>WASM Sandbox Adversary Suite:</strong> Tested fuel exhaustion, out-of-bounds memory access, and ABI pointer validation to ensure guest faults cannot crash the host engine.</li>
+            <li><strong>83 / 83 Zero-Error GCP Runs:</strong> Every benchmark run across WhiskDB, SpacetimeDB, and PostgreSQL completed with <span class="mono">errors: 0</span>.</li>
+          </ul>
+        </div>
+        <div class="card card-accent">
+          <h3>Thesis Conclusions</h3>
+          <ul>
+            <li><strong>Co-Location Works:</strong> Embedded Wasmtime v50.0.1 + single-writer actor eliminates two-tier RTTs and lock convoys, achieving <strong>370 Hz</strong> physics (strict) and <strong>5,568 bids/s</strong> hot-key throughput.</li>
+            <li><strong>Competitive with Rust Engines:</strong> Outperforms SpacetimeDB 2.18.0 on N=512 physics (2.70 ms vs 4.10 ms), B=64 group-commit auctions (6,258 vs 5,375 bids/s), and uses <strong>5.38&times; less idle RAM</strong> (22.6 MB vs 121.7 MB).</li>
+            <li><strong>Compact &amp; Practical:</strong> Delivered as a 2.3 MB C++23 binary with interactive browser demos over native binary WebSockets.</li>
+          </ul>
+        </div>
+      </div>
+      <div class="callout" style="margin-top: 14px; text-align: center;">
+        <strong>Thank you.</strong> Questions &amp; Discussion — <em>WhiskDB v0.2.0 Graduation Project Defense</em>
+      </div>
+    </div>
+    <div class="slide-footer">
+      <span>WhiskDB v0.2.0 · C++23 &amp; Wasmtime v50.0.1</span>
+      <span>Slide 13</span>
+    </div>
+  </section>
+
+</main>
+
+<!-- Bottom Navigation Bar -->
+<nav class="nav-bar" aria-label="Slide Navigation">
+  <div class="progress-track"><div class="progress-fill" id="progress-fill"></div></div>
+  <div class="nav-controls">
+    <button class="nav-btn" id="btn-prev" type="button">&larr; Prev</button>
+    <button class="nav-btn" id="btn-next" type="button">Next &rarr;</button>
+    <button class="nav-btn" id="btn-overview" type="button">Grid (G)</button>
+  </div>
+  <div class="slide-counter" id="slide-counter">Slide 1 / 13</div>
+  <div class="nav-hint">Keys: &larr; &rarr; Space Home End G · Print to PDF for 1-slide/page handouts</div>
+</nav>
+
+<!-- Slide Overview Modal -->
+<div class="overview-overlay" id="overview-overlay" role="dialog" aria-label="Slide Overview">
+  <div class="overview-header">
+    <h2 style="font-family: var(--font-serif); font-size: 1.3rem;">Slide Overview (Click to jump, Esc to close)</h2>
+    <button class="nav-btn" id="btn-close-overview" type="button">Close (Esc)</button>
+  </div>
+  <div class="overview-grid" id="overview-grid"></div>
+</div>
+
+<script>
+(function () {
+  'use strict';
+
+  // Exact verified benchmark data from gcp-bench/results/summary.json
+  const BENCH_DATA = {"environment":{"cloud":"Google Cloud Platform (GCP)","zone":"us-central1-a","db_vm":"n2-standard-4 (4 vCPU Intel Xeon @ 2.80 GHz, 16 GB RAM, 40 GB pd-ssd ext4, zero swap)","client_vm":"n2-standard-4 (4 vCPU, 16 GB RAM, Node.js v22.24.0)","vpc_rtt_ms":{"min":0.235,"avg":0.447,"max":1.181},"engines":{"whiskdb":{"version":"v0.2.0 (C++23, Wasmtime v50.0.1)","idle_rss_mb":22.6,"binary_mb":2.3},"spacetimedb":{"version":"2.18.0 (Rust, Wasmtime, v1.json.spacetimedb WS)","idle_rss_mb":121.7},"postgresql":{"version":"16.16 (shared_buffers=4GB, max_connections=300, LISTEN/NOTIFY)"}}},"total_runs":83,"runs":[{"engine":"pgsql_2tier","scenario":"auction","durability":"sync_on","params":{"items":1,"subscribers":20,"bidders":32,"duration":10,"warmup":2,"skew":"hot"},"throughput_bids_per_sec":549,"total_bids":5490,"errors":0,"bid_latency_ms":{"mean":58.3545,"p50":39.6051,"p95":177.4696,"p99":269.1158},"fanout_push_latency_ms":{"mean":57.8451,"p50":39.276,"p95":175.88,"p99":262.943},"fanout_events_received":109160,"fanout_events_per_sec":10915.95,"file":"pg_2tier_sync_on_auction_I1_B32_S20_hot.json"},{"engine":"pgsql_2tier","scenario":"auction","durability":"sync_on","params":{"items":50,"subscribers":10,"bidders":16,"duration":10,"warmup":2,"skew":"uniform"},"throughput_bids_per_sec":2013.43,"total_bids":20134,"errors":0,"bid_latency_ms":{"mean":7.946,"p50":7.845,"p95":9.2404,"p99":10.009},"fanout_push_latency_ms":{"mean":7.9461,"p50":7.844,"p95":9.245,"p99":10.007},"fanout_events_received":201180,"fanout_events_per_sec":20118.32,"file":"pg_2tier_sync_on_auction_I50_B16_S10.json"},{"engine":"pgsql_2tier","scenario":"balls","durability":"sync_on","params":{"balls":128,"subscribers":10,"ticks":120,"warmup":10},"tick_latency_ms":{"mean":4.798,"p50":4.259,"p95":6.2677,"p99":6.7014,"min":3.6932,"max":39.7477},"max_hz":208.42,"meets_60hz":true,"fanout_delivery_ms":{"mean":4.8983,"p50":4.3672,"p95":6.3538,"p99":6.906},"subscriber_events_received":1200,"file":"pg_2tier_sync_on_balls_N128_S10.json"},{"engine":"pgsql_2tier","scenario":"balls","durability":"sync_on","params":{"balls":256,"subscribers":10,"ticks":120,"warmup":10},"tick_latency_ms":{"mean":5.9484,"p50":5.7684,"p95":7.161,"p99":7.9776,"min":5.2173,"max":10.985},"max_hz":168.11,"meets_60hz":true,"fanout_delivery_ms":{"mean":6.0533,"p50":5.8798,"p95":7.2397,"p99":8.124},"subscriber_events_received":1200,"file":"pg_2tier_sync_on_balls_N256_S10.json"},{"engine":"pgsql_2tier","scenario":"balls","durability":"sync_on","params":{"balls":512,"subscribers":10,"ticks":40,"warmup":10},"tick_latency_ms":{"mean":10.676,"p50":9.492,"p95":11.3614,"p99":46.4524,"min":8.937,"max":46.4524},"max_hz":93.67,"meets_60hz":true,"fanout_delivery_ms":{"mean":10.7362,"p50":9.6141,"p95":11.4958,"p99":46.4724},"subscriber_events_received":400,"file":"pg_2tier_sync_on_balls_N512_S10.json"},{"engine":"pgsql_2tier","scenario":"balls","durability":"sync_on","params":{"balls":64,"subscribers":10,"ticks":120,"warmup":10},"tick_latency_ms":{"mean":3.5887,"p50":3.4823,"p95":4.6595,"p99":5.4472,"min":2.8591,"max":5.8589},"max_hz":278.65,"meets_60hz":true,"fanout_delivery_ms":{"mean":3.6932,"p50":3.5649,"p95":4.7503,"p99":5.8896},"subscriber_events_received":1200,"file":"pg_2tier_sync_on_balls_N64_S10.json"},{"engine":"pgsql_plpgsql","scenario":"auction","durability":"sync_off","params":{"items":1,"subscribers":20,"bidders":32,"duration":10,"warmup":2,"skew":"hot"},"throughput_bids_per_sec":3057.89,"total_bids":30579,"errors":0,"bid_latency_ms":{"mean":10.466,"p50":7.1057,"p95":31.549,"p99":48.2176},"fanout_push_latency_ms":{"mean":10.4003,"p50":7.026,"p95":31.477,"p99":48.034},"fanout_events_received":610941,"fanout_events_per_sec":61093.83,"file":"pg_plpgsql_sync_off_auction_I1_B32_S20_hot.json"},{"engine":"pgsql_plpgsql","scenario":"auction","durability":"sync_off","params":{"items":50,"subscribers":10,"bidders":16,"duration":10,"warmup":2,"skew":"uniform"},"throughput_bids_per_sec":6727.78,"total_bids":67279,"errors":0,"bid_latency_ms":{"mean":2.3774,"p50":2.3194,"p95":3.31,"p99":4.0062},"fanout_push_latency_ms":{"mean":2.3442,"p50":2.3,"p95":3.227,"p99":3.855},"fanout_events_received":672629,"fanout_events_per_sec":67261.71,"file":"pg_plpgsql_sync_off_auction_I50_B16_S10.json"},{"engine":"pgsql_plpgsql","scenario":"auction","durability":"sync_off","params":{"items":50,"subscribers":20,"bidders":32,"duration":10,"warmup":2,"skew":"uniform"},"throughput_bids_per_sec":4458.48,"total_bids":44585,"errors":0,"bid_latency_ms":{"mean":7.1766,"p50":7.1597,"p95":8.8277,"p99":10.0385},"fanout_push_latency_ms":{"mean":7.0783,"p50":7.094,"p95":8.648,"p99":9.72},"fanout_events_received":891061,"fanout_events_per_sec":89105.72,"file":"pg_plpgsql_sync_off_auction_I50_B32_S20.json"},{"engine":"pgsql_plpgsql","scenario":"balls","durability":"sync_off","params":{"balls":128,"subscribers":10,"ticks":120,"warmup":10},"tick_latency_ms":{"mean":5.2431,"p50":5.213,"p95":5.6113,"p99":5.8869,"min":4.9112,"max":6.1863},"max_hz":190.73,"meets_60hz":true,"fanout_delivery_ms":{"mean":5.189,"p50":5.1531,"p95":5.5869,"p99":5.9838},"subscriber_events_received":1200,"file":"pg_plpgsql_sync_off_balls_N128_S10.json"},{"engine":"pgsql_plpgsql","scenario":"balls","durability":"sync_off","params":{"balls":256,"subscribers":10,"ticks":120,"warmup":10},"tick_latency_ms":{"mean":16.6311,"p50":16.5438,"p95":17.1991,"p99":17.4597,"min":16.2168,"max":17.573},"max_hz":60.13,"meets_60hz":false,"fanout_delivery_ms":{"mean":16.5961,"p50":16.5441,"p95":17.1935,"p99":17.3807},"subscriber_events_received":1200,"file":"pg_plpgsql_sync_off_balls_N256_S10.json"},{"engine":"pgsql_plpgsql","scenario":"balls","durability":"sync_off","params":{"balls":512,"subscribers":10,"ticks":40,"warmup":10},"tick_latency_ms":{"mean":60.1887,"p50":60.0866,"p95":61.6805,"p99":61.7433,"min":58.4008,"max":61.7433},"max_hz":16.61,"meets_60hz":false,"fanout_delivery_ms":{"mean":60.1425,"p50":60.1181,"p95":61.5737,"p99":61.8524},"subscriber_events_received":400,"file":"pg_plpgsql_sync_off_balls_N512_S10.json"},{"engine":"pgsql_plpgsql","scenario":"balls","durability":"sync_off","params":{"balls":64,"subscribers":10,"ticks":120,"warmup":10},"tick_latency_ms":{"mean":1.9263,"p50":1.9058,"p95":2.1185,"p99":2.3105,"min":1.7001,"max":2.3234},"max_hz":519.13,"meets_60hz":true,"fanout_delivery_ms":{"mean":1.9569,"p50":1.9476,"p95":2.1762,"p99":2.4116},"subscriber_events_received":1200,"file":"pg_plpgsql_sync_off_balls_N64_S10.json"},{"engine":"pgsql_plpgsql","scenario":"auction","durability":"sync_on","params":{"items":100,"subscribers":20,"bidders":32,"duration":10,"warmup":2,"skew":"uniform"},"throughput_bids_per_sec":1987.32,"total_bids":19873,"errors":0,"bid_latency_ms":{"mean":16.1011,"p50":15.9594,"p95":18.1885,"p99":19.5726},"fanout_push_latency_ms":{"mean":16.076,"p50":15.932,"p95":18.164,"p99":19.556},"fanout_events_received":396822,"fanout_events_per_sec":39682.56,"file":"pg_plpgsql_sync_on_auction_I100_B32_S20.json"},{"engine":"pgsql_plpgsql","scenario":"auction","durability":"sync_on","params":{"items":1,"subscribers":20,"bidders":32,"duration":10,"warmup":2,"skew":"hot"},"throughput_bids_per_sec":1245.11,"total_bids":12451,"errors":0,"bid_latency_ms":{"mean":25.6873,"p50":16.1276,"p95":84.0571,"p99":126.1032},"fanout_push_latency_ms":{"mean":25.5647,"p50":16.035,"p95":83.851,"p99":125.325},"fanout_events_received":248381,"fanout_events_per_sec":24838.32,"file":"pg_plpgsql_sync_on_auction_I1_B32_S20_hot.json"},{"engine":"pgsql_plpgsql","scenario":"auction","durability":"sync_on","params":{"items":50,"subscribers":1,"bidders":16,"duration":10,"warmup":2,"skew":"uniform"},"throughput_bids_per_sec":2224.8,"total_bids":22248,"errors":0,"bid_latency_ms":{"mean":7.1902,"p50":6.9913,"p95":8.6481,"p99":9.4986},"fanout_push_latency_ms":{"mean":7.2257,"p50":7.025,"p95":8.686,"p99":9.535},"fanout_events_received":22232,"fanout_events_per_sec":2223.2,"file":"pg_plpgsql_sync_on_auction_I50_B16_S1.json"},{"engine":"pgsql_plpgsql","scenario":"auction","durability":"sync_on","params":{"items":50,"subscribers":10,"bidders":16,"duration":10,"warmup":2,"skew":"uniform"},"throughput_bids_per_sec":2000.71,"total_bids":20007,"errors":0,"bid_latency_ms":{"mean":7.9966,"p50":7.8474,"p95":9.5172,"p99":10.5295},"fanout_push_latency_ms":{"mean":7.994,"p50":7.846,"p95":9.527,"p99":10.535},"fanout_events_received":199912,"fanout_events_per_sec":19991.29,"file":"pg_plpgsql_sync_on_auction_I50_B16_S10.json"},{"engine":"pgsql_plpgsql","scenario":"auction","durability":"sync_on","params":{"items":50,"subscribers":100,"bidders":16,"duration":10,"warmup":2,"skew":"uniform"},"throughput_bids_per_sec":864.89,"total_bids":8649,"errors":0,"bid_latency_ms":{"mean":18.4941,"p50":18.3626,"p95":22.024,"p99":24.0447},"fanout_push_latency_ms":{"mean":17.6131,"p50":17.494,"p95":20.968,"p99":22.802},"fanout_events_received":863548,"fanout_events_per_sec":86353.78,"file":"pg_plpgsql_sync_on_auction_I50_B16_S100.json"},{"engine":"pgsql_plpgsql","scenario":"auction","durability":"sync_on","params":{"items":50,"subscribers":50,"bidders":16,"duration":10,"warmup":2,"skew":"uniform"},"throughput_bids_per_sec":1430.21,"total_bids":14302,"errors":0,"bid_latency_ms":{"mean":11.1852,"p50":11.1071,"p95":12.8916,"p99":14.2859},"fanout_push_latency_ms":{"mean":10.917,"p50":10.854,"p95":12.57,"p99":13.901},"fanout_events_received":714332,"fanout_events_per_sec":71433.51,"file":"pg_plpgsql_sync_on_auction_I50_B16_S50.json"},{"engine":"pgsql_plpgsql","scenario":"auction","durability":"sync_on","params":{"items":50,"subscribers":20,"bidders":1,"duration":10,"warmup":2,"skew":"uniform"},"throughput_bids_per_sec":1002.3,"total_bids":10023,"errors":0,"bid_latency_ms":{"mean":0.9968,"p50":0.9808,"p95":1.1974,"p99":1.4124},"fanout_push_latency_ms":{"mean":0.9844,"p50":0.973,"p95":1.207,"p99":1.421},"fanout_events_received":200447,"fanout_events_per_sec":20044.74,"file":"pg_plpgsql_sync_on_auction_I50_B1_S20.json"},{"engine":"pgsql_plpgsql","scenario":"auction","durability":"sync_on","params":{"items":50,"subscribers":20,"bidders":32,"duration":10,"warmup":2,"skew":"uniform"},"throughput_bids_per_sec":1951.25,"total_bids":19512,"errors":0,"bid_latency_ms":{"mean":16.3989,"p50":16.2404,"p95":18.562,"p99":19.8918},"fanout_push_latency_ms":{"mean":16.3803,"p50":16.221,"p95":18.55,"p99":19.862},"fanout_events_received":389599,"fanout_events_per_sec":38960.81,"file":"pg_plpgsql_sync_on_auction_I50_B32_S20.json"},{"engine":"pgsql_plpgsql","scenario":"auction","durability":"sync_on","params":{"items":50,"subscribers":20,"bidders":64,"duration":10,"warmup":2,"skew":"uniform"},"throughput_bids_per_sec":1861.73,"total_bids":18617,"errors":0,"bid_latency_ms":{"mean":34.3883,"p50":28.164,"p95":67.7824,"p99":91.594},"fanout_push_latency_ms":{"mean":34.3378,"p50":28.139,"p95":67.543,"p99":91.048},"fanout_events_received":371064,"fanout_events_per_sec":37107.09,"file":"pg_plpgsql_sync_on_auction_I50_B64_S20.json"},{"engine":"pgsql_plpgsql","scenario":"auction","durability":"sync_on","params":{"items":50,"subscribers":20,"bidders":8,"duration":10,"warmup":2,"skew":"uniform"},"throughput_bids_per_sec":2115.5,"total_bids":21155,"errors":0,"bid_latency_ms":{"mean":3.7806,"p50":3.7271,"p95":4.477,"p99":5.0309},"fanout_push_latency_ms":{"mean":3.7598,"p50":3.711,"p95":4.456,"p99":4.976},"fanout_events_received":422938,"fanout_events_per_sec":42293.9,"file":"pg_plpgsql_sync_on_auction_I50_B8_S20.json"},{"engine":"pgsql_plpgsql","scenario":"balls","durability":"sync_on","params":{"balls":128,"subscribers":10,"ticks":120,"warmup":10},"tick_latency_ms":{"mean":5.7245,"p50":5.6048,"p95":5.9375,"p99":6.3038,"min":5.2265,"max":16.8212},"max_hz":174.69,"meets_60hz":true,"fanout_delivery_ms":{"mean":5.7345,"p50":5.6243,"p95":5.9937,"p99":6.5855},"subscriber_events_received":1200,"file":"pg_plpgsql_sync_on_balls_N128_S10.json"},{"engine":"pgsql_plpgsql","scenario":"balls","durability":"sync_on","params":{"balls":256,"subscribers":10,"ticks":120,"warmup":10},"tick_latency_ms":{"mean":17.3234,"p50":17.2976,"p95":17.7595,"p99":18.0915,"min":16.5464,"max":19.3595},"max_hz":57.73,"meets_60hz":false,"fanout_delivery_ms":{"mean":17.3325,"p50":17.2817,"p95":17.8872,"p99":18.4634},"subscriber_events_received":1200,"file":"pg_plpgsql_sync_on_balls_N256_S10.json"},{"engine":"pgsql_plpgsql","scenario":"balls","durability":"sync_on","params":{"balls":512,"subscribers":10,"ticks":40,"warmup":10},"tick_latency_ms":{"mean":61.1006,"p50":60.9524,"p95":62.1135,"p99":62.773,"min":60.2013,"max":62.773},"max_hz":16.37,"meets_60hz":false,"fanout_delivery_ms":{"mean":61.1103,"p50":61.0003,"p95":62.3338,"p99":62.6461},"subscriber_events_received":400,"file":"pg_plpgsql_sync_on_balls_N512_S10.json"},{"engine":"pgsql_plpgsql","scenario":"balls","durability":"sync_on","params":{"balls":64,"subscribers":10,"ticks":120,"warmup":10},"tick_latency_ms":{"mean":2.4806,"p50":2.4614,"p95":2.7828,"p99":2.9001,"min":2.1986,"max":3.1477},"max_hz":403.13,"meets_60hz":true,"fanout_delivery_ms":{"mean":2.5391,"p50":2.5205,"p95":2.7957,"p99":2.9336},"subscriber_events_received":1200,"file":"pg_plpgsql_sync_on_balls_N64_S10.json"},{"engine":"spacetimedb","scenario":"auction","durability":"durable","params":{"items":100,"subscribers":20,"bidders":32,"duration":10,"warmup":2,"skew":"uniform"},"throughput_bids_per_sec":5049,"total_bids":50500,"errors":0,"bid_latency_ms":{"mean":6.3382,"p50":6.4182,"p95":10.2073,"p99":11.8645},"fanout_push_latency_ms":{"mean":5.3013,"p50":4.982,"p95":9.394,"p99":12.022},"fanout_events_received":1009343,"fanout_events_per_sec":100914.35,"file":"stdb_durable_auction_I100_B32_S20.json"},{"engine":"spacetimedb","scenario":"auction","durability":"durable","params":{"items":1,"subscribers":20,"bidders":32,"duration":10,"warmup":2,"skew":"hot"},"throughput_bids_per_sec":5304.03,"total_bids":53047,"errors":0,"bid_latency_ms":{"mean":6.0333,"p50":6.0771,"p95":9.7153,"p99":11.5983},"fanout_push_latency_ms":{"mean":5.245,"p50":4.914,"p95":9.306,"p99":12.213},"fanout_events_received":1060329,"fanout_events_per_sec":106019.42,"file":"stdb_durable_auction_I1_B32_S20_hot.json"},{"engine":"spacetimedb","scenario":"auction","durability":"durable","params":{"items":50,"subscribers":1,"bidders":16,"duration":10,"warmup":2,"skew":"uniform"},"throughput_bids_per_sec":8713.59,"total_bids":87132,"errors":0,"bid_latency_ms":{"mean":1.8357,"p50":1.9544,"p95":2.764,"p99":3.0435},"fanout_push_latency_ms":{"mean":1.9985,"p50":2.122,"p95":2.899,"p99":3.226},"fanout_events_received":87106,"fanout_events_per_sec":8710.99,"file":"stdb_durable_auction_I50_B16_S1.json"},{"engine":"spacetimedb","scenario":"auction","durability":"durable","params":{"items":50,"subscribers":10,"bidders":16,"duration":10,"warmup":2,"skew":"uniform"},"throughput_bids_per_sec":6913.53,"total_bids":69141,"errors":0,"bid_latency_ms":{"mean":2.3136,"p50":2.2487,"p95":3.5449,"p99":4.316},"fanout_push_latency_ms":{"mean":2.4304,"p50":2.304,"p95":3.857,"p99":4.789},"fanout_events_received":691254,"fanout_events_per_sec":69119.68,"file":"stdb_durable_auction_I50_B16_S10.json"},{"engine":"spacetimedb","scenario":"auction","durability":"durable","params":{"items":50,"subscribers":100,"bidders":16,"duration":10,"warmup":2,"skew":"uniform"},"throughput_bids_per_sec":1154.96,"total_bids":11556,"errors":0,"bid_latency_ms":{"mean":13.853,"p50":13.6106,"p95":21.744,"p99":24.2992},"fanout_push_latency_ms":{"mean":9.0399,"p50":8.465,"p95":17.102,"p99":22.433},"fanout_events_received":1154327,"fanout_events_per_sec":115368.84,"file":"stdb_durable_auction_I50_B16_S100.json"},{"engine":"spacetimedb","scenario":"auction","durability":"durable","params":{"items":50,"subscribers":50,"bidders":16,"duration":10,"warmup":2,"skew":"uniform"},"throughput_bids_per_sec":2237.26,"total_bids":22374,"errors":0,"bid_latency_ms":{"mean":7.1519,"p50":7.3079,"p95":11.1134,"p99":13.0547},"fanout_push_latency_ms":{"mean":5.4363,"p50":5.124,"p95":9.809,"p99":12.611},"fanout_events_received":1118076,"fanout_events_per_sec":111800.52,"file":"stdb_durable_auction_I50_B16_S50.json"},{"engine":"spacetimedb","scenario":"auction","durability":"durable","params":{"items":50,"subscribers":20,"bidders":1,"duration":10,"warmup":2,"skew":"uniform"},"throughput_bids_per_sec":876.21,"total_bids":8762,"errors":0,"bid_latency_ms":{"mean":1.1405,"p50":1.0176,"p95":1.9186,"p99":2.0991},"fanout_push_latency_ms":{"mean":1.1643,"p50":1.037,"p95":1.945,"p99":2.14},"fanout_events_received":175208,"fanout_events_per_sec":17520.98,"file":"stdb_durable_auction_I50_B1_S20.json"},{"engine":"spacetimedb","scenario":"auction","durability":"durable","params":{"items":50,"subscribers":20,"bidders":32,"duration":10,"warmup":2,"skew":"uniform"},"throughput_bids_per_sec":5432.04,"total_bids":54332,"errors":0,"bid_latency_ms":{"mean":5.891,"p50":5.8732,"p95":9.7046,"p99":11.6631},"fanout_push_latency_ms":{"mean":5.3187,"p50":4.971,"p95":9.51,"p99":12.232},"fanout_events_received":1086113,"fanout_events_per_sec":108588.2,"file":"stdb_durable_auction_I50_B32_S20.json"},{"engine":"spacetimedb","scenario":"auction","durability":"durable","params":{"items":50,"subscribers":20,"bidders":64,"duration":10,"warmup":2,"skew":"uniform"},"throughput_bids_per_sec":5375.08,"total_bids":53749,"errors":0,"bid_latency_ms":{"mean":11.9049,"p50":12.4011,"p95":19.1498,"p99":26.038},"fanout_push_latency_ms":{"mean":9.43,"p50":8.171,"p95":19.875,"p99":33.234},"fanout_events_received":1073999,"fanout_events_per_sec":107403.49,"file":"stdb_durable_auction_I50_B64_S20.json"},{"engine":"spacetimedb","scenario":"auction","durability":"durable","params":{"items":50,"subscribers":20,"bidders":8,"duration":10,"warmup":2,"skew":"uniform"},"throughput_bids_per_sec":3569.18,"total_bids":35692,"errors":0,"bid_latency_ms":{"mean":2.2405,"p50":2.1901,"p95":3.4021,"p99":3.9627},"fanout_push_latency_ms":{"mean":2.1149,"p50":2.023,"p95":3.341,"p99":3.966},"fanout_events_received":713741,"fanout_events_per_sec":71373.72,"file":"stdb_durable_auction_I50_B8_S20.json"},{"engine":"spacetimedb","scenario":"balls","durability":"durable","params":{"balls":128,"subscribers":10,"ticks":120,"warmup":10},"tick_latency_ms":{"mean":1.8242,"p50":1.7933,"p95":2.4159,"p99":2.6748,"min":1.2268,"max":3.0067},"max_hz":548.19,"meets_60hz":true,"fanout_delivery_ms":{"mean":2.0434,"p50":2.024,"p95":2.6767,"p99":3.1431},"subscriber_events_received":1200,"file":"stdb_durable_balls_N128_S10.json"},{"engine":"spacetimedb","scenario":"balls","durability":"durable","params":{"balls":256,"subscribers":10,"ticks":120,"warmup":10},"tick_latency_ms":{"mean":2.4428,"p50":2.4009,"p95":3.1766,"p99":3.5833,"min":1.7704,"max":3.9348},"max_hz":409.37,"meets_60hz":true,"fanout_delivery_ms":{"mean":3.0584,"p50":3.079,"p95":3.7387,"p99":4.083},"subscriber_events_received":1200,"file":"stdb_durable_balls_N256_S10.json"},{"engine":"spacetimedb","scenario":"balls","durability":"durable","params":{"balls":512,"subscribers":10,"ticks":80,"warmup":10},"tick_latency_ms":{"mean":4.098,"p50":3.8421,"p95":5.8233,"p99":6.1361,"min":3.1112,"max":6.1361},"max_hz":244.02,"meets_60hz":true,"fanout_delivery_ms":{"mean":5.072,"p50":5.0683,"p95":6.2241,"p99":6.6637},"subscriber_events_received":800,"file":"stdb_durable_balls_N512_S10.json"},{"engine":"spacetimedb","scenario":"balls","durability":"durable","params":{"balls":64,"subscribers":10,"ticks":120,"warmup":10},"tick_latency_ms":{"mean":1.2965,"p50":1.2191,"p95":1.9081,"p99":2.1903,"min":0.866,"max":2.2961},"max_hz":771.31,"meets_60hz":true,"fanout_delivery_ms":{"mean":1.4017,"p50":1.3747,"p95":1.9311,"p99":2.2162},"subscriber_events_received":1200,"file":"stdb_durable_balls_N64_S10.json"},{"engine":"spacetimedb","scenario":"auction","durability":"inmemory","params":{"items":1,"subscribers":20,"bidders":32,"duration":10,"warmup":2,"skew":"hot"},"throughput_bids_per_sec":5159.31,"total_bids":51598,"errors":0,"bid_latency_ms":{"mean":6.2016,"p50":6.2577,"p95":9.7096,"p99":11.2877},"fanout_push_latency_ms":{"mean":5.1004,"p50":4.832,"p95":8.883,"p99":11.105},"fanout_events_received":1031012,"fanout_events_per_sec":103091.48,"file":"stdb_inmemory_auction_I1_B32_S20_hot.json"},{"engine":"spacetimedb","scenario":"auction","durability":"inmemory","params":{"items":50,"subscribers":10,"bidders":16,"duration":10,"warmup":2,"skew":"uniform"},"throughput_bids_per_sec":7515.42,"total_bids":75154,"errors":0,"bid_latency_ms":{"mean":2.1283,"p50":2.0596,"p95":3.3088,"p99":3.9737},"fanout_push_latency_ms":{"mean":2.1571,"p50":2.041,"p95":3.435,"p99":4.132},"fanout_events_received":751388,"fanout_events_per_sec":75138.96,"file":"stdb_inmemory_auction_I50_B16_S10.json"},{"engine":"spacetimedb","scenario":"auction","durability":"inmemory","params":{"items":50,"subscribers":20,"bidders":32,"duration":10,"warmup":2,"skew":"uniform"},"throughput_bids_per_sec":5129.36,"total_bids":51297,"errors":0,"bid_latency_ms":{"mean":6.2379,"p50":6.3315,"p95":9.6295,"p99":11.6629},"fanout_push_latency_ms":{"mean":4.9678,"p50":4.708,"p95":8.718,"p99":11.041},"fanout_events_received":1025008,"fanout_events_per_sec":102493.96,"file":"stdb_inmemory_auction_I50_B32_S20.json"},{"engine":"spacetimedb","scenario":"balls","durability":"inmemory","params":{"balls":128,"subscribers":10,"ticks":120,"warmup":10},"tick_latency_ms":{"mean":1.736,"p50":1.6779,"p95":2.2987,"p99":2.5816,"min":1.2256,"max":2.8063},"max_hz":576.04,"meets_60hz":true,"fanout_delivery_ms":{"mean":2.0211,"p50":1.9938,"p95":2.6818,"p99":3.1435},"subscriber_events_received":1200,"file":"stdb_inmemory_balls_N128_S10.json"},{"engine":"spacetimedb","scenario":"balls","durability":"inmemory","params":{"balls":256,"subscribers":10,"ticks":120,"warmup":10},"tick_latency_ms":{"mean":2.4144,"p50":2.3311,"p95":3.3381,"p99":3.7117,"min":1.7222,"max":3.8455},"max_hz":414.18,"meets_60hz":true,"fanout_delivery_ms":{"mean":2.9657,"p50":2.9622,"p95":3.6651,"p99":4.3699},"subscriber_events_received":1200,"file":"stdb_inmemory_balls_N256_S10.json"},{"engine":"spacetimedb","scenario":"balls","durability":"inmemory","params":{"balls":512,"subscribers":10,"ticks":80,"warmup":10},"tick_latency_ms":{"mean":4.2281,"p50":3.973,"p95":6.0563,"p99":6.9773,"min":3.0539,"max":6.9773},"max_hz":236.51,"meets_60hz":true,"fanout_delivery_ms":{"mean":5.0215,"p50":5.0057,"p95":6.3314,"p99":6.9059},"subscriber_events_received":800,"file":"stdb_inmemory_balls_N512_S10.json"},{"engine":"spacetimedb","scenario":"balls","durability":"inmemory","params":{"balls":64,"subscribers":10,"ticks":120,"warmup":10},"tick_latency_ms":{"mean":1.2088,"p50":1.2543,"p95":1.5424,"p99":1.7834,"min":0.7321,"max":2.0487},"max_hz":827.27,"meets_60hz":true,"fanout_delivery_ms":{"mean":1.3729,"p50":1.3341,"p95":1.975,"p99":2.2373},"subscriber_events_received":1200,"file":"stdb_inmemory_balls_N64_S10.json"},{"engine":"whiskdb","scenario":"auction","durability":"ephemeral","params":{"items":1,"subscribers":20,"bidders":32,"duration":10,"warmup":2,"skew":"hot"},"throughput_bids_per_sec":5632.47,"total_bids":56326,"errors":0,"bid_latency_ms":{"mean":5.6794,"p50":4.9521,"p95":9.6198,"p99":11.5462},"fanout_push_latency_ms":{"mean":3.0217,"p50":2.852,"p95":5.518,"p99":7.654},"fanout_events_received":1126310,"fanout_events_per_sec":112628.47,"file":"whisk_ephemeral_auction_I1_B32_S20_hot.json"},{"engine":"whiskdb","scenario":"auction","durability":"ephemeral","params":{"items":50,"subscribers":10,"bidders":16,"duration":10,"warmup":2,"skew":"uniform"},"throughput_bids_per_sec":9845.82,"total_bids":98457,"errors":0,"bid_latency_ms":{"mean":1.6245,"p50":1.5323,"p95":2.6955,"p99":3.8459},"fanout_push_latency_ms":{"mean":0.8976,"p50":0.843,"p95":1.619,"p99":2.35},"fanout_events_received":984415,"fanout_events_per_sec":98442.69,"file":"whisk_ephemeral_auction_I50_B16_S10.json"},{"engine":"whiskdb","scenario":"auction","durability":"ephemeral","params":{"items":50,"subscribers":20,"bidders":32,"duration":10,"warmup":2,"skew":"uniform"},"throughput_bids_per_sec":5895.58,"total_bids":58956,"errors":0,"bid_latency_ms":{"mean":5.4273,"p50":4.6792,"p95":9.1623,"p99":11.0443},"fanout_push_latency_ms":{"mean":2.8813,"p50":2.723,"p95":5.34,"p99":7.216},"fanout_events_received":1178762,"fanout_events_per_sec":117875.78,"file":"whisk_ephemeral_auction_I50_B32_S20.json"},{"engine":"whiskdb","scenario":"balls","durability":"ephemeral","params":{"balls":128,"subscribers":10,"ticks":120,"warmup":10},"tick_latency_ms":{"mean":0.9745,"p50":0.9718,"p95":1.1829,"p99":1.4445,"min":0.6867,"max":1.7805},"max_hz":1026.17,"meets_60hz":true,"fanout_delivery_ms":{"mean":0.8018,"p50":0.792,"p95":1.1,"p99":1.3354},"subscriber_events_received":1200,"file":"whisk_ephemeral_balls_N128_S10.json"},{"engine":"whiskdb","scenario":"balls","durability":"ephemeral","params":{"balls":256,"subscribers":10,"ticks":120,"warmup":10},"tick_latency_ms":{"mean":1.2343,"p50":1.1818,"p95":1.6949,"p99":1.8826,"min":0.8899,"max":3.1412},"max_hz":810.18,"meets_60hz":true,"fanout_delivery_ms":{"mean":0.9881,"p50":0.9463,"p95":1.43,"p99":1.9341},"subscriber_events_received":1200,"file":"whisk_ephemeral_balls_N256_S10.json"},{"engine":"whiskdb","scenario":"balls","durability":"ephemeral","params":{"balls":512,"subscribers":10,"ticks":80,"warmup":10},"tick_latency_ms":{"mean":2.1047,"p50":2.0774,"p95":2.605,"p99":3.5543,"min":1.5619,"max":3.5543},"max_hz":475.13,"meets_60hz":true,"fanout_delivery_ms":{"mean":1.7328,"p50":1.698,"p95":2.3149,"p99":2.9316},"subscriber_events_received":800,"file":"whisk_ephemeral_balls_N512_S10.json"},{"engine":"whiskdb","scenario":"balls","durability":"ephemeral","params":{"balls":64,"subscribers":10,"ticks":120,"warmup":10},"tick_latency_ms":{"mean":0.8286,"p50":0.7871,"p95":1.1925,"p99":1.6306,"min":0.5159,"max":2.9281},"max_hz":1206.85,"meets_60hz":true,"fanout_delivery_ms":{"mean":0.7367,"p50":0.711,"p95":1.1353,"p99":1.5474},"subscriber_events_received":1200,"file":"whisk_ephemeral_balls_N64_S10.json"},{"engine":"whiskdb","scenario":"auction","durability":"relaxed","params":{"items":100,"subscribers":20,"bidders":32,"duration":10,"warmup":2,"skew":"uniform"},"throughput_bids_per_sec":5850.15,"total_bids":58512,"errors":0,"bid_latency_ms":{"mean":5.4691,"p50":4.6614,"p95":9.2103,"p99":11.278},"fanout_push_latency_ms":{"mean":2.9501,"p50":2.816,"p95":5.319,"p99":7.081},"fanout_events_received":1169859,"fanout_events_per_sec":116964.98,"file":"whisk_relaxed_auction_I100_B32_S20.json"},{"engine":"whiskdb","scenario":"auction","durability":"relaxed","params":{"items":1,"subscribers":20,"bidders":32,"duration":10,"warmup":2,"skew":"hot"},"throughput_bids_per_sec":5865.46,"total_bids":58675,"errors":0,"bid_latency_ms":{"mean":5.4543,"p50":4.6841,"p95":8.976,"p99":10.6243},"fanout_push_latency_ms":{"mean":2.7944,"p50":2.592,"p95":5.051,"p99":6.581},"fanout_events_received":1173180,"fanout_events_per_sec":117277.16,"file":"whisk_relaxed_auction_I1_B32_S20_hot.json"},{"engine":"whiskdb","scenario":"auction","durability":"relaxed","params":{"items":50,"subscribers":1,"bidders":16,"duration":10,"warmup":2,"skew":"uniform"},"throughput_bids_per_sec":23046.87,"total_bids":230469,"errors":0,"bid_latency_ms":{"mean":0.6937,"p50":0.6545,"p95":1.0843,"p99":1.9},"fanout_push_latency_ms":{"mean":0.5102,"p50":0.483,"p95":0.748,"p99":1.253},"fanout_events_received":230457,"fanout_events_per_sec":23045.67,"file":"whisk_relaxed_auction_I50_B16_S1.json"},{"engine":"whiskdb","scenario":"auction","durability":"relaxed","params":{"items":50,"subscribers":10,"bidders":16,"duration":10,"warmup":2,"skew":"uniform"},"throughput_bids_per_sec":8894.96,"total_bids":88946,"errors":0,"bid_latency_ms":{"mean":1.7981,"p50":1.87,"p95":2.6643,"p99":4.1122},"fanout_push_latency_ms":{"mean":1.0172,"p50":0.935,"p95":1.776,"p99":2.55},"fanout_events_received":889357,"fanout_events_per_sec":88939.32,"file":"whisk_relaxed_auction_I50_B16_S10.json"},{"engine":"whiskdb","scenario":"auction","durability":"relaxed","params":{"items":50,"subscribers":100,"bidders":16,"duration":10,"warmup":2,"skew":"uniform"},"throughput_bids_per_sec":1267.43,"total_bids":12674,"errors":0,"bid_latency_ms":{"mean":12.6223,"p50":12.9869,"p95":16.2222,"p99":17.9984},"fanout_push_latency_ms":{"mean":6.7369,"p50":6.397,"p95":12.077,"p99":14.116},"fanout_events_received":1265839,"fanout_events_per_sec":126586.77,"file":"whisk_relaxed_auction_I50_B16_S100.json"},{"engine":"whiskdb","scenario":"auction","durability":"relaxed","params":{"items":50,"subscribers":50,"bidders":16,"duration":10,"warmup":2,"skew":"uniform"},"throughput_bids_per_sec":2476.15,"total_bids":24764,"errors":0,"bid_latency_ms":{"mean":6.4612,"p50":6.5437,"p95":9.6387,"p99":11.16},"fanout_push_latency_ms":{"mean":3.4285,"p50":3.206,"p95":6.226,"p99":7.848},"fanout_events_received":1237403,"fanout_events_per_sec":123727.62,"file":"whisk_relaxed_auction_I50_B16_S50.json"},{"engine":"whiskdb","scenario":"auction","durability":"relaxed","params":{"items":50,"subscribers":20,"bidders":1,"duration":10,"warmup":2,"skew":"uniform"},"throughput_bids_per_sec":1892.01,"total_bids":18921,"errors":0,"bid_latency_ms":{"mean":0.5277,"p50":0.5017,"p95":0.6843,"p99":1.0193},"fanout_push_latency_ms":{"mean":0.4281,"p50":0.415,"p95":0.602,"p99":0.87},"fanout_events_received":378400,"fanout_events_per_sec":37838.29,"file":"whisk_relaxed_auction_I50_B1_S20.json"},{"engine":"whiskdb","scenario":"auction","durability":"relaxed","params":{"items":50,"subscribers":20,"bidders":32,"duration":10,"warmup":2,"skew":"uniform"},"throughput_bids_per_sec":5892.72,"total_bids":58941,"errors":0,"bid_latency_ms":{"mean":5.43,"p50":4.6497,"p95":9.0176,"p99":10.941},"fanout_push_latency_ms":{"mean":2.813,"p50":2.621,"p95":5.123,"p99":6.746},"fanout_events_received":1178454,"fanout_events_per_sec":117817.9,"file":"whisk_relaxed_auction_I50_B32_S20.json"},{"engine":"whiskdb","scenario":"auction","durability":"relaxed","params":{"items":50,"subscribers":20,"bidders":64,"duration":10,"warmup":2,"skew":"uniform"},"throughput_bids_per_sec":6202.48,"total_bids":62052,"errors":0,"bid_latency_ms":{"mean":10.3161,"p50":8.6953,"p95":18.0097,"p99":19.7364},"fanout_push_latency_ms":{"mean":5.2965,"p50":4.962,"p95":9.458,"p99":12.145},"fanout_events_received":1240607,"fanout_events_per_sec":124006.38,"file":"whisk_relaxed_auction_I50_B64_S20.json"},{"engine":"whiskdb","scenario":"auction","durability":"relaxed","params":{"items":50,"subscribers":20,"bidders":8,"duration":10,"warmup":2,"skew":"uniform"},"throughput_bids_per_sec":4843.84,"total_bids":48442,"errors":0,"bid_latency_ms":{"mean":1.6508,"p50":1.6047,"p95":2.3568,"p99":3.4572},"fanout_push_latency_ms":{"mean":1.0496,"p50":1.022,"p95":1.692,"p99":2.556},"fanout_events_received":968763,"fanout_events_per_sec":96869.15,"file":"whisk_relaxed_auction_I50_B8_S20.json"},{"engine":"whiskdb","scenario":"balls","durability":"relaxed","params":{"balls":128,"subscribers":10,"ticks":120,"warmup":10},"tick_latency_ms":{"mean":1.0196,"p50":1.005,"p95":1.3007,"p99":1.4795,"min":0.7459,"max":1.5011},"max_hz":980.78,"meets_60hz":true,"fanout_delivery_ms":{"mean":0.813,"p50":0.7939,"p95":1.161,"p99":1.3276},"subscriber_events_received":1200,"file":"whisk_relaxed_balls_N128_S10.json"},{"engine":"whiskdb","scenario":"balls","durability":"relaxed","params":{"balls":256,"subscribers":10,"ticks":120,"warmup":10},"tick_latency_ms":{"mean":1.3551,"p50":1.3113,"p95":1.8354,"p99":2.2202,"min":0.9492,"max":3.3948},"max_hz":737.95,"meets_60hz":true,"fanout_delivery_ms":{"mean":1.0608,"p50":1.0188,"p95":1.5231,"p99":2.0157},"subscriber_events_received":1200,"file":"whisk_relaxed_balls_N256_S10.json"},{"engine":"whiskdb","scenario":"balls","durability":"relaxed","params":{"balls":512,"subscribers":10,"ticks":80,"warmup":10},"tick_latency_ms":{"mean":2.0074,"p50":1.9965,"p95":2.3123,"p99":4.0353,"min":1.5143,"max":4.0353},"max_hz":498.16,"meets_60hz":true,"fanout_delivery_ms":{"mean":1.7128,"p50":1.6948,"p95":2.2286,"p99":2.4789},"subscriber_events_received":800,"file":"whisk_relaxed_balls_N512_S10.json"},{"engine":"whiskdb","scenario":"balls","durability":"relaxed","params":{"balls":64,"subscribers":10,"ticks":120,"warmup":10},"tick_latency_ms":{"mean":0.8966,"p50":0.863,"p95":1.2229,"p99":1.5648,"min":0.5944,"max":2.575},"max_hz":1115.32,"meets_60hz":true,"fanout_delivery_ms":{"mean":0.7348,"p50":0.6825,"p95":1.0717,"p99":2.3083},"subscriber_events_received":1200,"file":"whisk_relaxed_balls_N64_S10.json"},{"engine":"whiskdb","scenario":"auction","durability":"strict","params":{"items":100,"subscribers":20,"bidders":32,"duration":10,"warmup":2,"skew":"uniform"},"throughput_bids_per_sec":5379.34,"total_bids":53802,"errors":0,"bid_latency_ms":{"mean":5.948,"p50":6.1161,"p95":7.8457,"p99":9.3275},"fanout_push_latency_ms":{"mean":4.4521,"p50":4.454,"p95":6.417,"p99":7.463},"fanout_events_received":1075543,"fanout_events_per_sec":107537.19,"file":"whisk_strict_auction_I100_B32_S20.json"},{"engine":"whiskdb","scenario":"auction","durability":"strict","params":{"items":1,"subscribers":20,"bidders":32,"duration":10,"warmup":2,"skew":"hot"},"throughput_bids_per_sec":5567.61,"total_bids":55681,"errors":0,"bid_latency_ms":{"mean":5.7462,"p50":5.962,"p95":7.494,"p99":9.2428},"fanout_push_latency_ms":{"mean":4.1917,"p50":4.194,"p95":6.039,"p99":6.99},"fanout_events_received":1113137,"fanout_events_per_sec":111303.81,"file":"whisk_strict_auction_I1_B32_S20_hot.json"},{"engine":"whiskdb","scenario":"auction","durability":"strict","params":{"items":50,"subscribers":1,"bidders":16,"duration":10,"warmup":2,"skew":"uniform"},"throughput_bids_per_sec":7240.42,"total_bids":72400,"errors":0,"bid_latency_ms":{"mean":2.2095,"p50":2.1606,"p95":2.7316,"p99":3.1573},"fanout_push_latency_ms":{"mean":2.1984,"p50":2.163,"p95":2.728,"p99":3.093},"fanout_events_received":72384,"fanout_events_per_sec":7238.82,"file":"whisk_strict_auction_I50_B16_S1.json"},{"engine":"whiskdb","scenario":"auction","durability":"strict","params":{"items":50,"subscribers":10,"bidders":16,"duration":10,"warmup":2,"skew":"uniform"},"throughput_bids_per_sec":6015.95,"total_bids":60161,"errors":0,"bid_latency_ms":{"mean":2.6587,"p50":2.6647,"p95":3.4913,"p99":4.1772},"fanout_push_latency_ms":{"mean":2.3503,"p50":2.331,"p95":3.085,"p99":3.548},"fanout_events_received":601463,"fanout_events_per_sec":60144.77,"file":"whisk_strict_auction_I50_B16_S10.json"},{"engine":"whiskdb","scenario":"auction","durability":"strict","params":{"items":50,"subscribers":100,"bidders":16,"duration":10,"warmup":2,"skew":"uniform"},"throughput_bids_per_sec":1279.32,"total_bids":12793,"errors":0,"bid_latency_ms":{"mean":12.5131,"p50":13.5319,"p95":16.0046,"p99":17.8351},"fanout_push_latency_ms":{"mean":8.556,"p50":8.782,"p95":13.24,"p99":14.746},"fanout_events_received":1277861,"fanout_events_per_sec":127788.3,"file":"whisk_strict_auction_I50_B16_S100.json"},{"engine":"whiskdb","scenario":"auction","durability":"strict","params":{"items":50,"subscribers":50,"bidders":16,"duration":10,"warmup":2,"skew":"uniform"},"throughput_bids_per_sec":2330.93,"total_bids":23313,"errors":0,"bid_latency_ms":{"mean":6.8617,"p50":7.416,"p95":8.8423,"p99":10.7287},"fanout_push_latency_ms":{"mean":5.0447,"p50":5.194,"p95":7.395,"p99":8.34},"fanout_events_received":1165136,"fanout_events_per_sec":116494.91,"file":"whisk_strict_auction_I50_B16_S50.json"},{"engine":"whiskdb","scenario":"auction","durability":"strict","params":{"items":50,"subscribers":20,"bidders":1,"duration":10,"warmup":2,"skew":"uniform"},"throughput_bids_per_sec":644.61,"total_bids":6447,"errors":0,"bid_latency_ms":{"mean":1.5495,"p50":1.5163,"p95":1.9601,"p99":2.1785},"fanout_push_latency_ms":{"mean":1.7069,"p50":1.674,"p95":2.134,"p99":2.365},"fanout_events_received":128920,"fanout_events_per_sec":12890.12,"file":"whisk_strict_auction_I50_B1_S20.json"},{"engine":"whiskdb","scenario":"auction","durability":"strict","params":{"items":50,"subscribers":20,"bidders":32,"duration":10,"warmup":2,"skew":"uniform"},"throughput_bids_per_sec":5335.66,"total_bids":53355,"errors":0,"bid_latency_ms":{"mean":5.9974,"p50":6.2919,"p95":7.6762,"p99":9.0201},"fanout_push_latency_ms":{"mean":4.4095,"p50":4.44,"p95":6.304,"p99":7.162},"fanout_events_received":1066460,"fanout_events_per_sec":106649.21,"file":"whisk_strict_auction_I50_B32_S20.json"},{"engine":"whiskdb","scenario":"auction","durability":"strict","params":{"items":50,"subscribers":20,"bidders":64,"duration":10,"warmup":2,"skew":"uniform"},"throughput_bids_per_sec":6257.64,"total_bids":62579,"errors":0,"bid_latency_ms":{"mean":10.2261,"p50":10.5504,"p95":13.2459,"p99":16.2226},"fanout_push_latency_ms":{"mean":6.8007,"p50":6.773,"p95":10.033,"p99":11.496},"fanout_events_received":1250351,"fanout_events_per_sec":125029.97,"file":"whisk_strict_auction_I50_B64_S20.json"},{"engine":"whiskdb","scenario":"auction","durability":"strict","params":{"items":50,"subscribers":20,"bidders":8,"duration":10,"warmup":2,"skew":"uniform"},"throughput_bids_per_sec":2862.49,"total_bids":28625,"errors":0,"bid_latency_ms":{"mean":2.7941,"p50":2.7857,"p95":3.7412,"p99":4.244},"fanout_push_latency_ms":{"mean":2.5939,"p50":2.551,"p95":3.435,"p99":3.899},"fanout_events_received":572320,"fanout_events_per_sec":57231.77,"file":"whisk_strict_auction_I50_B8_S20.json"},{"engine":"whiskdb","scenario":"balls","durability":"strict","params":{"balls":128,"subscribers":10,"ticks":120,"warmup":10},"tick_latency_ms":{"mean":1.8051,"p50":1.7653,"p95":2.0567,"p99":2.525,"min":1.5837,"max":2.5413},"max_hz":553.99,"meets_60hz":true,"fanout_delivery_ms":{"mean":2.1217,"p50":2.0821,"p95":2.5821,"p99":3.0607},"subscriber_events_received":1200,"file":"whisk_strict_balls_N128_S10.json"},{"engine":"whiskdb","scenario":"balls","durability":"strict","params":{"balls":256,"subscribers":10,"ticks":120,"warmup":10},"tick_latency_ms":{"mean":2.1754,"p50":2.1202,"p95":2.4656,"p99":3.6292,"min":1.894,"max":5.1373},"max_hz":459.69,"meets_60hz":true,"fanout_delivery_ms":{"mean":2.5796,"p50":2.5151,"p95":3.0499,"p99":5.2196},"subscriber_events_received":1200,"file":"whisk_strict_balls_N256_S10.json"},{"engine":"whiskdb","scenario":"balls","durability":"strict","params":{"balls":512,"subscribers":10,"ticks":80,"warmup":10},"tick_latency_ms":{"mean":2.6999,"p50":2.6879,"p95":2.92,"p99":3.3648,"min":2.4127,"max":3.3648},"max_hz":370.38,"meets_60hz":true,"fanout_delivery_ms":{"mean":3.3234,"p50":3.3084,"p95":3.8446,"p99":4.1126},"subscriber_events_received":800,"file":"whisk_strict_balls_N512_S10.json"},{"engine":"whiskdb","scenario":"balls","durability":"strict","params":{"balls":64,"subscribers":10,"ticks":120,"warmup":10},"tick_latency_ms":{"mean":1.959,"p50":1.9209,"p95":2.3141,"p99":2.9604,"min":1.6142,"max":3.2335},"max_hz":510.46,"meets_60hz":true,"fanout_delivery_ms":{"mean":2.2167,"p50":2.1832,"p95":2.6571,"p99":3.3609},"subscriber_events_received":1200,"file":"whisk_strict_balls_N64_S10.json"}]};
+
+  const COLORS = {
+    whisk_strict: '#1e3a5f',
+    whisk_relaxed: '#3b82f6',
+    whisk_ephemeral: '#93c5fd',
+    stdb_durable: '#0d9488',
+    stdb_inmemory: '#5eead4',
+    pg_pl_on: '#b45309',
+    pg_pl_off: '#f59e0b',
+    pg_2t_on: '#64748b'
+  };
+
+  function findRun(engine, scenario, durability, pred) {
+    return BENCH_DATA.runs.find(function (r) {
+      return r.engine === engine && r.scenario === scenario && r.durability === durability && (!pred || pred(r));
+    });
+  }
+
+  function svgEl(tag, attrs, text) {
+    var el = document.createElementNS('http://www.w3.org/2000/svg', tag);
+    if (attrs) {
+      Object.keys(attrs).forEach(function (k) {
+        el.setAttribute(k, String(attrs[k]));
+      });
+    }
+    if (text !== undefined) el.textContent = String(text);
+    return el;
+  }
+
+  function drawLegend(svg, items, xStart, yStart, cols) {
+    var colW = cols === 2 ? 250 : 145;
+    items.forEach(function (item, i) {
+      var col = i % (cols || 3);
+      var row = Math.floor(i / (cols || 3));
+      var x = xStart + col * colW;
+      var y = yStart + row * 18;
+      svg.appendChild(svgEl('rect', { x: x, y: y - 9, width: 11, height: 11, rx: 2, fill: item.color }));
+      svg.appendChild(svgEl('text', { x: x + 16, y: y, 'font-size': 11, fill: '#334155', 'font-family': 'sans-serif' }, item.label));
+    });
+  }
+
+  // Generic Grouped Bar Chart Builder
+  function renderGroupedBarChart(svgId, opts) {
+    var svg = document.getElementById(svgId);
+    if (!svg) return;
+    while (svg.firstChild) svg.removeChild(svg.firstChild);
+
+    var W = opts.width || 640;
+    var H = opts.height || 380;
+    var pad = { top: opts.topPad || 58, right: 20, bottom: 48, left: 58 };
+    var plotW = W - pad.left - pad.right;
+    var plotH = H - pad.top - pad.bottom;
+
+    // Title
+    svg.appendChild(svgEl('text', { x: pad.left, y: 20, 'font-size': 13.5, 'font-weight': 'bold', fill: '#1e3a5f', 'font-family': 'Georgia, serif' }, opts.title));
+
+    drawLegend(svg, opts.series.map(function (s) { return { label: s.label, color: s.color }; }), pad.left, 38, opts.legendCols || 3);
+
+    var maxVal = opts.maxY;
+    if (!maxVal) {
+      maxVal = 0;
+      opts.categories.forEach(function (cat, ci) {
+        opts.series.forEach(function (s) {
+          var v = s.values[ci];
+          if (v !== null && v !== undefined && v > maxVal) maxVal = v;
+        });
+      });
+      maxVal = maxVal * 1.15;
+    }
+
+    // Y gridlines & ticks
+    var ticks = 5;
+    for (var t = 0; t <= ticks; t++) {
+      var val = (maxVal / ticks) * t;
+      var y = pad.top + plotH - (val / maxVal) * plotH;
+      svg.appendChild(svgEl('line', { x1: pad.left, y1: y, x2: pad.left + plotW, y2: y, stroke: t === 0 ? '#64748b' : '#e2e8f0', 'stroke-width': t === 0 ? 1.2 : 1 }));
+      svg.appendChild(svgEl('text', { x: pad.left - 8, y: y + 4, 'text-anchor': 'end', 'font-size': 10.5, fill: '#475569', 'font-family': 'monospace' }, opts.yFormat ? opts.yFormat(val) : Math.round(val)));
+    }
+
+    // Y axis label
+    if (opts.yLabel) {
+      svg.appendChild(svgEl('text', {
+        x: 15, y: pad.top + plotH / 2,
+        transform: 'rotate(-90 15 ' + (pad.top + plotH / 2) + ')',
+        'text-anchor': 'middle', 'font-size': 11, fill: '#334155', 'font-family': 'sans-serif'
+      }, opts.yLabel));
+    }
+
+    // Optional threshold line (e.g. 16.67 ms 60 Hz)
+    if (opts.threshold) {
+      var ty = pad.top + plotH - (opts.threshold.value / maxVal) * plotH;
+      svg.appendChild(svgEl('line', { x1: pad.left, y1: ty, x2: pad.left + plotW, y2: ty, stroke: '#dc2626', 'stroke-width': 1.6, 'stroke-dasharray': '6,4' }));
+      svg.appendChild(svgEl('text', { x: pad.left + plotW - 4, y: ty - 5, 'text-anchor': 'end', 'font-size': 10.5, 'font-weight': 'bold', fill: '#dc2626', 'font-family': 'sans-serif' }, opts.threshold.label));
+    }
+
+    var nCat = opts.categories.length;
+    var nSer = opts.series.length;
+    var groupW = plotW / nCat;
+    var barAreaW = groupW * 0.78;
+    var barW = Math.min(34, barAreaW / nSer - 2);
+    var totalBarsW = nSer * barW + (nSer - 1) * 2;
+
+    opts.categories.forEach(function (cat, ci) {
+      var gx = pad.left + ci * groupW + (groupW - totalBarsW) / 2;
+      var catLines = String(cat).split('\n');
+      var catText = svgEl('text', { x: pad.left + ci * groupW + groupW / 2, y: pad.top + plotH + 16, 'text-anchor': 'middle', 'font-size': 11, 'font-weight': '600', fill: '#1e293b', 'font-family': 'sans-serif' });
+      catLines.forEach(function (line, li) {
+        var tspan = svgEl('tspan', { x: pad.left + ci * groupW + groupW / 2, dy: li === 0 ? 0 : 13 }, line);
+        catText.appendChild(tspan);
+      });
+      svg.appendChild(catText);
+
+      opts.series.forEach(function (s, si) {
+        var v = s.values[ci];
+        if (v === null || v === undefined) return;
+        var bh = Math.max(1, (v / maxVal) * plotH);
+        var bx = gx + si * (barW + 2);
+        var by = pad.top + plotH - bh;
+        svg.appendChild(svgEl('rect', { x: bx, y: by, width: barW, height: bh, fill: s.color, rx: 1.5 }));
+        if (opts.showLabels !== false) {
+          var lbl = opts.valFormat ? opts.valFormat(v) : String(v);
+          svg.appendChild(svgEl('text', { x: bx + barW / 2, y: by - 4, 'text-anchor': 'middle', 'font-size': 9.2, fill: '#1e293b', 'font-family': 'monospace' }, lbl));
+        }
+      });
+    });
+
+    if (opts.xLabel) {
+      svg.appendChild(svgEl('text', { x: pad.left + plotW / 2, y: H - 6, 'text-anchor': 'middle', 'font-size': 11, fill: '#334155', 'font-family': 'sans-serif' }, opts.xLabel));
+    }
+  }
+
+  // Generic Line Chart Builder
+  function renderLineChart(svgId, opts) {
+    var svg = document.getElementById(svgId);
+    if (!svg) return;
+    while (svg.firstChild) svg.removeChild(svg.firstChild);
+
+    var W = opts.width || 640;
+    var H = opts.height || 380;
+    var pad = { top: opts.topPad || 58, right: 24, bottom: 46, left: 60 };
+    var plotW = W - pad.left - pad.right;
+    var plotH = H - pad.top - pad.bottom;
+
+    svg.appendChild(svgEl('text', { x: pad.left, y: 20, 'font-size': 13.5, 'font-weight': 'bold', fill: '#1e3a5f', 'font-family': 'Georgia, serif' }, opts.title));
+    drawLegend(svg, opts.series.map(function (s) { return { label: s.label, color: s.color }; }), pad.left, 38, opts.legendCols || 2);
+
+    var maxVal = opts.maxY;
+    if (!maxVal) {
+      maxVal = 0;
+      opts.series.forEach(function (s) {
+        s.values.forEach(function (v) { if (v > maxVal) maxVal = v; });
+      });
+      maxVal = maxVal * 1.15;
+    }
+
+    var ticks = 5;
+    for (var t = 0; t <= ticks; t++) {
+      var val = (maxVal / ticks) * t;
+      var y = pad.top + plotH - (val / maxVal) * plotH;
+      svg.appendChild(svgEl('line', { x1: pad.left, y1: y, x2: pad.left + plotW, y2: y, stroke: t === 0 ? '#64748b' : '#e2e8f0', 'stroke-width': t === 0 ? 1.2 : 1 }));
+      svg.appendChild(svgEl('text', { x: pad.left - 8, y: y + 4, 'text-anchor': 'end', 'font-size': 10.5, fill: '#475569', 'font-family': 'monospace' }, opts.yFormat ? opts.yFormat(val) : Math.round(val)));
+    }
+
+    if (opts.yLabel) {
+      svg.appendChild(svgEl('text', {
+        x: 15, y: pad.top + plotH / 2,
+        transform: 'rotate(-90 15 ' + (pad.top + plotH / 2) + ')',
+        'text-anchor': 'middle', 'font-size': 11, fill: '#334155', 'font-family': 'sans-serif'
+      }, opts.yLabel));
+    }
+
+    var nCat = opts.categories.length;
+    var xs = opts.categories.map(function (cat, ci) {
+      var x = pad.left + (ci / (nCat - 1)) * (plotW - 24) + 12;
+      svg.appendChild(svgEl('line', { x1: x, y1: pad.top, x2: x, y2: pad.top + plotH, stroke: '#f1f5f9', 'stroke-width': 1 }));
+      svg.appendChild(svgEl('text', { x: x, y: pad.top + plotH + 18, 'text-anchor': 'middle', 'font-size': 11.5, 'font-weight': '600', fill: '#1e293b', 'font-family': 'sans-serif' }, cat));
+      return x;
+    });
+
+    opts.series.forEach(function (s) {
+      var pts = s.values.map(function (v, i) {
+        var y = pad.top + plotH - (v / maxVal) * plotH;
+        return xs[i] + ',' + y;
+      }).join(' ');
+      svg.appendChild(svgEl('polyline', { fill: 'none', stroke: s.color, 'stroke-width': 2.5, points: pts }));
+      s.values.forEach(function (v, i) {
+        var y = pad.top + plotH - (v / maxVal) * plotH;
+        svg.appendChild(svgEl('circle', { cx: xs[i], cy: y, r: 4.2, fill: s.color, stroke: '#ffffff', 'stroke-width': 1.2 }));
+        if (s.labelPoints) {
+          var dy = s.labelOffset ? s.labelOffset : -8;
+          svg.appendChild(svgEl('text', { x: xs[i], y: y + dy, 'text-anchor': 'middle', 'font-size': 9.5, 'font-weight': '600', fill: s.color, 'font-family': 'monospace' }, opts.valFormat ? opts.valFormat(v) : v));
+        }
+      });
+    });
+
+    if (opts.xLabel) {
+      svg.appendChild(svgEl('text', { x: pad.left + plotW / 2, y: H - 6, 'text-anchor': 'middle', 'font-size': 11, fill: '#334155', 'font-family': 'sans-serif' }, opts.xLabel));
+    }
+  }
+
+  // Render All Charts from BENCH_DATA
+  function renderAllCharts() {
+    var ballNs = [64, 128, 256, 512];
+    var ballCats = ['N = 64', 'N = 128', 'N = 256', 'N = 512'];
+
+    // Slide 5: Balls Tick Mean Latency
+    renderGroupedBarChart('chart-balls-tick', {
+      title: 'Mean Physics Tick Latency vs. Entity Count (S = 10)',
+      categories: ballCats,
+      yLabel: 'Tick Latency (ms, lower is better)',
+      xLabel: 'Number of Colliding Balls (N)',
+      maxY: 70,
+      threshold: { value: 16.67, label: '60 Hz Budget = 16.67 ms' },
+      valFormat: function (v) { return v.toFixed(1); },
+      legendCols: 3,
+      series: [
+        { label: 'WhiskDB strict', color: COLORS.whisk_strict, values: ballNs.map(function (n) { return findRun('whiskdb', 'balls', 'strict', function (r) { return r.params.balls === n; }).tick_latency_ms.mean; }) },
+        { label: 'WhiskDB relaxed', color: COLORS.whisk_relaxed, values: ballNs.map(function (n) { return findRun('whiskdb', 'balls', 'relaxed', function (r) { return r.params.balls === n; }).tick_latency_ms.mean; }) },
+        { label: 'SpacetimeDB durable', color: COLORS.stdb_durable, values: ballNs.map(function (n) { return findRun('spacetimedb', 'balls', 'durable', function (r) { return r.params.balls === n; }).tick_latency_ms.mean; }) },
+        { label: 'PG 2-Tier sync_on', color: COLORS.pg_2t_on, values: ballNs.map(function (n) { return findRun('pgsql_2tier', 'balls', 'sync_on', function (r) { return r.params.balls === n; }).tick_latency_ms.mean; }) },
+        { label: 'PG PL/pgSQL sync_on', color: COLORS.pg_pl_on, values: ballNs.map(function (n) { return findRun('pgsql_plpgsql', 'balls', 'sync_on', function (r) { return r.params.balls === n; }).tick_latency_ms.mean; }) }
+      ]
+    });
+
+    // Slide 6: Balls Fanout p95 Delivery Latency
+    renderGroupedBarChart('chart-balls-fanout', {
+      title: 'Subscriber Fan-Out Delivery p95 Latency (S = 10)',
+      categories: ballCats,
+      yLabel: 'p95 Delivery Latency (ms)',
+      xLabel: 'Number of Colliding Balls (N)',
+      maxY: 70,
+      valFormat: function (v) { return v.toFixed(1); },
+      legendCols: 3,
+      series: [
+        { label: 'WhiskDB strict', color: COLORS.whisk_strict, values: ballNs.map(function (n) { return findRun('whiskdb', 'balls', 'strict', function (r) { return r.params.balls === n; }).fanout_delivery_ms.p95; }) },
+        { label: 'WhiskDB relaxed', color: COLORS.whisk_relaxed, values: ballNs.map(function (n) { return findRun('whiskdb', 'balls', 'relaxed', function (r) { return r.params.balls === n; }).fanout_delivery_ms.p95; }) },
+        { label: 'SpacetimeDB durable', color: COLORS.stdb_durable, values: ballNs.map(function (n) { return findRun('spacetimedb', 'balls', 'durable', function (r) { return r.params.balls === n; }).fanout_delivery_ms.p95; }) },
+        { label: 'PG 2-Tier sync_on', color: COLORS.pg_2t_on, values: ballNs.map(function (n) { return findRun('pgsql_2tier', 'balls', 'sync_on', function (r) { return r.params.balls === n; }).fanout_delivery_ms.p95; }) },
+        { label: 'PG PL/pgSQL sync_on', color: COLORS.pg_pl_on, values: ballNs.map(function (n) { return findRun('pgsql_plpgsql', 'balls', 'sync_on', function (r) { return r.params.balls === n; }).fanout_delivery_ms.p95; }) }
+      ]
+    });
+
+    // Slide 7: Uniform vs Hot-Item Auction
+    renderGroupedBarChart('chart-auction-hot', {
+      title: 'Auction Throughput: Uniform (I=100) vs. Hot-Item (I=1)',
+      categories: ['WhiskDB\n(strict)', 'WhiskDB\n(relaxed)', 'SpacetimeDB\n(durable)', 'PG PL/pgSQL\n(sync_on)', 'PG 2-Tier\n(sync_on)'],
+      yLabel: 'Throughput (bids / sec, higher is better)',
+      xLabel: 'Engine & Durability Configuration (B = 32, S = 20)',
+      maxY: 6800,
+      valFormat: function (v) { return Math.round(v).toLocaleString(); },
+      legendCols: 2,
+      series: [
+        {
+          label: 'Uniform (I = 100)',
+          color: COLORS.whisk_relaxed,
+          values: [
+            findRun('whiskdb', 'auction', 'strict', function (r) { return r.params.skew === 'uniform' && r.params.bidders === 32; }).throughput_bids_per_sec,
+            findRun('whiskdb', 'auction', 'relaxed', function (r) { return r.params.skew === 'uniform' && r.params.bidders === 32; }).throughput_bids_per_sec,
+            findRun('spacetimedb', 'auction', 'durable', function (r) { return r.params.skew === 'uniform' && r.params.bidders === 32; }).throughput_bids_per_sec,
+            findRun('pgsql_plpgsql', 'auction', 'sync_on', function (r) { return r.params.skew === 'uniform' && r.params.bidders === 32 && r.params.items === 100; }).throughput_bids_per_sec,
+            null
+          ]
+        },
+        {
+          label: 'Hot-Item Contention (I = 1)',
+          color: COLORS.whisk_strict,
+          values: [
+            findRun('whiskdb', 'auction', 'strict', function (r) { return r.params.skew === 'hot'; }).throughput_bids_per_sec,
+            findRun('whiskdb', 'auction', 'relaxed', function (r) { return r.params.skew === 'hot'; }).throughput_bids_per_sec,
+            findRun('spacetimedb', 'auction', 'durable', function (r) { return r.params.skew === 'hot'; }).throughput_bids_per_sec,
+            findRun('pgsql_plpgsql', 'auction', 'sync_on', function (r) { return r.params.skew === 'hot'; }).throughput_bids_per_sec,
+            findRun('pgsql_2tier', 'auction', 'sync_on', function (r) { return r.params.skew === 'hot'; }).throughput_bids_per_sec
+          ]
+        }
+      ]
+    });
+
+    // Slide 8: Subscriber Fan-Out Scaling (S = 1, 10, 50, 100)
+    var sVals = [1, 10, 50, 100];
+    var sCats = ['S = 1', 'S = 10', 'S = 50', 'S = 100'];
+    function getSRun(e, dur, s) {
+      return findRun(e, 'auction', dur, function (r) { return r.params.subscribers === s && r.params.bidders === 16 && r.params.items === 50; });
+    }
+
+    renderLineChart('chart-fanout-tput', {
+      width: 540, height: 340, topPad: 72,
+      title: 'Bid Throughput vs. Subscribers (I=50, B=16)',
+      categories: sCats,
+      yLabel: 'Bids / sec',
+      xLabel: 'Concurrent Subscribers (S)',
+      legendCols: 2,
+      series: [
+        { label: 'WhiskDB relaxed', color: COLORS.whisk_relaxed, values: sVals.map(function (s) { return getSRun('whiskdb', 'relaxed', s).throughput_bids_per_sec; }) },
+        { label: 'WhiskDB strict', color: COLORS.whisk_strict, values: sVals.map(function (s) { return getSRun('whiskdb', 'strict', s).throughput_bids_per_sec; }) },
+        { label: 'SpacetimeDB durable', color: COLORS.stdb_durable, values: sVals.map(function (s) { return getSRun('spacetimedb', 'durable', s).throughput_bids_per_sec; }) },
+        { label: 'PG PL/pgSQL sync_on', color: COLORS.pg_pl_on, values: sVals.map(function (s) { return getSRun('pgsql_plpgsql', 'sync_on', s).throughput_bids_per_sec; }) }
+      ]
+    });
+
+    renderLineChart('chart-fanout-lat', {
+      width: 540, height: 340, topPad: 72,
+      title: 'Fan-Out Push p95 Latency vs. Subscribers',
+      categories: sCats,
+      yLabel: 'Push p95 Latency (ms)',
+      xLabel: 'Concurrent Subscribers (S)',
+      legendCols: 2,
+      series: [
+        { label: 'WhiskDB relaxed', color: COLORS.whisk_relaxed, values: sVals.map(function (s) { return getSRun('whiskdb', 'relaxed', s).fanout_push_latency_ms.p95; }) },
+        { label: 'WhiskDB strict', color: COLORS.whisk_strict, values: sVals.map(function (s) { return getSRun('whiskdb', 'strict', s).fanout_push_latency_ms.p95; }) },
+        { label: 'SpacetimeDB durable', color: COLORS.stdb_durable, values: sVals.map(function (s) { return getSRun('spacetimedb', 'durable', s).fanout_push_latency_ms.p95; }) },
+        { label: 'PG PL/pgSQL sync_on', color: COLORS.pg_pl_on, values: sVals.map(function (s) { return getSRun('pgsql_plpgsql', 'sync_on', s).fanout_push_latency_ms.p95; }) }
+      ]
+    });
+
+    // Slide 9: Bidder Concurrency (B = 1, 8, 32, 64)
+    var bVals = [1, 8, 32, 64];
+    var bCats = ['B = 1', 'B = 8', 'B = 32', 'B = 64'];
+    function getBRun(e, dur, b) {
+      return findRun(e, 'auction', dur, function (r) { return r.params.bidders === b && r.params.items === 50 && r.params.subscribers === 20; });
+    }
+
+    renderLineChart('chart-bidder-scale', {
+      title: 'Auction Throughput vs. Concurrent Bidders (I=50, S=20)',
+      categories: bCats,
+      yLabel: 'Throughput (bids / sec)',
+      xLabel: 'Concurrent Bidders (B)',
+      maxY: 7200,
+      legendCols: 2,
+      valFormat: function (v) { return Math.round(v); },
+      series: [
+        { label: 'WhiskDB strict (group commit)', color: COLORS.whisk_strict, labelPoints: true, labelOffset: -10, values: bVals.map(function (b) { return getBRun('whiskdb', 'strict', b).throughput_bids_per_sec; }) },
+        { label: 'WhiskDB relaxed', color: COLORS.whisk_relaxed, values: bVals.map(function (b) { return getBRun('whiskdb', 'relaxed', b).throughput_bids_per_sec; }) },
+        { label: 'SpacetimeDB durable', color: COLORS.stdb_durable, values: bVals.map(function (b) { return getBRun('spacetimedb', 'durable', b).throughput_bids_per_sec; }) },
+        { label: 'PG PL/pgSQL sync_on', color: COLORS.pg_pl_on, values: bVals.map(function (b) { return getBRun('pgsql_plpgsql', 'sync_on', b).throughput_bids_per_sec; }) }
+      ]
+    });
+
+    // Slide 10: Durability Modes Comparison (Auction I=50, B=32, S=20)
+    renderGroupedBarChart('chart-durability', {
+      title: 'Auction Throughput by Durability Mode (B = 32, S = 20)',
+      categories: ['WhiskDB\n(ephemeral)', 'WhiskDB\n(relaxed)', 'WhiskDB\n(strict)', 'SpacetimeDB\n(inmemory)', 'SpacetimeDB\n(durable)', 'PG PL/pgSQL\n(sync_off)', 'PG PL/pgSQL\n(sync_on)'],
+      yLabel: 'Throughput (bids / sec)',
+      xLabel: 'Engine & Durability Mode',
+      maxY: 6800,
+      topPad: 42,
+      valFormat: function (v) { return Math.round(v).toLocaleString(); },
+      series: [
+        {
+          label: 'Uniform Auction (I=50, B=32, S=20)',
+          color: COLORS.whisk_strict,
+          values: [
+            findRun('whiskdb', 'auction', 'ephemeral', function (r) { return r.params.bidders === 32 && r.params.skew === 'uniform'; }).throughput_bids_per_sec,
+            findRun('whiskdb', 'auction', 'relaxed', function (r) { return r.params.bidders === 32 && r.params.items === 50; }).throughput_bids_per_sec,
+            findRun('whiskdb', 'auction', 'strict', function (r) { return r.params.bidders === 32 && r.params.items === 50; }).throughput_bids_per_sec,
+            findRun('spacetimedb', 'auction', 'inmemory', function (r) { return r.params.bidders === 32 && r.params.skew === 'uniform'; }).throughput_bids_per_sec,
+            findRun('spacetimedb', 'auction', 'durable', function (r) { return r.params.bidders === 32 && r.params.items === 50; }).throughput_bids_per_sec,
+            findRun('pgsql_plpgsql', 'auction', 'sync_off', function (r) { return r.params.bidders === 32 && r.params.skew === 'uniform'; }).throughput_bids_per_sec,
+            findRun('pgsql_plpgsql', 'auction', 'sync_on', function (r) { return r.params.bidders === 32 && r.params.items === 50; }).throughput_bids_per_sec
+          ]
+        }
+      ],
+      legendCols: 1
+    });
+  }
+
+  // Slide Navigation Controller
+  var slides = Array.prototype.slice.call(document.querySelectorAll('.slide'));
+  var total = slides.length;
+  var current = 0;
+
+  var btnPrev = document.getElementById('btn-prev');
+  var btnNext = document.getElementById('btn-next');
+  var btnOverview = document.getElementById('btn-overview');
+  var btnCloseOverview = document.getElementById('btn-close-overview');
+  var counterEl = document.getElementById('slide-counter');
+  var progressEl = document.getElementById('progress-fill');
+  var overlayEl = document.getElementById('overview-overlay');
+  var gridEl = document.getElementById('overview-grid');
+
+  function buildOverview() {
+    slides.forEach(function (s, idx) {
+      var card = document.createElement('div');
+      card.className = 'overview-card';
+      card.setAttribute('data-idx', String(idx));
+      var num = document.createElement('div');
+      num.className = 'overview-num';
+      num.textContent = 'SLIDE ' + (idx + 1) + ' / ' + total;
+      var title = document.createElement('div');
+      title.className = 'overview-title';
+      title.textContent = s.getAttribute('data-title') || ('Slide ' + (idx + 1));
+      card.appendChild(num);
+      card.appendChild(title);
+      card.addEventListener('click', function () {
+        goTo(idx);
+        toggleOverview(false);
+      });
+      gridEl.appendChild(card);
+    });
+  }
+
+  function updateOverviewHighlight() {
+    var cards = gridEl.querySelectorAll('.overview-card');
+    cards.forEach(function (c, i) {
+      if (i === current) c.classList.add('current');
+      else c.classList.remove('current');
+    });
+  }
+
+  function toggleOverview(force) {
+    var open = force !== undefined ? force : !overlayEl.classList.contains('open');
+    if (open) {
+      updateOverviewHighlight();
+      overlayEl.classList.add('open');
+    } else {
+      overlayEl.classList.remove('open');
+    }
+  }
+
+  function goTo(index) {
+    if (index < 0) index = 0;
+    if (index >= total) index = total - 1;
+    slides[current].classList.remove('active');
+    current = index;
+    slides[current].classList.add('active');
+    counterEl.textContent = 'Slide ' + (current + 1) + ' / ' + total;
+    progressEl.style.width = (((current + 1) / total) * 100).toFixed(2) + '%';
+    btnPrev.disabled = current === 0;
+    btnNext.disabled = current === total - 1;
+    if (window.location.hash !== '#slide-' + (current + 1)) {
+      history.replaceState(null, '', '#slide-' + (current + 1));
+    }
+  }
+
+  btnPrev.addEventListener('click', function () { goTo(current - 1); });
+  btnNext.addEventListener('click', function () { goTo(current + 1); });
+  btnOverview.addEventListener('click', function () { toggleOverview(); });
+  btnCloseOverview.addEventListener('click', function () { toggleOverview(false); });
+
+  document.addEventListener('keydown', function (e) {
+    if (e.key === 'Escape' && overlayEl.classList.contains('open')) {
+      toggleOverview(false);
+      return;
+    }
+    if (e.key === 'g' || e.key === 'G') {
+      e.preventDefault();
+      toggleOverview();
+      return;
+    }
+    if (overlayEl.classList.contains('open')) return;
+
+    if (e.key === 'ArrowRight' || e.key === ' ' || e.key === 'PageDown') {
+      e.preventDefault();
+      goTo(current + 1);
+    } else if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
+      e.preventDefault();
+      goTo(current - 1);
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      goTo(0);
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      goTo(total - 1);
+    }
+  });
+
+  renderAllCharts();
+  buildOverview();
+
+  var m = window.location.hash.match(/^#slide-(\d+)$/);
+  var startIdx = m ? Math.max(0, Math.min(total - 1, parseInt(m[1], 10) - 1)) : 0;
+  goTo(startIdx);
+})();
+</script>
+</body>
+</html>

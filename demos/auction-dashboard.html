@@ -1,0 +1,978 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>WhiskDB v2 — Live Auction Load &amp; Fan-Out Dashboard</title>
+  <style>
+    :root {
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --border: #e2e8f0;
+      --border-strong: #cbd5e1;
+      --text: #0f172a;
+      --muted: #64748b;
+      --accent: #2563eb;
+      --accent-hover: #1d4ed8;
+      --ok: #059669;
+      --ok-bg: #ecfdf5;
+      --warn: #d97706;
+      --warn-bg: #fffbeb;
+      --err: #dc2626;
+      --err-bg: #fef2f2;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 20px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 13px;
+      line-height: 1.4;
+    }
+    .container {
+      max-width: 1240px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    header {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    h1 {
+      margin: 0;
+      font-size: 18px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+    }
+    .subtitle {
+      color: var(--muted);
+      font-size: 12px;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px 14px;
+    }
+    .conn-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+    }
+    .field {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .field label {
+      font-weight: 500;
+      color: var(--muted);
+      font-size: 12px;
+      white-space: nowrap;
+    }
+    input[type="text"], input[type="number"], select {
+      border: 1px solid var(--border-strong);
+      border-radius: 6px;
+      padding: 6px 9px;
+      font-size: 12px;
+      font-family: var(--mono);
+      background: #fff;
+      color: var(--text);
+    }
+    input[type="text"] { width: 240px; }
+    input[type="number"] { width: 74px; }
+    button {
+      border: 1px solid var(--border-strong);
+      border-radius: 6px;
+      padding: 6px 12px;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      background: #fff;
+      color: var(--text);
+      transition: background 0.12s;
+    }
+    button:hover:not(:disabled) { background: #f1f5f9; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    button.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
+    button.primary:hover:not(:disabled) { background: var(--accent-hover); }
+    button.active-load {
+      background: var(--err);
+      border-color: var(--err);
+      color: #fff;
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 9px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      font-family: var(--mono);
+      border: 1px solid var(--border);
+      background: #f1f5f9;
+      color: var(--muted);
+    }
+    .badge.ok { background: var(--ok-bg); color: var(--ok); border-color: #a7f3d0; }
+    .badge.warn { background: var(--warn-bg); color: var(--warn); border-color: #fde68a; }
+    .badge.err { background: var(--err-bg); color: var(--err); border-color: #fecaca; }
+    .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+
+    .controls-grid {
+      display: grid;
+      grid-template-columns: repeat(6, 1fr);
+      gap: 12px;
+      align-items: end;
+    }
+    @media (max-width: 1020px) {
+      .controls-grid { grid-template-columns: repeat(3, 1fr); }
+    }
+    @media (max-width: 600px) {
+      .controls-grid { grid-template-columns: repeat(2, 1fr); }
+    }
+    .param {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+    .param-head {
+      display: flex;
+      justify-content: space-between;
+      font-size: 12px;
+    }
+    .param-head span:first-child { color: var(--muted); font-weight: 500; }
+    .param-head .mono { font-family: var(--mono); font-weight: 600; }
+    input[type="range"] { width: 100%; accent-color: var(--accent); margin: 0; }
+    .actions-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      margin-top: 12px;
+      padding-top: 10px;
+      border-top: 1px solid var(--border);
+    }
+
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(5, 1fr);
+      gap: 10px;
+    }
+    @media (max-width: 960px) {
+      .kpi-grid { grid-template-columns: repeat(3, 1fr); }
+    }
+    @media (max-width: 560px) {
+      .kpi-grid { grid-template-columns: repeat(2, 1fr); }
+    }
+    .kpi {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+    }
+    .kpi-label {
+      font-size: 11px;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+    }
+    .kpi-value {
+      font-family: var(--mono);
+      font-size: 16px;
+      font-weight: 600;
+      margin-top: 2px;
+    }
+    .kpi-sub {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--muted);
+      margin-top: 2px;
+    }
+
+    .charts-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 14px;
+    }
+    @media (max-width: 860px) {
+      .charts-grid { grid-template-columns: 1fr; }
+    }
+    .chart-card {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .chart-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    canvas.chart {
+      width: 100%;
+      height: 160px;
+      display: block;
+      background: #f8fafc;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+    }
+
+    .items-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 10px;
+    }
+    .items-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(175px, 1fr));
+      gap: 8px;
+    }
+    .item-tile {
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px 10px;
+      background: #fff;
+      transition: background-color 0.25s ease, border-color 0.25s ease;
+    }
+    .item-tile.flash {
+      background: #eff6ff;
+      border-color: #60a5fa;
+    }
+    .item-top {
+      display: flex;
+      justify-content: space-between;
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--muted);
+    }
+    .item-price {
+      font-family: var(--mono);
+      font-size: 16px;
+      font-weight: 600;
+      margin: 3px 0;
+    }
+    .item-meta {
+      display: flex;
+      justify-content: space-between;
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--muted);
+    }
+    .error-banner {
+      display: none;
+      padding: 8px 12px;
+      border-radius: 6px;
+      background: var(--err-bg);
+      border: 1px solid #fecaca;
+      color: var(--err);
+      font-family: var(--mono);
+      font-size: 12px;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div>
+        <h1>WhiskDB v2 — Live Auction Load &amp; Subscriber Fan-Out</h1>
+        <div class="subtitle">Concurrent binary WebSocket bidders + <code>S</code> live <code>TableDelta</code> subscribers on <code>auction_items</code></div>
+      </div>
+      <div id="statusBadge" class="badge"><span class="dot"></span><span>Disconnected</span></div>
+    </header>
+
+    <div id="errorBanner" class="error-banner"></div>
+
+    <div class="card conn-bar">
+      <div class="field">
+        <label for="wsUrl">WhiskDB WS URL</label>
+        <input id="wsUrl" type="text" value="ws://localhost:8080" spellcheck="false" />
+      </div>
+      <button id="connectBtn" class="primary">Connect</button>
+      <button id="disconnectBtn" disabled>Disconnect</button>
+      <div class="mono" style="margin-left:auto; font-family:var(--mono); font-size:11px; color:var(--muted);" id="connSummary">
+        Subscribers: 0 • Bidders: 0
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="controls-grid">
+        <div class="param">
+          <div class="param-head"><span>Items (I)</span><span id="itemsVal" class="mono">20</span></div>
+          <input id="itemsInput" type="range" min="1" max="200" value="20" />
+        </div>
+        <div class="param">
+          <div class="param-head"><span>Subscribers (S)</span><span id="subsVal" class="mono">10</span></div>
+          <input id="subsInput" type="range" min="1" max="64" value="10" />
+        </div>
+        <div class="param">
+          <div class="param-head"><span>Bidders (B)</span><span id="biddersVal" class="mono">8</span></div>
+          <input id="biddersInput" type="range" min="1" max="64" value="8" />
+        </div>
+        <div class="param">
+          <div class="param-head"><span>Bid Mode</span></div>
+          <select id="bidMode">
+            <option value="auto">auto-increment</option>
+            <option value="competitive">competitive outbid</option>
+          </select>
+        </div>
+        <div class="param">
+          <div class="param-head"><span>Item Skew</span></div>
+          <select id="skewMode">
+            <option value="uniform">Uniform</option>
+            <option value="hot">Hot Item #1 (80%)</option>
+          </select>
+        </div>
+        <div class="param">
+          <div class="param-head"><span>Bid Interval (ms)</span></div>
+          <input id="bidInterval" type="number" min="0" max="5000" value="25" />
+        </div>
+      </div>
+
+      <div class="actions-row">
+        <button id="initBtn" class="primary" disabled>Initialize Auction</button>
+        <button id="loadBtn" disabled>Start Load</button>
+        <button id="resetMetricsBtn">Reset Metrics</button>
+        <span style="margin-left:auto; font-family:var(--mono); font-size:11px; color:var(--muted);" id="serverInfo">
+          LSN: — • Active Subs: —
+        </span>
+      </div>
+    </div>
+
+    <div class="kpi-grid">
+      <div class="kpi">
+        <div class="kpi-label">Throughput</div>
+        <div id="kpiBidsSec" class="kpi-value">0.0 bids/s</div>
+        <div id="kpiTotalBids" class="kpi-sub">total: 0 ok</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Bid Ack Latency</div>
+        <div id="kpiAckLat" class="kpi-value">—</div>
+        <div id="kpiAckSub" class="kpi-sub">p50 / p95 / p99 ms</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Fan-Out Push Latency</div>
+        <div id="kpiPushLat" class="kpi-value">—</div>
+        <div id="kpiPushSub" class="kpi-sub">p50 / p95 / p99 ms</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Fan-Out Messages</div>
+        <div id="kpiFanoutSec" class="kpi-value">0.0 msg/s</div>
+        <div id="kpiFanoutTotal" class="kpi-sub">across 0 subscribers</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Outbid / Reject</div>
+        <div id="kpiRejectPct" class="kpi-value">0.0%</div>
+        <div id="kpiRejectCount" class="kpi-sub">0 rejected</div>
+      </div>
+    </div>
+
+    <div class="charts-grid">
+      <div class="card chart-card">
+        <div class="chart-header">
+          <span><strong>Throughput &amp; Fan-Out Rate</strong></span>
+          <span><span style="color:#2563eb">■</span> Bids/s &nbsp; <span style="color:#059669">■</span> Fan-out msg/s</span>
+        </div>
+        <canvas id="rateChart" class="chart" width="560" height="160"></canvas>
+      </div>
+      <div class="card chart-card">
+        <div class="chart-header">
+          <span><strong>Latency (p50 / p95 ms)</strong></span>
+          <span><span style="color:#2563eb">■</span> Bid RTT p50/p95 &nbsp; <span style="color:#d97706">■</span> Push p50/p95</span>
+        </div>
+        <canvas id="latChart" class="chart" width="560" height="160"></canvas>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="items-header">
+        <strong>Live Item Price Grid</strong>
+        <span id="gridMeta" style="font-family:var(--mono); font-size:11px; color:var(--muted);">Showing top 24 items</span>
+      </div>
+      <div id="itemsGrid" class="items-grid"></div>
+    </div>
+  </div>
+
+  <script src="whiskdb-browser.js"></script>
+  <script>
+    (() => {
+      "use strict";
+      const {
+        WhiskClient,
+        PushEventType,
+        decodeRows,
+        encodeArgs,
+      } = window.WhiskDB;
+
+      const MODULE_NAME = "auction";
+      const TABLE_NAME = "auction_items";
+      const START_PRICE = 100n;
+      const MAX_GRID_ITEMS = 24;
+
+      const el = (id) => document.getElementById(id);
+      const wsUrlInput = el("wsUrl");
+      const connectBtn = el("connectBtn");
+      const disconnectBtn = el("disconnectBtn");
+      const statusBadge = el("statusBadge");
+      const errorBanner = el("errorBanner");
+      const itemsInput = el("itemsInput");
+      const subsInput = el("subsInput");
+      const biddersInput = el("biddersInput");
+      const bidModeSelect = el("bidMode");
+      const skewModeSelect = el("skewMode");
+      const bidIntervalInput = el("bidInterval");
+      const initBtn = el("initBtn");
+      const loadBtn = el("loadBtn");
+      const resetMetricsBtn = el("resetMetricsBtn");
+      const itemsGrid = el("itemsGrid");
+      const rateCanvas = el("rateChart");
+      const rctx = rateCanvas.getContext("2d");
+      const latCanvas = el("latChart");
+      const lctx = latCanvas.getContext("2d");
+
+      const params = new URLSearchParams(window.location.search);
+      if (params.get("url")) {
+        wsUrlInput.value = params.get("url");
+      }
+
+      let ctrlClient = null;
+      let auctionSchema = null;
+      let subClients = [];
+      let bidClients = [];
+      let loadRunning = false;
+      let statsTimer = null;
+      let metricsTimer = null;
+
+      // Live item state: Map<string(id), { id, current_bid, highest_bidder, bid_count, updated_at_us, flashUntil }>
+      const items = new Map();
+      const tileEls = new Map();
+
+      // Telemetry state
+      const MAX_LAT_SAMPLES = 400;
+      const ackSamples = [];
+      const pushSamples = [];
+      const rateHistory = []; // { bidsSec, fanoutSec }
+      const latHistory = [];  // { ack50, ack95, push50, push95 }
+      let okBidsTotal = 0;
+      let rejectBidsTotal = 0;
+      let bidsWindow = 0;
+      let fanoutWindow = 0;
+      let lastTickTime = performance.now();
+
+      function nowEpochUs() {
+        return BigInt(Math.round((performance.timeOrigin + performance.now()) * 1000));
+      }
+
+      function setStatus(state, label) {
+        statusBadge.className = "badge" + (state ? " " + state : "");
+        statusBadge.innerHTML = `<span class="dot"></span><span>${label}</span>`;
+      }
+
+      function showError(msg) {
+        if (!msg) {
+          errorBanner.style.display = "none";
+          errorBanner.textContent = "";
+        } else {
+          errorBanner.style.display = "block";
+          errorBanner.textContent = msg;
+        }
+      }
+
+      function pushSample(arr, val) {
+        arr.push(val);
+        if (arr.length > MAX_LAT_SAMPLES) arr.shift();
+      }
+
+      function percentile(arr, p) {
+        if (arr.length === 0) return null;
+        const sorted = arr.slice().sort((a, b) => a - b);
+        const idx = Math.min(sorted.length - 1, Math.floor((p / 100) * sorted.length));
+        return sorted[idx];
+      }
+
+      function updateConnSummary() {
+        el("connSummary").textContent = `Subscribers: ${subClients.length} • Bidders: ${bidClients.length}`;
+      }
+
+      function handleSubscriberEvent(subIdx, ev) {
+        if (!auctionSchema) return;
+
+        if (ev.eventType === PushEventType.TableSnapshot) {
+          if (subIdx !== 0) return;
+          items.clear();
+          const rows = decodeRows(auctionSchema, ev.rowCount, ev.rows);
+          for (const row of rows) {
+            items.set(String(row.id), { ...row, flashUntil: 0 });
+          }
+          renderItemsGrid();
+          return;
+        }
+
+        if (ev.eventType === PushEventType.TableDelta) {
+          fanoutWindow++;
+          const nowMs = performance.now();
+          const recvUs = Number(nowEpochUs());
+
+          if (ev.truncated && subIdx === 0) {
+            items.clear();
+          }
+
+          if (ev.insertedCount > 0) {
+            const inserted = decodeRows(auctionSchema, ev.insertedCount, ev.insertedRows);
+            for (const row of inserted) {
+              if (row.updated_at_us && row.updated_at_us > 0n) {
+                const latMs = (recvUs - Number(row.updated_at_us)) / 1000;
+                if (latMs >= 0 && latMs < 30000) {
+                  pushSample(pushSamples, latMs);
+                }
+              }
+              if (subIdx === 0) {
+                items.set(String(row.id), { ...row, flashUntil: nowMs + 280 });
+              }
+            }
+          }
+
+          if (subIdx === 0) {
+            if (ev.deletedCount > 0 && ev.insertedCount === 0) {
+              const deleted = decodeRows(auctionSchema, ev.deletedCount, ev.deletedRows);
+              for (const d of deleted) items.delete(String(d.id));
+            }
+            renderItemsGrid();
+          }
+        }
+      }
+
+      async function syncSubscribers() {
+        if (!ctrlClient || !ctrlClient.connected) return;
+        const targetS = parseInt(subsInput.value, 10);
+        const url = wsUrlInput.value.trim();
+
+        while (subClients.length > targetS) {
+          const c = subClients.pop();
+          c.close();
+        }
+        const toAdd = targetS - subClients.length;
+        if (toAdd > 0) {
+          const startIdx = subClients.length;
+          const promises = [];
+          for (let i = 0; i < toAdd; i++) {
+            const idx = startIdx + i;
+            const c = new WhiskClient();
+            subClients.push(c);
+            promises.push(
+              c.connect(url).then(() =>
+                c.subscribe(TABLE_NAME, (ev) => handleSubscriberEvent(idx, ev), idx === 0)
+              )
+            );
+          }
+          await Promise.all(promises);
+        }
+        updateConnSummary();
+      }
+
+      async function ensureBidders(targetB) {
+        const url = wsUrlInput.value.trim();
+        while (bidClients.length > targetB) {
+          const c = bidClients.pop();
+          c.close();
+        }
+        const toAdd = targetB - bidClients.length;
+        if (toAdd > 0) {
+          const promises = [];
+          for (let i = 0; i < toAdd; i++) {
+            const c = new WhiskClient();
+            bidClients.push(c);
+            promises.push(c.connect(url));
+          }
+          await Promise.all(promises);
+        }
+        updateConnSummary();
+      }
+
+      async function connect() {
+        const url = wsUrlInput.value.trim();
+        if (!url) return;
+        showError("");
+        setStatus("warn", "Connecting...");
+        connectBtn.disabled = true;
+
+        try {
+          ctrlClient = new WhiskClient();
+          ctrlClient.onClose = () => {
+            disconnect();
+            setStatus("err", "Disconnected");
+          };
+          await ctrlClient.connect(url);
+
+          const schemas = await ctrlClient.listSchema();
+          auctionSchema = schemas.find((s) => s.name === TABLE_NAME) || null;
+          if (!auctionSchema) {
+            throw new Error(`Table '${TABLE_NAME}' not found. Ensure '${MODULE_NAME}' WASM module is published.`);
+          }
+
+          await syncSubscribers();
+
+          setStatus("ok", "Connected");
+          disconnectBtn.disabled = false;
+          initBtn.disabled = false;
+          loadBtn.disabled = false;
+
+          statsTimer = setInterval(refreshStats, 1000);
+          metricsTimer = setInterval(updateMetrics, 500);
+          await refreshStats();
+        } catch (err) {
+          showError(err.message || String(err));
+          disconnect();
+          setStatus("err", "Connection Failed");
+        }
+      }
+
+      function disconnect() {
+        stopLoad();
+        if (statsTimer) { clearInterval(statsTimer); statsTimer = null; }
+        if (metricsTimer) { clearInterval(metricsTimer); metricsTimer = null; }
+
+        for (const c of subClients) c.close();
+        subClients = [];
+        for (const c of bidClients) c.close();
+        bidClients = [];
+        if (ctrlClient) {
+          ctrlClient.onClose = null;
+          ctrlClient.close();
+          ctrlClient = null;
+        }
+        auctionSchema = null;
+        connectBtn.disabled = false;
+        disconnectBtn.disabled = true;
+        initBtn.disabled = true;
+        loadBtn.disabled = true;
+        updateConnSummary();
+        setStatus("", "Disconnected");
+      }
+
+      async function initAuction() {
+        if (!ctrlClient || !ctrlClient.connected) return;
+        showError("");
+        const numItems = parseInt(itemsInput.value, 10);
+        try {
+          const args = encodeArgs(encodeArgs.u32(numItems), encodeArgs.u64(START_PRICE));
+          await ctrlClient.whiskCall(MODULE_NAME, "init_auction", args);
+          const scan = await ctrlClient.tableScan(auctionSchema.id);
+          items.clear();
+          const rows = decodeRows(auctionSchema, scan.rowCount, scan.packedWbin);
+          for (const r of rows) {
+            items.set(String(r.id), { ...r, flashUntil: 0 });
+          }
+          renderItemsGrid();
+        } catch (err) {
+          showError("init_auction failed: " + (err.message || err));
+        }
+      }
+
+      function pickItemId(numItems) {
+        if (skewModeSelect.value === "hot" && numItems > 1 && Math.random() < 0.8) {
+          return 1n;
+        }
+        return BigInt(1 + Math.floor(Math.random() * numItems));
+      }
+
+      function isRejectedPayload(payload) {
+        if (!payload || payload.length === 0) return false;
+        if (payload.length === 1 && payload[0] === 0) return true;
+        if (payload.length === 4) {
+          const dv = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+          return dv.getUint32(0, true) === 0;
+        }
+        return false;
+      }
+
+      async function bidderLoop(bidderIdx, client) {
+        const bidderId = BigInt(bidderIdx + 1);
+        while (loadRunning && client.connected) {
+          const numItems = Math.max(1, items.size || parseInt(itemsInput.value, 10));
+          const itemId = pickItemId(numItems);
+          const tsUs = nowEpochUs();
+          const mode = bidModeSelect.value;
+
+          let args;
+          let fnName;
+          if (mode === "auto") {
+            fnName = "place_bid_auto";
+            const inc = BigInt(1 + (bidderIdx % 5));
+            args = encodeArgs(
+              encodeArgs.u64(itemId),
+              encodeArgs.u64(bidderId),
+              encodeArgs.u64(inc),
+              encodeArgs.u64(tsUs)
+            );
+          } else {
+            fnName = "place_bid";
+            const existing = items.get(String(itemId));
+            const base = existing ? existing.current_bid : START_PRICE;
+            const amount = base + BigInt(1 + (bidderIdx % 10));
+            args = encodeArgs(
+              encodeArgs.u64(itemId),
+              encodeArgs.u64(bidderId),
+              encodeArgs.u64(amount),
+              encodeArgs.u64(tsUs)
+            );
+          }
+
+          const t0 = performance.now();
+          try {
+            const payload = await client.whiskCall(MODULE_NAME, fnName, args);
+            const rtt = performance.now() - t0;
+            pushSample(ackSamples, rtt);
+            if (isRejectedPayload(payload)) {
+              rejectBidsTotal++;
+            } else {
+              okBidsTotal++;
+              bidsWindow++;
+            }
+          } catch {
+            rejectBidsTotal++;
+          }
+
+          const intervalMs = Math.max(0, parseInt(bidIntervalInput.value, 10) || 0);
+          if (intervalMs > 0) {
+            await new Promise((r) => setTimeout(r, intervalMs));
+          } else {
+            await new Promise((r) => setTimeout(r, 0));
+          }
+        }
+      }
+
+      async function startLoad() {
+        if (!ctrlClient || !ctrlClient.connected) return;
+        showError("");
+        const targetB = parseInt(biddersInput.value, 10);
+        try {
+          await syncSubscribers();
+          await ensureBidders(targetB);
+          if (items.size === 0) {
+            await initAuction();
+          }
+          loadRunning = true;
+          loadBtn.textContent = "Stop Load";
+          loadBtn.classList.add("active-load");
+          for (let i = 0; i < bidClients.length; i++) {
+            void bidderLoop(i, bidClients[i]);
+          }
+        } catch (err) {
+          showError("Failed to start load: " + (err.message || err));
+          stopLoad();
+        }
+      }
+
+      function stopLoad() {
+        loadRunning = false;
+        loadBtn.textContent = "Start Load";
+        loadBtn.classList.remove("active-load");
+      }
+
+      function resetMetrics() {
+        ackSamples.length = 0;
+        pushSamples.length = 0;
+        rateHistory.length = 0;
+        latHistory.length = 0;
+        okBidsTotal = 0;
+        rejectBidsTotal = 0;
+        bidsWindow = 0;
+        fanoutWindow = 0;
+        lastTickTime = performance.now();
+        updateMetrics();
+      }
+
+      async function refreshStats() {
+        if (!ctrlClient || !ctrlClient.connected) return;
+        try {
+          const s = await ctrlClient.stats();
+          el("serverInfo").textContent = `LSN: ${s.currentLsn} • Active Subs: ${s.activeSubscriptions}`;
+        } catch {
+          // ignore
+        }
+      }
+
+      function updateMetrics() {
+        const now = performance.now();
+        const dtSec = Math.max(0.001, (now - lastTickTime) / 1000);
+        const bidsSec = bidsWindow / dtSec;
+        const fanoutSec = fanoutWindow / dtSec;
+        bidsWindow = 0;
+        fanoutWindow = 0;
+        lastTickTime = now;
+
+        const totalAttempts = okBidsTotal + rejectBidsTotal;
+        const rejectPct = totalAttempts > 0 ? (rejectBidsTotal / totalAttempts) * 100 : 0;
+
+        const ack50 = percentile(ackSamples, 50);
+        const ack95 = percentile(ackSamples, 95);
+        const ack99 = percentile(ackSamples, 99);
+        const push50 = percentile(pushSamples, 50);
+        const push95 = percentile(pushSamples, 95);
+        const push99 = percentile(pushSamples, 99);
+
+        el("kpiBidsSec").textContent = `${bidsSec.toFixed(1)} bids/s`;
+        el("kpiTotalBids").textContent = `total: ${okBidsTotal} ok`;
+        el("kpiAckLat").textContent = ack50 !== null
+          ? `${ack50.toFixed(2)} / ${ack95.toFixed(2)} / ${ack99.toFixed(2)}`
+          : "—";
+        el("kpiPushLat").textContent = push50 !== null
+          ? `${push50.toFixed(2)} / ${push95.toFixed(2)} / ${push99.toFixed(2)}`
+          : "—";
+        el("kpiFanoutSec").textContent = `${fanoutSec.toFixed(1)} msg/s`;
+        el("kpiFanoutTotal").textContent = `across ${subClients.length} subscribers`;
+        el("kpiRejectPct").textContent = `${rejectPct.toFixed(1)}%`;
+        el("kpiRejectCount").textContent = `${rejectBidsTotal} rejected`;
+
+        rateHistory.push({ bidsSec, fanoutSec });
+        if (rateHistory.length > 100) rateHistory.shift();
+        latHistory.push({
+          ack50: ack50 || 0,
+          ack95: ack95 || 0,
+          push50: push50 || 0,
+          push95: push95 || 0,
+        });
+        if (latHistory.length > 100) latHistory.shift();
+
+        drawCharts();
+        clearExpiredFlashes();
+      }
+
+      function drawSeries(ctx, w, h, data, accessor, maxVal, color, dashed = false) {
+        if (data.length < 2) return;
+        ctx.save();
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 1.75;
+        if (dashed) ctx.setLineDash([4, 3]);
+        ctx.beginPath();
+        for (let i = 0; i < data.length; i++) {
+          const x = (i / (data.length - 1)) * w;
+          const y = h - 10 - (accessor(data[i]) / maxVal) * (h - 22);
+          if (i === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        }
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      function drawGrid(ctx, w, h, maxLabel) {
+        ctx.clearRect(0, 0, w, h);
+        ctx.strokeStyle = "#e2e8f0";
+        ctx.lineWidth = 1;
+        for (let i = 1; i <= 3; i++) {
+          const y = (h / 4) * i;
+          ctx.beginPath();
+          ctx.moveTo(0, y);
+          ctx.lineTo(w, y);
+          ctx.stroke();
+        }
+        ctx.fillStyle = "#64748b";
+        ctx.font = "10px ui-monospace, monospace";
+        ctx.fillText(maxLabel, 6, 12);
+      }
+
+      function drawCharts() {
+        const rw = rateCanvas.width;
+        const rh = rateCanvas.height;
+        const maxRate = Math.max(10, ...rateHistory.map((d) => Math.max(d.bidsSec, d.fanoutSec)));
+        drawGrid(rctx, rw, rh, `max: ${maxRate.toFixed(0)}/s`);
+        drawSeries(rctx, rw, rh, rateHistory, (d) => d.bidsSec, maxRate, "#2563eb");
+        drawSeries(rctx, rw, rh, rateHistory, (d) => d.fanoutSec, maxRate, "#059669");
+
+        const lw = latCanvas.width;
+        const lh = latCanvas.height;
+        const maxLat = Math.max(5, ...latHistory.map((d) => Math.max(d.ack95, d.push95)));
+        drawGrid(lctx, lw, lh, `max: ${maxLat.toFixed(1)} ms`);
+        drawSeries(lctx, lw, lh, latHistory, (d) => d.ack50, maxLat, "#2563eb", false);
+        drawSeries(lctx, lw, lh, latHistory, (d) => d.ack95, maxLat, "#2563eb", true);
+        drawSeries(lctx, lw, lh, latHistory, (d) => d.push50, maxLat, "#d97706", false);
+        drawSeries(lctx, lw, lh, latHistory, (d) => d.push95, maxLat, "#d97706", true);
+      }
+
+      function clearExpiredFlashes() {
+        const now = performance.now();
+        for (const [key, item] of items.entries()) {
+          const tile = tileEls.get(key);
+          if (tile && item.flashUntil <= now) {
+            tile.classList.remove("flash");
+          }
+        }
+      }
+
+      function renderItemsGrid() {
+        const sorted = Array.from(items.values())
+          .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+          .slice(0, MAX_GRID_ITEMS);
+
+        el("gridMeta").textContent = `Showing ${sorted.length} of ${items.size} items`;
+        const now = performance.now();
+
+        if (tileEls.size !== sorted.length) {
+          itemsGrid.innerHTML = "";
+          tileEls.clear();
+          for (const item of sorted) {
+            const key = String(item.id);
+            const div = document.createElement("div");
+            div.className = "item-tile";
+            div.innerHTML = `
+              <div class="item-top"><span>Item #${key}</span><span class="bid-cnt">0 bids</span></div>
+              <div class="item-price">$0</div>
+              <div class="item-meta"><span>leader</span><span class="leader">—</span></div>
+            `;
+            itemsGrid.appendChild(div);
+            tileEls.set(key, div);
+          }
+        }
+
+        for (const item of sorted) {
+          const key = String(item.id);
+          const tile = tileEls.get(key);
+          if (!tile) continue;
+          tile.querySelector(".bid-cnt").textContent = `${item.bid_count} bids`;
+          tile.querySelector(".item-price").textContent = `$${item.current_bid}`;
+          tile.querySelector(".leader").textContent = item.highest_bidder ? `#${item.highest_bidder}` : "—";
+          if (item.flashUntil > now) {
+            tile.classList.add("flash");
+          } else {
+            tile.classList.remove("flash");
+          }
+        }
+      }
+
+      // Bindings
+      connectBtn.addEventListener("click", connect);
+      disconnectBtn.addEventListener("click", disconnect);
+      initBtn.addEventListener("click", initAuction);
+      loadBtn.addEventListener("click", () => {
+        if (loadRunning) stopLoad();
+        else startLoad();
+      });
+      resetMetricsBtn.addEventListener("click", resetMetrics);
+
+      itemsInput.addEventListener("input", () => { el("itemsVal").textContent = itemsInput.value; });
+      subsInput.addEventListener("input", () => { el("subsVal").textContent = subsInput.value; });
+      subsInput.addEventListener("change", () => {
+        if (ctrlClient && ctrlClient.connected) void syncSubscribers();
+      });
+      biddersInput.addEventListener("input", () => { el("biddersVal").textContent = biddersInput.value; });
+    })();
+  </script>
+</body>
+</html>

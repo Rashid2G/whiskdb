@@ -1,0 +1,883 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>WhiskDB v2 — Live Physics &amp; TableDelta Sync</title>
+  <style>
+    :root {
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --border: #e2e8f0;
+      --border-strong: #cbd5e1;
+      --text: #0f172a;
+      --muted: #64748b;
+      --accent: #2563eb;
+      --accent-hover: #1d4ed8;
+      --ok: #059669;
+      --ok-bg: #ecfdf5;
+      --warn: #d97706;
+      --warn-bg: #fffbeb;
+      --err: #dc2626;
+      --err-bg: #fef2f2;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 20px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 13px;
+      line-height: 1.4;
+    }
+    .container {
+      max-width: 1180px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    header {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    h1 {
+      margin: 0;
+      font-size: 18px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+    }
+    .subtitle {
+      color: var(--muted);
+      font-size: 12px;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px 14px;
+    }
+    .conn-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+    }
+    .field {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .field label {
+      font-weight: 500;
+      color: var(--muted);
+      font-size: 12px;
+      white-space: nowrap;
+    }
+    input[type="text"], input[type="number"], select {
+      border: 1px solid var(--border-strong);
+      border-radius: 6px;
+      padding: 6px 9px;
+      font-size: 13px;
+      font-family: var(--mono);
+      background: #fff;
+      color: var(--text);
+    }
+    input[type="text"] { width: 250px; }
+    input[type="number"] { width: 76px; }
+    button {
+      border: 1px solid var(--border-strong);
+      border-radius: 6px;
+      padding: 6px 12px;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      background: #fff;
+      color: var(--text);
+      transition: background 0.12s, border-color 0.12s;
+    }
+    button:hover:not(:disabled) { background: #f1f5f9; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    button.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
+    button.primary:hover:not(:disabled) { background: var(--accent-hover); }
+    button.danger {
+      color: var(--err);
+      border-color: #fecaca;
+      background: var(--err-bg);
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 9px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      font-family: var(--mono);
+      border: 1px solid var(--border);
+      background: #f1f5f9;
+      color: var(--muted);
+    }
+    .badge.ok { background: var(--ok-bg); color: var(--ok); border-color: #a7f3d0; }
+    .badge.warn { background: var(--warn-bg); color: var(--warn); border-color: #fde68a; }
+    .badge.err { background: var(--err-bg); color: var(--err); border-color: #fecaca; }
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: currentColor;
+    }
+    .toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      cursor: pointer;
+      user-select: none;
+      font-size: 12px;
+      font-weight: 500;
+    }
+    .main-grid {
+      display: grid;
+      grid-template-columns: 1fr 310px;
+      gap: 14px;
+      align-items: start;
+    }
+    @media (max-width: 960px) {
+      .main-grid { grid-template-columns: 1fr; }
+    }
+    .canvas-wrap {
+      position: relative;
+      background: #0b1120;
+      border-radius: 8px;
+      border: 1px solid #1e293b;
+      overflow: hidden;
+      aspect-ratio: 4 / 3;
+    }
+    canvas#simCanvas {
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+    .canvas-overlay {
+      position: absolute;
+      top: 10px;
+      left: 12px;
+      right: 12px;
+      display: flex;
+      justify-content: space-between;
+      pointer-events: none;
+      font-family: var(--mono);
+      font-size: 11px;
+      color: #94a3b8;
+    }
+    .controls-panel {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .control-group {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--border);
+    }
+    .control-group:last-child { border-bottom: none; padding-bottom: 0; }
+    .control-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .range-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    input[type="range"] { flex: 1; accent-color: var(--accent); }
+    .mono-val {
+      font-family: var(--mono);
+      font-weight: 600;
+      min-width: 44px;
+      text-align: right;
+    }
+    .telemetry-strip {
+      display: grid;
+      grid-template-columns: repeat(6, 1fr);
+      gap: 10px;
+    }
+    @media (max-width: 960px) {
+      .telemetry-strip { grid-template-columns: repeat(3, 1fr); }
+    }
+    @media (max-width: 560px) {
+      .telemetry-strip { grid-template-columns: repeat(2, 1fr); }
+    }
+    .kpi {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+    }
+    .kpi-label {
+      font-size: 11px;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+    }
+    .kpi-value {
+      font-family: var(--mono);
+      font-size: 16px;
+      font-weight: 600;
+      margin-top: 2px;
+    }
+    .kpi-sub {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--muted);
+      margin-top: 2px;
+    }
+    .spark-card {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .spark-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    canvas#sparkCanvas {
+      width: 100%;
+      height: 72px;
+      display: block;
+      background: #f8fafc;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+    }
+    .error-banner {
+      display: none;
+      padding: 8px 12px;
+      border-radius: 6px;
+      background: var(--err-bg);
+      border: 1px solid #fecaca;
+      color: var(--err);
+      font-family: var(--mono);
+      font-size: 12px;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div>
+        <h1>WhiskDB v2 — Live Physics &amp; TableDelta Synchronization</h1>
+        <div class="subtitle">Zero-build binary WebSocket client subscribed to <code>balls</code> via WBIN <code>TableSnapshot</code> / <code>TableDelta</code></div>
+      </div>
+      <div id="statusBadge" class="badge"><span class="dot"></span><span>Disconnected</span></div>
+    </header>
+
+    <div id="errorBanner" class="error-banner"></div>
+
+    <div class="card conn-bar">
+      <div class="field">
+        <label for="wsUrl">WhiskDB WS URL</label>
+        <input id="wsUrl" type="text" value="ws://localhost:8080" spellcheck="false" />
+      </div>
+      <button id="connectBtn" class="primary">Connect</button>
+      <button id="disconnectBtn" disabled>Disconnect</button>
+      <label class="toggle" style="margin-left: auto;">
+        <input id="driveToggle" type="checkbox" checked />
+        <span>Drive Simulation (call <code>tick_physics</code>)</span>
+      </label>
+    </div>
+
+    <div class="main-grid">
+      <div class="canvas-wrap">
+        <canvas id="simCanvas" width="800" height="600"></canvas>
+        <div class="canvas-overlay">
+          <span id="overlayLeft">800 × 600 • balls</span>
+          <span id="overlayRight">0 balls</span>
+        </div>
+      </div>
+
+      <div class="card controls-panel">
+        <div class="control-group">
+          <div class="control-row">
+            <label for="ballCount" style="font-weight:600;">Ball Count</label>
+            <span id="ballCountVal" class="mono-val">64</span>
+          </div>
+          <div class="range-row">
+            <input id="ballCount" type="range" min="16" max="512" step="8" value="64" />
+          </div>
+          <button id="spawnBtn" class="primary" disabled>Spawn / Reset Balls</button>
+        </div>
+
+        <div class="control-group">
+          <div class="control-row">
+            <label for="targetHz" style="font-weight:600;">Target Tick Rate</label>
+            <select id="targetHz">
+              <option value="15">15 Hz</option>
+              <option value="30" selected>30 Hz</option>
+              <option value="60">60 Hz</option>
+              <option value="0">Max (unthrottled)</option>
+            </select>
+          </div>
+          <div class="control-row" style="margin-top:4px;">
+            <button id="pauseBtn" disabled style="flex:1;">Pause</button>
+          </div>
+          <label class="toggle" style="margin-top:4px;">
+            <input id="vectorsToggle" type="checkbox" />
+            <span>Show velocity vectors</span>
+          </label>
+        </div>
+
+        <div class="control-group">
+          <div style="font-weight:600; margin-bottom:2px;">Server Stats</div>
+          <div class="control-row"><span style="color:var(--muted)">Current LSN</span><span id="statLsn" class="mono-val">—</span></div>
+          <div class="control-row"><span style="color:var(--muted)">Durable LSN</span><span id="statDurable" class="mono-val">—</span></div>
+          <div class="control-row"><span style="color:var(--muted)">Active Subs</span><span id="statSubs" class="mono-val">—</span></div>
+          <div class="control-row"><span style="color:var(--muted)">Tables / WASM</span><span id="statCounts" class="mono-val">—</span></div>
+          <div class="control-row"><span style="color:var(--muted)">Durability</span><span id="statDurability" class="mono-val">—</span></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="telemetry-strip">
+      <div class="kpi">
+        <div class="kpi-label">Tick RTT (p50 / p95)</div>
+        <div id="kpiTickRtt" class="kpi-value">—</div>
+        <div id="kpiTickExec" class="kpi-sub">server exec: —</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Push Delta Latency</div>
+        <div id="kpiPushLat" class="kpi-value">—</div>
+        <div id="kpiPushSub" class="kpi-sub">tick→delta / interval</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Effective Hz / FPS</div>
+        <div id="kpiHz" class="kpi-value">0.0 Hz</div>
+        <div id="kpiFps" class="kpi-sub">render: 0 fps</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Delta Throughput</div>
+        <div id="kpiThroughput" class="kpi-value">0.0 KB/s</div>
+        <div id="kpiDeltasSec" class="kpi-sub">0 deltas/s</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Total Rows</div>
+        <div id="kpiRows" class="kpi-value">0</div>
+        <div id="kpiTableId" class="kpi-sub">tableId: —</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Role</div>
+        <div id="kpiRole" class="kpi-value">Driver</div>
+        <div id="kpiSync" class="kpi-sub">LSN: —</div>
+      </div>
+    </div>
+
+    <div class="card spark-card">
+      <div class="spark-header">
+        <span><strong>Latency &amp; Rate Sparkline</strong> — <span style="color:#2563eb">■</span> Tick/Push Latency (ms) &nbsp; <span style="color:#059669">■</span> Effective Hz</span>
+        <span id="sparkRange" class="mono-val" style="font-size:11px; color:var(--muted);">last 120 samples</span>
+      </div>
+      <canvas id="sparkCanvas" width="1100" height="72"></canvas>
+    </div>
+  </div>
+
+  <script src="whiskdb-browser.js"></script>
+  <script>
+    (() => {
+      "use strict";
+      const {
+        WhiskClient,
+        PushEventType,
+        DurabilityMode,
+        decodeRows,
+        encodeArgs,
+      } = window.WhiskDB;
+
+      const MODULE_NAME = "balls_physics";
+      const TABLE_NAME = "balls";
+      const CANVAS_W = 800;
+      const CANVAS_H = 600;
+
+      const el = (id) => document.getElementById(id);
+      const wsUrlInput = el("wsUrl");
+      const connectBtn = el("connectBtn");
+      const disconnectBtn = el("disconnectBtn");
+      const driveToggle = el("driveToggle");
+      const statusBadge = el("statusBadge");
+      const errorBanner = el("errorBanner");
+      const ballCountInput = el("ballCount");
+      const ballCountVal = el("ballCountVal");
+      const spawnBtn = el("spawnBtn");
+      const targetHzSelect = el("targetHz");
+      const pauseBtn = el("pauseBtn");
+      const vectorsToggle = el("vectorsToggle");
+      const simCanvas = el("simCanvas");
+      const ctx = simCanvas.getContext("2d");
+      const sparkCanvas = el("sparkCanvas");
+      const sctx = sparkCanvas.getContext("2d");
+
+      // Query param ?url=ws://...
+      const params = new URLSearchParams(window.location.search);
+      if (params.get("url")) {
+        wsUrlInput.value = params.get("url");
+      }
+
+      let client = null;
+      let ballsSchema = null;
+      let ballsTableId = null;
+      let subHandle = null;
+      let paused = false;
+      let tickInFlight = false;
+      let lastTickDispatchMs = 0;
+      let lastDeltaArrivalMs = 0;
+      let driverTimer = null;
+      let statsTimer = null;
+      let metricsTimer = null;
+
+      // Live ball state keyed by string(id)
+      const balls = new Map();
+
+      // Rolling metrics
+      const MAX_SAMPLES = 240;
+      const tickRttSamples = [];
+      const pushLatSamples = [];
+      const sparkHistory = []; // { latMs, hz }
+      let deltaCountWindow = 0;
+      let deltaBytesWindow = 0;
+      let renderFramesWindow = 0;
+      let lastMetricsTime = performance.now();
+      let currentEffectiveHz = 0;
+      let lastServerLsn = 0n;
+
+      function setStatus(state, label) {
+        statusBadge.className = "badge" + (state ? " " + state : "");
+        statusBadge.innerHTML = `<span class="dot"></span><span>${label}</span>`;
+      }
+
+      function showError(msg) {
+        if (!msg) {
+          errorBanner.style.display = "none";
+          errorBanner.textContent = "";
+        } else {
+          errorBanner.style.display = "block";
+          errorBanner.textContent = msg;
+        }
+      }
+
+      function pushSample(arr, val) {
+        arr.push(val);
+        if (arr.length > MAX_SAMPLES) arr.shift();
+      }
+
+      function percentile(arr, p) {
+        if (arr.length === 0) return null;
+        const sorted = arr.slice().sort((a, b) => a - b);
+        const idx = Math.min(sorted.length - 1, Math.floor((p / 100) * sorted.length));
+        return sorted[idx];
+      }
+
+      function colorToCss(c) {
+        const u = Number(c) >>> 0;
+        let r = (u >> 16) & 0xff;
+        let g = (u >> 8) & 0xff;
+        let b = u & 0xff;
+        // Keep dark random colors readable on dark canvas
+        const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        if (lum < 75) {
+          const boost = 75 - lum;
+          r = Math.min(255, Math.round(r + boost));
+          g = Math.min(255, Math.round(g + boost));
+          b = Math.min(255, Math.round(b + boost));
+        }
+        return `rgb(${r},${g},${b})`;
+      }
+
+      function handlePushEvent(ev) {
+        if (!ballsSchema) return;
+        const now = performance.now();
+        lastServerLsn = ev.lsn;
+
+        if (ev.eventType === PushEventType.TableSnapshot) {
+          balls.clear();
+          const rows = decodeRows(ballsSchema, ev.rowCount, ev.rows);
+          for (const row of rows) {
+            balls.set(String(row.id), { ...row, flashUntil: 0 });
+          }
+          return;
+        }
+
+        if (ev.eventType === PushEventType.TableDelta) {
+          deltaCountWindow++;
+          deltaBytesWindow += ev.byteLength || 0;
+
+          if (driveToggle.checked && lastTickDispatchMs > 0) {
+            pushSample(pushLatSamples, now - lastTickDispatchMs);
+          } else if (lastDeltaArrivalMs > 0) {
+            pushSample(pushLatSamples, now - lastDeltaArrivalMs);
+          }
+          lastDeltaArrivalMs = now;
+
+          if (ev.truncated) {
+            balls.clear();
+          }
+
+          const deleted = ev.deletedCount > 0 ? decodeRows(ballsSchema, ev.deletedCount, ev.deletedRows) : [];
+          const inserted = ev.insertedCount > 0 ? decodeRows(ballsSchema, ev.insertedCount, ev.insertedRows) : [];
+
+          const prevById = new Map();
+          for (const d of deleted) {
+            const key = String(d.id);
+            const existing = balls.get(key);
+            if (existing) prevById.set(key, existing);
+            balls.delete(key);
+          }
+
+          for (const ins of inserted) {
+            const key = String(ins.id);
+            const prev = prevById.get(key) || balls.get(key);
+            let flashUntil = prev ? prev.flashUntil : 0;
+            if (prev) {
+              const vxFlip = Math.sign(ins.vx) !== Math.sign(prev.vx) && Math.abs(ins.vx - prev.vx) > 1e-3;
+              const vyFlip = Math.sign(ins.vy) !== Math.sign(prev.vy) && Math.abs(ins.vy - prev.vy) > 1e-3;
+              if (vxFlip || vyFlip) {
+                flashUntil = now + 150;
+              }
+            }
+            balls.set(key, { ...ins, flashUntil });
+          }
+        }
+      }
+
+      async function connect() {
+        const url = wsUrlInput.value.trim();
+        if (!url) return;
+        showError("");
+        setStatus("warn", "Connecting...");
+        connectBtn.disabled = true;
+
+        try {
+          client = new WhiskClient();
+          client.onClose = () => {
+            cleanupSession();
+            setStatus("err", "Disconnected");
+          };
+          await client.connect(url);
+
+          const schemas = await client.listSchema();
+          ballsSchema = schemas.find((s) => s.name === TABLE_NAME) || null;
+          if (!ballsSchema) {
+            throw new Error(`Table '${TABLE_NAME}' not found. Ensure '${MODULE_NAME}' WASM module is published.`);
+          }
+          ballsTableId = ballsSchema.id;
+          el("kpiTableId").textContent = `tableId: ${ballsTableId}`;
+
+          subHandle = await client.subscribe(TABLE_NAME, handlePushEvent, true);
+          setStatus("ok", "Connected");
+          disconnectBtn.disabled = false;
+          spawnBtn.disabled = false;
+          pauseBtn.disabled = false;
+
+          startLoops();
+          await refreshStats();
+        } catch (err) {
+          showError(err.message || String(err));
+          if (client) {
+            client.close();
+            client = null;
+          }
+          setStatus("err", "Connection Failed");
+          connectBtn.disabled = false;
+        }
+      }
+
+      function cleanupSession() {
+        stopLoops();
+        subHandle = null;
+        ballsSchema = null;
+        ballsTableId = null;
+        tickInFlight = false;
+        connectBtn.disabled = false;
+        disconnectBtn.disabled = true;
+        spawnBtn.disabled = true;
+        pauseBtn.disabled = true;
+      }
+
+      function disconnect() {
+        if (client) {
+          client.onClose = null;
+          client.close();
+          client = null;
+        }
+        cleanupSession();
+        setStatus("", "Disconnected");
+      }
+
+      async function spawnBalls() {
+        if (!client || !client.connected || ballsTableId === null) return;
+        showError("");
+        const count = parseInt(ballCountInput.value, 10);
+        try {
+          await client.tableClear(ballsTableId);
+          await client.whiskCall(MODULE_NAME, "spawn_balls", encodeArgs(encodeArgs.u32(count)));
+          // Ensure local state reflects fresh spawn immediately if snapshot/delta is queued
+          const scan = await client.tableScan(ballsTableId);
+          balls.clear();
+          const rows = decodeRows(ballsSchema, scan.rowCount, scan.packedWbin);
+          for (const row of rows) {
+            balls.set(String(row.id), { ...row, flashUntil: 0 });
+          }
+        } catch (err) {
+          showError("Spawn failed: " + (err.message || err));
+        }
+      }
+
+      async function stepPhysics() {
+        if (!client || !client.connected || paused || !driveToggle.checked || tickInFlight) return;
+        if (balls.size === 0) return;
+
+        const hz = parseInt(targetHzSelect.value, 10);
+        const dt = hz > 0 ? (1.0 / hz) : 0.016;
+        tickInFlight = true;
+        const t0 = performance.now();
+        lastTickDispatchMs = t0;
+        try {
+          const args = encodeArgs(
+            encodeArgs.f32(dt),
+            encodeArgs.f32(CANVAS_W),
+            encodeArgs.f32(CANVAS_H)
+          );
+          await client.whiskCall(MODULE_NAME, "tick_physics", args);
+          const rtt = performance.now() - t0;
+          pushSample(tickRttSamples, rtt);
+          el("kpiTickExec").textContent = `server exec: ${(client.lastExecUs / 1000).toFixed(2)} ms`;
+        } catch (err) {
+          showError("tick_physics error: " + (err.message || err));
+        } finally {
+          tickInFlight = false;
+        }
+      }
+
+      function scheduleDriver() {
+        if (driverTimer) {
+          clearTimeout(driverTimer);
+          driverTimer = null;
+        }
+        if (!client || !client.connected) return;
+        const hz = parseInt(targetHzSelect.value, 10);
+        const intervalMs = hz > 0 ? Math.max(1, Math.round(1000 / hz)) : 0;
+
+        const loop = async () => {
+          const started = performance.now();
+          await stepPhysics();
+          if (!client || !client.connected) return;
+          const elapsed = performance.now() - started;
+          const delay = intervalMs === 0 ? 0 : Math.max(0, intervalMs - elapsed);
+          driverTimer = setTimeout(loop, delay);
+        };
+        driverTimer = setTimeout(loop, intervalMs);
+      }
+
+      async function refreshStats() {
+        if (!client || !client.connected) return;
+        try {
+          const s = await client.stats();
+          el("statLsn").textContent = s.currentLsn.toString();
+          el("statDurable").textContent = s.durableLsn.toString();
+          el("statSubs").textContent = String(s.activeSubscriptions);
+          el("statCounts").textContent = `${s.tableCount} / ${s.moduleCount}`;
+          const dName = s.durability === DurabilityMode.Strict ? "Strict"
+            : s.durability === DurabilityMode.Relaxed ? "Relaxed" : "Ephemeral";
+          el("statDurability").textContent = dName;
+        } catch {
+          // ignore transient stats error
+        }
+      }
+
+      function updateTelemetry() {
+        const now = performance.now();
+        const dtSec = Math.max(0.001, (now - lastMetricsTime) / 1000);
+
+        currentEffectiveHz = deltaCountWindow / dtSec;
+        const kbps = (deltaBytesWindow / 1024) / dtSec;
+        const fps = renderFramesWindow / dtSec;
+
+        deltaCountWindow = 0;
+        deltaBytesWindow = 0;
+        renderFramesWindow = 0;
+        lastMetricsTime = now;
+
+        const rtt50 = percentile(tickRttSamples, 50);
+        const rtt95 = percentile(tickRttSamples, 95);
+        el("kpiTickRtt").textContent = (driveToggle.checked && rtt50 !== null)
+          ? `${rtt50.toFixed(2)} / ${rtt95.toFixed(2)} ms`
+          : "Observer";
+
+        const push50 = percentile(pushLatSamples, 50);
+        const push95 = percentile(pushLatSamples, 95);
+        el("kpiPushLat").textContent = push50 !== null
+          ? `${push50.toFixed(2)} / ${push95.toFixed(2)} ms`
+          : "—";
+
+        el("kpiHz").textContent = `${currentEffectiveHz.toFixed(1)} Hz`;
+        el("kpiFps").textContent = `render: ${fps.toFixed(0)} fps`;
+        el("kpiThroughput").textContent = `${kbps.toFixed(1)} KB/s`;
+        el("kpiDeltasSec").textContent = `${currentEffectiveHz.toFixed(1)} deltas/s`;
+        el("kpiRows").textContent = String(balls.size);
+        el("kpiRole").textContent = driveToggle.checked ? "Driver" : "Observer";
+        el("kpiSync").textContent = `LSN: ${lastServerLsn}`;
+        el("overlayRight").textContent = `${balls.size} balls`;
+
+        sparkHistory.push({
+          latMs: push50 !== null ? push50 : 0,
+          hz: currentEffectiveHz,
+        });
+        if (sparkHistory.length > 120) sparkHistory.shift();
+        drawSparkline();
+      }
+
+      function drawSparkline() {
+        const w = sparkCanvas.width;
+        const h = sparkCanvas.height;
+        sctx.clearRect(0, 0, w, h);
+
+        if (sparkHistory.length < 2) return;
+        const maxLat = Math.max(5, ...sparkHistory.map((d) => d.latMs));
+        const maxHz = Math.max(15, ...sparkHistory.map((d) => d.hz));
+
+        // Grid line
+        sctx.strokeStyle = "#e2e8f0";
+        sctx.lineWidth = 1;
+        sctx.beginPath();
+        sctx.moveTo(0, h / 2);
+        sctx.lineTo(w, h / 2);
+        sctx.stroke();
+
+        // Effective Hz (emerald)
+        sctx.strokeStyle = "#059669";
+        sctx.lineWidth = 1.6;
+        sctx.beginPath();
+        sparkHistory.forEach((pt, idx) => {
+          const x = (idx / (sparkHistory.length - 1)) * w;
+          const y = h - 6 - (pt.hz / maxHz) * (h - 12);
+          if (idx === 0) sctx.moveTo(x, y);
+          else sctx.lineTo(x, y);
+        });
+        sctx.stroke();
+
+        // Latency (blue)
+        sctx.strokeStyle = "#2563eb";
+        sctx.lineWidth = 1.8;
+        sctx.beginPath();
+        sparkHistory.forEach((pt, idx) => {
+          const x = (idx / (sparkHistory.length - 1)) * w;
+          const y = h - 6 - (pt.latMs / maxLat) * (h - 12);
+          if (idx === 0) sctx.moveTo(x, y);
+          else sctx.lineTo(x, y);
+        });
+        sctx.stroke();
+      }
+
+      function renderLoop() {
+        renderFramesWindow++;
+        const now = performance.now();
+
+        ctx.fillStyle = "#0b1120";
+        ctx.fillRect(0, 0, CANVAS_W, CANVAS_H);
+
+        // Subtle engineering grid
+        ctx.strokeStyle = "rgba(148, 163, 184, 0.08)";
+        ctx.lineWidth = 1;
+        for (let gx = 100; gx < CANVAS_W; gx += 100) {
+          ctx.beginPath();
+          ctx.moveTo(gx, 0);
+          ctx.lineTo(gx, CANVAS_H);
+          ctx.stroke();
+        }
+        for (let gy = 100; gy < CANVAS_H; gy += 100) {
+          ctx.beginPath();
+          ctx.moveTo(0, gy);
+          ctx.lineTo(CANVAS_W, gy);
+          ctx.stroke();
+        }
+
+        const showVec = vectorsToggle.checked;
+        for (const b of balls.values()) {
+          const flashing = b.flashUntil > now;
+          ctx.beginPath();
+          ctx.arc(b.x, b.y, b.r, 0, Math.PI * 2);
+          ctx.fillStyle = flashing ? "#fde047" : colorToCss(b.color);
+          ctx.fill();
+
+          if (flashing) {
+            ctx.lineWidth = 2.5;
+            ctx.strokeStyle = "rgba(254, 240, 138, 0.9)";
+            ctx.stroke();
+          } else {
+            ctx.lineWidth = 1;
+            ctx.strokeStyle = "rgba(255, 255, 255, 0.25)";
+            ctx.stroke();
+          }
+
+          if (showVec) {
+            ctx.beginPath();
+            ctx.moveTo(b.x, b.y);
+            ctx.lineTo(b.x + b.vx * 0.14, b.y + b.vy * 0.14);
+            ctx.strokeStyle = "rgba(248, 250, 252, 0.7)";
+            ctx.lineWidth = 1.25;
+            ctx.stroke();
+          }
+        }
+
+        requestAnimationFrame(renderLoop);
+      }
+
+      function startLoops() {
+        scheduleDriver();
+        statsTimer = setInterval(refreshStats, 1000);
+        metricsTimer = setInterval(updateTelemetry, 500);
+      }
+
+      function stopLoops() {
+        if (driverTimer) { clearTimeout(driverTimer); driverTimer = null; }
+        if (statsTimer) { clearInterval(statsTimer); statsTimer = null; }
+        if (metricsTimer) { clearInterval(metricsTimer); metricsTimer = null; }
+      }
+
+      // Event bindings
+      connectBtn.addEventListener("click", connect);
+      disconnectBtn.addEventListener("click", disconnect);
+      spawnBtn.addEventListener("click", spawnBalls);
+      ballCountInput.addEventListener("input", () => {
+        ballCountVal.textContent = ballCountInput.value;
+      });
+      targetHzSelect.addEventListener("change", () => {
+        if (client && client.connected) scheduleDriver();
+      });
+      driveToggle.addEventListener("change", () => {
+        el("kpiRole").textContent = driveToggle.checked ? "Driver" : "Observer";
+      });
+      pauseBtn.addEventListener("click", () => {
+        paused = !paused;
+        pauseBtn.textContent = paused ? "Resume" : "Pause";
+      });
+
+      requestAnimationFrame(renderLoop);
+    })();
+  </script>
+</body>
+</html>
