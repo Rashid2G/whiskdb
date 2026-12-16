@@ -21,6 +21,7 @@ export const Opcode = {
   SqlQuery:        0x08,
   DropIndex:       0x09,
   AlterTable:      0x0a,
+  Auth:            0x0b,
 
   // Direct Zero-SQL Table CRUD
   TableScan:       0x10,
@@ -38,6 +39,7 @@ export const Opcode = {
   WhiskList:       0x22,
   WhiskDelete:     0x23,
   WhiskMeta:       0x24,
+  WhiskLogs:       0x25,
 
   // Real-Time Table Subscriptions
   Subscribe:       0x30,
@@ -94,6 +96,15 @@ export const SqlResultKind = {
   Message:  2,
 } as const;
 export type SqlResultKind = (typeof SqlResultKind)[keyof typeof SqlResultKind];
+
+export const LogLevel = {
+  Trace: 0,
+  Debug: 1,
+  Info:  2,
+  Warn:  3,
+  Error: 4,
+} as const;
+export type LogLevel = (typeof LogLevel)[keyof typeof LogLevel];
 
 export const ErrorCode = {
   Ok:                    0,
@@ -189,6 +200,17 @@ export interface EngineStats {
   activeSubscriptions: number;
   durability: DurabilityMode;
   walRecordsSinceCheckpoint: bigint;
+  allocatedPages: bigint;
+  pageBytes: bigint;
+  blobBytes: bigint;
+  wasmMemoryBytes: bigint;
+  wasmCodeBytes: bigint;
+}
+
+export interface ModuleLogEntry {
+  timestampMs: bigint;
+  level: number;
+  message: string;
 }
 
 export interface SqlColumn {
@@ -793,7 +815,7 @@ export class WhiskClient {
     return this.ws !== null && this.ws.readyState === WebSocket.OPEN;
   }
 
-  async connect(url: string): Promise<void> {
+  async connect(url: string, options?: { token?: string }): Promise<void> {
     return new Promise((resolve, reject) => {
       let settled = false;
       const ws = new WebSocket(url);
@@ -802,7 +824,14 @@ export class WhiskClient {
       ws.onopen = () => {
         this.ws = ws;
         settled = true;
-        resolve();
+        if (options?.token) {
+          this.authenticate(options.token).then(resolve, (err) => {
+            this.close();
+            reject(err);
+          });
+        } else {
+          resolve();
+        }
       };
 
       ws.onerror = () => {
@@ -994,17 +1023,47 @@ export class WhiskClient {
     return res.execUs;
   }
 
+  /** Authenticate this WebSocket session with a static server admin token. */
+  async authenticate(token: string): Promise<void> {
+    const w = new WbinWriter(8 + token.length).writeString(token);
+    await this.send(Opcode.Auth, w.finish());
+  }
+
   async stats(): Promise<EngineStats> {
     const { payload } = await this.send(Opcode.Stats);
     const r = new WbinReader(payload);
+    const currentLsn = r.readU64();
+    const durableLsn = r.readU64();
+    const tableCount = r.readU32();
+    const moduleCount = r.readU32();
+    const activeSubscriptions = r.readU32();
+    const durability = r.readU8() as DurabilityMode;
+    const walRecordsSinceCheckpoint = r.readU64();
+    let allocatedPages = 0n;
+    let pageBytes = 0n;
+    let blobBytes = 0n;
+    let wasmMemoryBytes = 0n;
+    let wasmCodeBytes = 0n;
+    if (r.remaining() >= 40) {
+      allocatedPages = r.readU64();
+      pageBytes = r.readU64();
+      blobBytes = r.readU64();
+      wasmMemoryBytes = r.readU64();
+      wasmCodeBytes = r.readU64();
+    }
     return {
-      currentLsn: r.readU64(),
-      durableLsn: r.readU64(),
-      tableCount: r.readU32(),
-      moduleCount: r.readU32(),
-      activeSubscriptions: r.readU32(),
-      durability: r.readU8() as DurabilityMode,
-      walRecordsSinceCheckpoint: r.readU64(),
+      currentLsn,
+      durableLsn,
+      tableCount,
+      moduleCount,
+      activeSubscriptions,
+      durability,
+      walRecordsSinceCheckpoint,
+      allocatedPages,
+      pageBytes,
+      blobBytes,
+      wasmMemoryBytes,
+      wasmCodeBytes,
     };
   }
 
@@ -1014,6 +1073,22 @@ export class WhiskClient {
     const cnt = r.readU32();
     const out: TableSchema[] = [];
     for (let i = 0; i < cnt; i++) out.push(decodeTableSchema(r));
+    return out;
+  }
+
+  async getModuleLogs(name: string, limit = 0): Promise<ModuleLogEntry[]> {
+    const w = new WbinWriter(16 + name.length).writeString(name).writeU32(limit >>> 0);
+    const { payload } = await this.send(Opcode.WhiskLogs, w.finish());
+    const r = new WbinReader(payload);
+    const count = r.readU32();
+    const out: ModuleLogEntry[] = [];
+    for (let i = 0; i < count; i++) {
+      out.push({
+        timestampMs: r.readI64(),
+        level: r.readU8(),
+        message: r.readString(),
+      });
+    }
     return out;
   }
 
@@ -1271,6 +1346,22 @@ export class WhiskClient {
     return out;
   }
 
+  async getModuleLogs(name: string, limit = 0): Promise<ModuleLogEntry[]> {
+    const w = new WbinWriter(16 + name.length).writeString(name).writeU32(limit >>> 0);
+    const { payload } = await this.send(Opcode.WhiskLogs, w.finish());
+    const r = new WbinReader(payload);
+    const count = r.readU32();
+    const out: ModuleLogEntry[] = [];
+    for (let i = 0; i < count; i++) {
+      out.push({
+        timestampMs: r.readI64(),
+        level: r.readU8(),
+        message: r.readString(),
+      });
+    }
+    return out;
+  }
+
   async deleteModule(name: string): Promise<void> {
     await this.send(Opcode.WhiskDelete, new WbinWriter().writeString(name).finish());
   }
@@ -1292,6 +1383,22 @@ export class WhiskClient {
       const hasRet = r.readBool();
       const returnType = hasRet ? (r.readU8() as ColumnType) : null;
       out.push({ name: fname, args, returnType });
+    }
+    return out;
+  }
+
+  async getModuleLogs(name: string, limit = 0): Promise<ModuleLogEntry[]> {
+    const w = new WbinWriter(16 + name.length).writeString(name).writeU32(limit >>> 0);
+    const { payload } = await this.send(Opcode.WhiskLogs, w.finish());
+    const r = new WbinReader(payload);
+    const count = r.readU32();
+    const out: ModuleLogEntry[] = [];
+    for (let i = 0; i < count; i++) {
+      out.push({
+        timestampMs: r.readI64(),
+        level: r.readU8(),
+        message: r.readString(),
+      });
     }
     return out;
   }

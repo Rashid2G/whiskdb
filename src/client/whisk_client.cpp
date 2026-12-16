@@ -98,6 +98,15 @@ Result<void> WhiskClient::Ping() {
     return {};
 }
 
+Result<void> WhiskClient::Authenticate(std::string_view token) {
+    std::vector<uint8_t> buf;
+    WbinWriter w(buf);
+    w.WriteString(token);
+    auto r = SendChecked(Opcode::Auth, std::move(buf));
+    if (!r) return std::unexpected(r.error());
+    return {};
+}
+
 Result<EngineStats> WhiskClient::Stats() {
     auto r = SendChecked(Opcode::Stats);
     if (!r) return std::unexpected(r.error());
@@ -111,6 +120,13 @@ Result<EngineStats> WhiskClient::Stats() {
         return MAKE_ERROR(ErrorCode::ProtocolError, "Truncated Stats reply");
     }
     st.durability = static_cast<DurabilityMode>(dur);
+    if (rd.Remaining() >= 40) {
+        if (!rd.ReadU64(st.allocated_pages) || !rd.ReadU64(st.page_bytes) ||
+            !rd.ReadU64(st.blob_bytes) || !rd.ReadU64(st.wasm_memory_bytes) ||
+            !rd.ReadU64(st.wasm_code_bytes)) {
+            return MAKE_ERROR(ErrorCode::ProtocolError, "Truncated Stats memory breakdown");
+        }
+    }
     return st;
 }
 
@@ -502,6 +518,33 @@ Result<std::vector<FuncMeta>> WhiskClient::GetModuleMeta(std::string_view module
             fm.return_type = static_cast<ColumnType>(rtype);
         }
         out.push_back(std::move(fm));
+    }
+    return out;
+}
+
+Result<std::vector<ModuleLogEntry>> WhiskClient::GetModuleLogs(std::string_view module_name,
+                                                               uint32_t limit) {
+    std::vector<uint8_t> buf;
+    WbinWriter w(buf);
+    w.WriteString(module_name);
+    w.WriteU32(limit);
+    auto r = SendChecked(Opcode::WhiskLogs, std::move(buf));
+    if (!r) return std::unexpected(r.error());
+    WbinReader rd(r->payload);
+    uint32_t count = 0;
+    if (!rd.ReadU32(count)) {
+        return MAKE_ERROR(ErrorCode::ProtocolError, "Truncated WhiskLogs reply");
+    }
+    std::vector<ModuleLogEntry> out;
+    out.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        ModuleLogEntry entry;
+        std::string_view msg;
+        if (!rd.ReadI64(entry.timestamp_ms) || !rd.ReadU8(entry.level) || !rd.ReadStringView(msg)) {
+            return MAKE_ERROR(ErrorCode::ProtocolError, "Truncated WhiskLogs entry");
+        }
+        entry.message.assign(msg);
+        out.push_back(std::move(entry));
     }
     return out;
 }

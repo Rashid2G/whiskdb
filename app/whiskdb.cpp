@@ -9,6 +9,7 @@
 #include <chrono>
 #include <csignal>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <optional>
 #include <print>
@@ -32,7 +33,7 @@ void PrintUsage(std::FILE* out) {
     std::println(out, "WhiskDB {} server", WHISKDB_VERSION);
     std::println(out,
                  "usage: whiskdb [--config <file>] [--data-dir <dir>] [--host <ip>] [--port <n>] "
-                 "[--durability strict|relaxed|ephemeral] [-v|--version] [-h|--help]");
+                 "[--durability strict|relaxed|ephemeral] [--admin-token <tok>] [-v|--version] [-h|--help]");
     std::println(out, "");
     std::println(out, "Options:");
     std::println(out, "  --config <file>          Path to TOML config file (default: ./config.toml if present)");
@@ -40,6 +41,7 @@ void PrintUsage(std::FILE* out) {
     std::println(out, "  --host <ip>              Bind address (default: 0.0.0.0)");
     std::println(out, "  --port <n>               TCP/WebSocket listen port, 0 for ephemeral (default: 8080)");
     std::println(out, "  --durability <mode>      Durability mode: strict | relaxed | ephemeral (default: relaxed)");
+    std::println(out, "  --admin-token <tok>      Static admin auth token (or WHISKDB_ADMIN_TOKEN env var)");
     std::println(out, "  -v, --version            Show version information");
     std::println(out, "  -h, --help               Show this help message");
 }
@@ -81,6 +83,7 @@ int main(int argc, char** argv) {
     std::optional<std::string> cli_host;
     std::optional<uint16_t> cli_port;
     std::optional<DurabilityMode> cli_durability;
+    std::optional<std::string> cli_admin_token;
 
     for (int arg_idx = 1; arg_idx < argc; ++arg_idx) {
         std::string_view flag;
@@ -149,6 +152,10 @@ int main(int argc, char** argv) {
                 return 2;
             }
             cli_durability = *mode;
+        } else if (flag == "--admin-token") {
+            auto val = consume_value(flag);
+            if (!val) return 2;
+            cli_admin_token = std::string(*val);
         } else {
             std::println(stderr, "error: unknown flag '{}'", argv[arg_idx]);
             PrintUsage(stderr);
@@ -187,6 +194,14 @@ int main(int argc, char** argv) {
     opts.wasm_config.max_exec_ms = config.WasmMaxExecMs();
     opts.wasm_config.enable_fuel = config.WasmEnableFuel();
     opts.wasm_config.max_fuel = config.WasmMaxFuel();
+    if (cli_admin_token.has_value()) {
+        opts.admin_token = *cli_admin_token;
+    } else if (const char* env_tok = std::getenv("WHISKDB_ADMIN_TOKEN");
+               env_tok != nullptr && env_tok[0] != '\0') {
+        opts.admin_token = env_tok;
+    } else {
+        opts.admin_token = config.AdminToken();
+    }
 
     const std::string host = cli_host.value_or(config.Host());
     const uint16_t port = cli_port.value_or(config.Port());

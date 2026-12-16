@@ -1,6 +1,9 @@
-# WhiskDB Pre-Demo Engineering Hardening Audit (v0.1.0)
+# WhiskDB Pre-Demo Engineering Hardening Audit (v0.1.0 Archive)
 
-**Target Release:** `v0.1.0` (development branch `dev`)  
+!!! warning "Archived Historical Document (v0.1.0 — SQLite Era)"
+    This audit documents the **v0.1.0** prototype prior to the **v0.2.0 rewrite**. References below to SQLite3 (`sqlite3_serialize`, `AuthorizerCallback`, `StatementCache`), `clients/python`, and `group_commit` durability are **historical only** and no longer apply to v0.2.0 (which replaced SQLite3 with the 64 KiB paged `Datastore`, isolated zero-dependency SQL frontend, Binary WebSocket TypeScript client, and `strict`/`relaxed`/`ephemeral` durability).
+
+**Archived Release:** `v0.1.0`  
 **Tracking Issues:** `#79` (Engine Performance & Concurrency), `#80` (Sandbox, Protocol & CLI Hardening), `#81` (Demo-App Enablement, Guest SDK v2 & Clients), `#82` (CI/CD, Licensing & Documentation)
 
 ---

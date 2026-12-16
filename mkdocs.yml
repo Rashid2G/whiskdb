@@ -18,10 +18,12 @@ markdown_extensions:
 
 nav:
   - Home: index.md
+  - Tutorial: tutorial.md
   - User Guide: user-guide.md
+  - TypeScript Client: typescript-client.md
   - SQL Reference: sql-reference.md
   - Guest SDK v2: guest-sdk-v2.md
   - Wire Protocol v2: wire-protocol-v2.md
   - Development: development.md
   - Developer Guide: developer-guide.md
-  - Engineering Audit: engineering-audit.md
+  - Engineering Audit (v0.1.0 Archive): engineering-audit.md

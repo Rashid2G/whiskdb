@@ -2337,4 +2337,21 @@ Result<Table*> Datastore::RestoreTableSchema(TableSchema schema) {
     return tables_[tid].get();
 }
 
+uint64_t Datastore::AllocatedPageCount() const noexcept {
+    uint64_t count = page_pool_.CachedCount();
+    for (const auto& tbl : tables_) {
+        if (!tbl) continue;
+        for (const auto& p : tbl->Pages()) {
+            if (p) ++count;
+        }
+    }
+    for (const auto& ov : overlay_pool_) {
+        if (!ov.inserts) continue;
+        for (const auto& p : ov.inserts->Pages()) {
+            if (p) ++count;
+        }
+    }
+    return count;
+}
+
 } // namespace database

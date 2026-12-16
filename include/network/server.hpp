@@ -53,7 +53,7 @@ public:
 
 private:
     struct ActorTask {
-        enum class Kind : uint8_t { Request, InstallModule, SessionClosed };
+        enum class Kind : uint8_t { Request, InstallModule, SessionOpened, SessionClosed, ModuleTick };
         Kind kind{Kind::Request};
         SessionId session_id{0};
         std::weak_ptr<ClientSession> session;
@@ -61,6 +61,15 @@ private:
         uint32_t req_id{0};
         std::chrono::steady_clock::time_point started_at{};
         std::optional<Result<PreparedModule>> prepared_module;
+        std::string module_name;
+        uint64_t tick_dt_ms{0};
+    };
+
+    struct TickScheduleEntry {
+        uint64_t interval_ms{0};
+        std::chrono::steady_clock::time_point last_fired{};
+        std::chrono::steady_clock::time_point next_fire{};
+        bool in_flight{false};
     };
 
     struct HeldDurableItem {
@@ -80,6 +89,9 @@ private:
     void OnDurableLsnAdvanced(lsn_t new_durable_lsn);
     void FlushHeldDurableLocked(lsn_t durable_lsn);
     void UnregisterSession(SessionId id);
+    void OnTickScheduleUpdated(std::string module_name, uint64_t interval_ms);
+    void ArmTickTimerOnIo();
+    void OnTickTimerFiredOnIo();
 
     friend class ClientSession;
 
@@ -89,6 +101,9 @@ private:
     Engine& engine_;
 
     asio::io_context io_context_{1}; // single-threaded lock-free epoll!
+    asio::steady_timer tick_timer_{io_context_};
+    std::unordered_map<std::string, TickScheduleEntry> tick_schedules_;
+    uint64_t tick_timer_gen_{0};
     std::unique_ptr<asio::ip::tcp::acceptor> acceptor_;
     std::unique_ptr<asio::thread_pool> compile_pool_; // off-actor Cranelift JIT thread
     std::thread io_thread_;

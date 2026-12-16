@@ -19,6 +19,8 @@ public:
     }
 
     SessionId Id() const noexcept { return id_; }
+    void MarkAuthAttempted() noexcept { auth_attempted_.store(true, std::memory_order_release); }
+    bool HasAuthAttempted() const noexcept { return auth_attempted_.load(std::memory_order_acquire); }
 
     void Start() {
         asio::error_code ec;
@@ -310,6 +312,7 @@ private:
     Server& server_;
     Transport transport_{Transport::Detecting};
     bool closed_{false};
+    std::atomic<bool> auth_attempted_{false};
 
     std::vector<uint8_t> ws_frag_buf_;
     uint8_t ws_frag_opcode_{0};
@@ -353,6 +356,26 @@ Result<void> Server::Start() {
         engine_.Wal()->SetDurableCallback([this](lsn_t new_lsn) { OnDurableLsnAdvanced(new_lsn); });
     }
 
+    engine_.SetTickScheduleCallback([this](std::string mod, uint64_t interval_ms) {
+        OnTickScheduleUpdated(std::move(mod), interval_ms);
+    });
+    {
+        auto initial_ticks = engine_.ListTickSchedules();
+        asio::post(io_context_, [this, initial = std::move(initial_ticks)]() {
+            const auto now = std::chrono::steady_clock::now();
+            for (const auto& [mod, ms] : initial) {
+                if (ms == 0) continue;
+                tick_schedules_[mod] = TickScheduleEntry{
+                    .interval_ms = ms,
+                    .last_fired = now,
+                    .next_fire = now + std::chrono::milliseconds(ms),
+                    .in_flight = false,
+                };
+            }
+            ArmTickTimerOnIo();
+        });
+    }
+
     compile_pool_ = std::make_unique<asio::thread_pool>(1);
     actor_stop_ = false;
     actor_thread_ = std::thread(&Server::ActorLoop, this);
@@ -364,12 +387,16 @@ Result<void> Server::Start() {
 void Server::Stop() {
     if (!running_.exchange(false)) return;
 
+    engine_.SetTickScheduleCallback(nullptr);
     if (engine_.Wal()) {
         engine_.Wal()->SetDurableCallback(nullptr);
     }
 
     asio::post(io_context_, [this]() {
         asio::error_code ec;
+        ++tick_timer_gen_;
+        tick_timer_.cancel();
+        tick_schedules_.clear();
         if (acceptor_) acceptor_->close(ec);
         std::vector<std::shared_ptr<ClientSession>> to_close;
         {
@@ -413,6 +440,12 @@ void Server::DoAccept() {
                 sessions_[sid] = sess;
             }
             active_connections_.fetch_add(1, std::memory_order_relaxed);
+            {
+                ActorTask open_task;
+                open_task.kind = ActorTask::Kind::SessionOpened;
+                open_task.session_id = sid;
+                EnqueueActorTask(std::move(open_task));
+            }
             sess->Start();
         }
         if (running_.load(std::memory_order_relaxed)) {
@@ -439,35 +472,43 @@ void Server::UnregisterSession(SessionId id) {
 void Server::DispatchClientRequest(SessionId session_id,
                                    std::weak_ptr<ClientSession> session,
                                    Request req) {
+    if (req.opcode == Opcode::Auth) {
+        if (auto s = session.lock()) s->MarkAuthAttempted();
+    }
+
     if (req.opcode == Opcode::WhiskPublish && compile_pool_) {
-        WbinReader r(req.payload);
-        std::string_view mname;
-        std::span<const uint8_t> wbytes;
-        if (r.ReadStringView(mname) && r.ReadBytesSpan(wbytes)) {
-            const uint32_t req_id = req.req_id;
-            const auto t0 = std::chrono::steady_clock::now();
-            std::string name_copy(mname);
-            std::vector<uint8_t> wasm_copy(wbytes.begin(), wbytes.end());
-            asio::post(*compile_pool_, [this,
-                                        session_id,
-                                        weak_session = std::move(session),
-                                        req_id,
-                                        t0,
-                                        name = std::move(name_copy),
-                                        wasm = std::move(wasm_copy)]() mutable {
-                if (!running_.load(std::memory_order_acquire)) return;
-                auto prep = engine_.PreparePublishOffActor(name, wasm);
-                if (!running_.load(std::memory_order_acquire)) return;
-                ActorTask task;
-                task.kind = ActorTask::Kind::InstallModule;
-                task.session_id = session_id;
-                task.session = std::move(weak_session);
-                task.req_id = req_id;
-                task.started_at = t0;
-                task.prepared_module.emplace(std::move(prep));
-                EnqueueActorTask(std::move(task));
-            });
-            return;
+        auto s = session.lock();
+        const bool allow_offload = !engine_.HasAdminToken() || (s && s->HasAuthAttempted());
+        if (allow_offload) {
+            WbinReader r(req.payload);
+            std::string_view mname;
+            std::span<const uint8_t> wbytes;
+            if (r.ReadStringView(mname) && r.ReadBytesSpan(wbytes)) {
+                const uint32_t req_id = req.req_id;
+                const auto t0 = std::chrono::steady_clock::now();
+                std::string name_copy(mname);
+                std::vector<uint8_t> wasm_copy(wbytes.begin(), wbytes.end());
+                asio::post(*compile_pool_, [this,
+                                            session_id,
+                                            weak_session = std::move(session),
+                                            req_id,
+                                            t0,
+                                            name = std::move(name_copy),
+                                            wasm = std::move(wasm_copy)]() mutable {
+                    if (!running_.load(std::memory_order_acquire)) return;
+                    auto prep = engine_.PreparePublishOffActor(name, wasm);
+                    if (!running_.load(std::memory_order_acquire)) return;
+                    ActorTask task;
+                    task.kind = ActorTask::Kind::InstallModule;
+                    task.session_id = session_id;
+                    task.session = std::move(weak_session);
+                    task.req_id = req_id;
+                    task.started_at = t0;
+                    task.prepared_module.emplace(std::move(prep));
+                    EnqueueActorTask(std::move(task));
+                });
+                return;
+            }
         }
     }
 
@@ -501,15 +542,49 @@ void Server::ActorLoop() {
             ActorTask task = std::move(local_batch.front());
             local_batch.pop_front();
 
+            if (task.kind == ActorTask::Kind::SessionOpened) {
+                HandledResult res = engine_.HandleSessionOpened(task.session_id);
+                if (!res.pending_pushes.empty() || res.wait_lsn > 0) {
+                    DeliverOrHold({}, std::move(res));
+                }
+                continue;
+            }
+
             if (task.kind == ActorTask::Kind::SessionClosed) {
-                engine_.OnSessionClosed(task.session_id);
+                HandledResult res = engine_.HandleSessionClosed(task.session_id);
+                if (!res.pending_pushes.empty() || res.wait_lsn > 0) {
+                    DeliverOrHold({}, std::move(res));
+                }
+                continue;
+            }
+
+            if (task.kind == ActorTask::Kind::ModuleTick) {
+                HandledResult res = engine_.HandleScheduledTick(task.module_name, task.tick_dt_ms);
+                if (!res.pending_pushes.empty() || res.wait_lsn > 0) {
+                    DeliverOrHold({}, std::move(res));
+                }
+                if (running_.load(std::memory_order_acquire)) {
+                    asio::post(io_context_, [this, mod = std::move(task.module_name)]() {
+                        if (!running_.load(std::memory_order_acquire)) return;
+                        auto it = tick_schedules_.find(mod);
+                        if (it != tick_schedules_.end()) {
+                            it->second.in_flight = false;
+                            if (it->second.interval_ms > 0) {
+                                it->second.next_fire =
+                                    std::chrono::steady_clock::now() +
+                                    std::chrono::milliseconds(it->second.interval_ms);
+                            }
+                        }
+                        ArmTickTimerOnIo();
+                    });
+                }
                 continue;
             }
 
             if (task.kind == ActorTask::Kind::InstallModule) {
                 if (task.prepared_module.has_value()) {
                     HandledResult res = engine_.HandleInstallPreparedModule(
-                        task.req_id, std::move(*task.prepared_module), task.started_at);
+                        task.session_id, task.req_id, std::move(*task.prepared_module), task.started_at);
                     DeliverOrHold(std::move(task.session), std::move(res));
                 }
                 continue;
@@ -552,8 +627,12 @@ void Server::FlushHeldDurableLocked(lsn_t durable_lsn) {
 }
 
 void Server::DeliverOrHold(std::weak_ptr<ClientSession> session, HandledResult res) {
-    auto reply_body = std::make_shared<std::vector<uint8_t>>();
-    Protocol::EncodeResponseBody(*reply_body, res.response);
+    SharedPayload reply_body;
+    if (!session.expired()) {
+        auto buf = std::make_shared<std::vector<uint8_t>>();
+        Protocol::EncodeResponseBody(*buf, res.response);
+        reply_body = std::move(buf);
+    }
 
     HeldDurableItem item{
         .lsn = res.wait_lsn,
@@ -592,6 +671,71 @@ void Server::DeliverOrHold(std::weak_ptr<ClientSession> session, HandledResult r
 void Server::OnDurableLsnAdvanced(lsn_t new_durable_lsn) {
     std::lock_guard<std::mutex> lk(hold_mu_);
     FlushHeldDurableLocked(new_durable_lsn);
+}
+
+void Server::OnTickScheduleUpdated(std::string module_name, uint64_t interval_ms) {
+    asio::post(io_context_, [this, mod = std::move(module_name), interval_ms]() mutable {
+        if (!running_.load(std::memory_order_acquire)) return;
+        if (interval_ms == 0) {
+            tick_schedules_.erase(mod);
+        } else {
+            const auto now = std::chrono::steady_clock::now();
+            auto& entry = tick_schedules_[std::move(mod)];
+            entry.interval_ms = interval_ms;
+            if (entry.last_fired.time_since_epoch().count() == 0) {
+                entry.last_fired = now;
+            }
+            entry.next_fire = now + std::chrono::milliseconds(interval_ms);
+        }
+        ArmTickTimerOnIo();
+    });
+}
+
+void Server::ArmTickTimerOnIo() {
+    ++tick_timer_gen_;
+    const uint64_t gen = tick_timer_gen_;
+
+    bool has_next = false;
+    std::chrono::steady_clock::time_point earliest{};
+    for (const auto& [_, entry] : tick_schedules_) {
+        if (entry.interval_ms == 0 || entry.in_flight) continue;
+        if (!has_next || entry.next_fire < earliest) {
+            earliest = entry.next_fire;
+            has_next = true;
+        }
+    }
+
+    if (!has_next) {
+        tick_timer_.cancel();
+        return;
+    }
+
+    tick_timer_.expires_at(earliest);
+    tick_timer_.async_wait([this, gen](const asio::error_code& ec) {
+        if (ec || gen != tick_timer_gen_ || !running_.load(std::memory_order_acquire)) {
+            return;
+        }
+        OnTickTimerFiredOnIo();
+    });
+}
+
+void Server::OnTickTimerFiredOnIo() {
+    const auto now = std::chrono::steady_clock::now();
+    for (auto& [mod, entry] : tick_schedules_) {
+        if (entry.in_flight || entry.interval_ms == 0 || entry.next_fire > now) continue;
+        const int64_t elapsed =
+            std::chrono::duration_cast<std::chrono::milliseconds>(now - entry.last_fired).count();
+        const uint64_t dt_ms = static_cast<uint64_t>(elapsed > 0 ? elapsed : 1);
+        entry.in_flight = true;
+        entry.last_fired = now;
+
+        ActorTask task;
+        task.kind = ActorTask::Kind::ModuleTick;
+        task.module_name = mod;
+        task.tick_dt_ms = dt_ms;
+        EnqueueActorTask(std::move(task));
+    }
+    ArmTickTimerOnIo();
 }
 
 } // namespace database

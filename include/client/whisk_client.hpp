@@ -47,6 +47,7 @@ public:
     uint32_t LastExecUs() const noexcept { return last_exec_us_; }
 
     Result<void> Ping();
+    Result<void> Authenticate(std::string_view token);
     Result<EngineStats> Stats();
     Result<std::vector<TableSchema>> ListSchema();
     Result<TableSchema> CreateTable(std::string_view name,
@@ -82,6 +83,7 @@ public:
     Result<std::vector<ModuleInfo>> ListModules();
     Result<void> DeleteModule(std::string_view name);
     Result<std::vector<FuncMeta>> GetModuleMeta(std::string_view module_name);
+    Result<std::vector<ModuleLogEntry>> GetModuleLogs(std::string_view module_name, uint32_t limit = 0);
 
     Result<SubscribeResult> Subscribe(TableId tid, bool send_initial_snapshot = true);
     Result<SubscribeResult> SubscribeByName(std::string_view table_name, bool send_initial_snapshot = true);

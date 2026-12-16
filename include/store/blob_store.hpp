@@ -43,6 +43,7 @@ public:
         Entry e;
         e.data.assign(bytes.begin(), bytes.end());
         e.refcount = 1;
+        total_bytes_ += e.data.size();
         entries_.emplace(h, std::move(e));
         return h;
     }
@@ -53,6 +54,7 @@ public:
             it->second.refcount += refcount;
             return;
         }
+        total_bytes_ += bytes.size();
         entries_.emplace(hash, Entry{std::move(bytes), refcount});
     }
 
@@ -67,6 +69,7 @@ public:
         auto it = entries_.find(hash);
         if (it == entries_.end()) return;
         if (it->second.refcount <= 1) {
+            total_bytes_ -= it->second.data.size();
             entries_.erase(it);
         } else {
             --it->second.refcount;
@@ -85,14 +88,20 @@ public:
             if (it != entries_.end()) {
                 it->second.refcount += e.refcount;
             } else {
+                total_bytes_ += e.data.size();
                 entries_.emplace(h, std::move(e));
             }
         }
         other.entries_.clear();
+        other.total_bytes_ = 0;
     }
 
-    void Clear() noexcept { entries_.clear(); }
+    void Clear() noexcept {
+        entries_.clear();
+        total_bytes_ = 0;
+    }
     size_t Size() const noexcept { return entries_.size(); }
+    uint64_t TotalBytes() const noexcept { return total_bytes_; }
 
     const std::unordered_map<BlobHash, Entry, BlobHashHasher>& Entries() const noexcept {
         return entries_;
@@ -100,6 +109,7 @@ public:
 
 private:
     std::unordered_map<BlobHash, Entry, BlobHashHasher> entries_;
+    uint64_t total_bytes_{0};
 };
 
 } // namespace database

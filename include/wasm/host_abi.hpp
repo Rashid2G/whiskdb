@@ -1,14 +1,17 @@
 #ifndef WHISKDB_WASM_HOST_ABI_HPP
 #define WHISKDB_WASM_HOST_ABI_HPP
 
+#include "common/types.hpp"
 #include "errors.hpp"
 #include "store/datastore.hpp"
 
 #include <wasmtime.h>
 
 #include <cstdint>
+#include <deque>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace database {
@@ -20,6 +23,45 @@ inline constexpr size_t kMaxOpenIterators              = 64;
 inline constexpr size_t kMaxIterMaterializedBytes      = 16ULL * 1024ULL * 1024ULL; // 16 MiB per iterator
 inline constexpr size_t kMaxTotalIterMaterializedBytes = 64ULL * 1024ULL * 1024ULL; // 64 MiB across all open iterators
 inline constexpr size_t kMaxGuestErrorMsgBytes         = 4096;
+inline constexpr size_t kDefaultModuleLogCapacity      = 1000;
+
+struct ModuleLogEntry {
+    int64_t timestamp_ms{0};
+    uint8_t level{2}; // 0=TRACE, 1=DEBUG, 2=INFO, 3=WARN, 4=ERROR
+    std::string message;
+};
+
+class ModuleLogBuffer {
+public:
+    explicit ModuleLogBuffer(size_t capacity = kDefaultModuleLogCapacity) noexcept
+        : capacity_(capacity > 0 ? capacity : 1) {}
+
+    void Push(int64_t timestamp_ms, uint8_t level, std::string_view message) {
+        if (entries_.size() >= capacity_) {
+            entries_.pop_front();
+        }
+        entries_.push_back(ModuleLogEntry{timestamp_ms, level, std::string(message)});
+    }
+
+    std::vector<ModuleLogEntry> Recent(size_t limit = 0) const {
+        const size_t total = entries_.size();
+        const size_t count = (limit == 0 || limit >= total) ? total : limit;
+        std::vector<ModuleLogEntry> out;
+        out.reserve(count);
+        const size_t start = total - count;
+        for (size_t i = start; i < total; ++i) {
+            out.push_back(entries_[i]);
+        }
+        return out;
+    }
+
+    size_t Size() const noexcept { return entries_.size(); }
+    void Clear() noexcept { entries_.clear(); }
+
+private:
+    size_t capacity_{kDefaultModuleLogCapacity};
+    std::deque<ModuleLogEntry> entries_;
+};
 
 /**
  * @brief Host-side row iterator delivering complete WBIN rows in bounded chunks.
@@ -79,6 +121,10 @@ struct RowIterState {
 struct WhiskCallContext {
     Datastore* db{nullptr};
     std::string module_name;
+    SessionId session_id{0};
+    ModuleLogBuffer* logs{nullptr};
+    bool has_tick_fn{false};
+    std::optional<uint64_t> pending_tick_interval_ms;
     wasmtime_memory_t memory{};
     bool has_memory{false};
     uint8_t* mem_data{nullptr};

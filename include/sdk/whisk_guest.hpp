@@ -132,6 +132,12 @@ extern "C" {
 
     [[clang::import_module("whisk"), clang::import_name("set_error")]]
     void whisk_set_error(int32_t msg_ptr, int32_t msg_len);
+
+    [[clang::import_module("whisk"), clang::import_name("caller_id")]]
+    uint64_t whisk_caller_id();
+
+    [[clang::import_module("whisk"), clang::import_name("schedule_tick")]]
+    int32_t whisk_schedule_tick(int64_t interval_ms);
 }
 
 // -----------------------------------------------------------------------------
@@ -214,6 +220,18 @@ int32_t whisk_result_len() {
 
 #define WHISK_UPDATE() \
     extern "C" __attribute__((used, visibility("default"))) int32_t __update__( \
+        [[maybe_unused]] int32_t _args_ptr, [[maybe_unused]] int32_t _args_len)
+
+#define WHISK_ON_CONNECT() \
+    extern "C" __attribute__((used, visibility("default"))) int32_t __on_connect__( \
+        [[maybe_unused]] int32_t _args_ptr, [[maybe_unused]] int32_t _args_len)
+
+#define WHISK_ON_DISCONNECT() \
+    extern "C" __attribute__((used, visibility("default"))) int32_t __on_disconnect__( \
+        [[maybe_unused]] int32_t _args_ptr, [[maybe_unused]] int32_t _args_len)
+
+#define WHISK_TICK() \
+    extern "C" __attribute__((used, visibility("default"))) int32_t __tick__( \
         [[maybe_unused]] int32_t _args_ptr, [[maybe_unused]] int32_t _args_len)
 
 #define WHISK_FUNC(name) \
@@ -561,6 +579,14 @@ inline void LogError(const char* msg) noexcept {
 
 inline int64_t NowMs() noexcept {
     return whisk_now_ms();
+}
+
+inline uint64_t CallerId() noexcept {
+    return whisk_caller_id();
+}
+
+inline int32_t ScheduleTick(uint64_t interval_ms) noexcept {
+    return whisk_schedule_tick(static_cast<int64_t>(interval_ms));
 }
 
 // -----------------------------------------------------------------------------

@@ -119,8 +119,11 @@ WHISK_FUNC(tick) {
 
 - `WHISK_INIT()` (`__init__`) — Runs atomically when the module is first published.
 - `WHISK_UPDATE()` (`__update__`) — Runs atomically when an existing module is hot-reloaded via `publish` / `deploy`.
+- `WHISK_ON_CONNECT()` (`__on_connect__`) — Runs atomically when a TCP/WebSocket client session opens; `whisk::CallerId()` returns the new `session_id`.
+- `WHISK_ON_DISCONNECT()` (`__on_disconnect__`) — Runs atomically when a client session closes; `whisk::CallerId()` returns the disconnected `session_id`.
+- `WHISK_TICK()` (`__tick__`) — Runs atomically on the Engine Actor whenever scheduled by `whisk::ScheduleTick(interval_ms)`. Arguments carry `[u64 dt_ms]` (elapsed ms since previous tick).
 - `WHISK_FUNC(name)` — Exports a callable function. Return `whisk::ok(...)` (void, `Str`, `const char*`, `Bytes`, or any trivially copyable POD) or `whisk::err(msg, code)`.
-- `WHISK_EXPORT_META(...)` — Exports typed function signatures (`whisk_func_meta`) so `whisk call` and clients can encode JSON arguments into WBIN and decode typed return values automatically:
+- `WHISK_EXPORT_META(...)` — Exports typed function signatures (`whisk_func_meta`) so `whisk call`, `whisk generate ts`, and clients can encode JSON/typed arguments into WBIN and decode typed return values automatically:
 
 ```cpp
 WHISK_FUNC(add_drone) {
@@ -163,9 +166,30 @@ WHISK_TEST(insert_and_find) {
 
 ### Utilities
 
-- **Logging**: `whisk::LogTrace`, `whisk::LogDebug`, `whisk::LogInfo`, `whisk::LogWarn`, `whisk::LogError`
+- **Logging**: `whisk::LogTrace`, `whisk::LogDebug`, `whisk::LogInfo`, `whisk::LogWarn`, `whisk::LogError` (captured in the module's 1,000-entry log ring buffer and inspectable via `whisk logs <module>`)
+- **Caller Identity**: `whisk::CallerId()` (returns `uint64_t` session ID of the invoking TCP/WebSocket connection, or `0` for embedded/tick calls)
+- **Autonomous Ticks**: `whisk::ScheduleTick(interval_ms)` (registers or updates the module's server-side timer interval in milliseconds; pass `0` to cancel; requires `WHISK_TICK()`)
 - **Time**: `whisk::NowMs()` (epoch milliseconds)
 - **Raw WBIN**: `whisk::Reader` (`Read`, `ReadAll`, `ReadBytes`, `Skip`) and `whisk::Writer` (`Write`, `WriteAll`, `WriteString`, `WriteBytes`)
+
+---
+
+## Project Manifest (`whisk.toml`)
+
+`whisk init` creates a `whisk.toml` manifest at the root of each Whisk module project. `whisk build`, `whisk test`, and `whisk deploy` locate `whisk.toml` in the target directory (or you may pass a standalone `.cpp` file directly to `whisk build`).
+
+```toml
+[module]
+name = "my_service"
+entry = "src/module.cpp"
+output = "build/my_service.wasm"
+```
+
+| Key | Type | Required | Description |
+|---|---|---|---|
+| `[module].name` | `string` | Yes | Default module name used when deploying via `whisk deploy` and reporting test results. |
+| `[module].entry` | `string` | Yes | Path (relative to `whisk.toml`) to the C++23 guest entrypoint source file. |
+| `[module].output` | `string` | Yes | Output `.wasm` binary path (relative to `whisk.toml`) produced by `whisk build`. |
 
 ---
 

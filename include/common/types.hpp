@@ -12,6 +12,9 @@ using idx_t = uint64_t;
 /// Log sequence number type for WAL and snapshots
 using lsn_t = uint64_t;
 
+/// Client connection/session identifier
+using SessionId = uint64_t;
+
 /// Fixed-width integer types
 using int8_t = std::int8_t;
 using int16_t = std::int16_t;

@@ -33,10 +33,12 @@ bash scripts/demo.sh
 
 ## Guides
 
-- **[User Guide](user-guide.md)** — Running `whiskdb`, `config.toml`, durability modes, Docker Compose, full `whisk` CLI & REPL reference, and TypeScript client quickstart.
+- **[End-to-End Tutorial](tutorial.md)** — Start `whiskdb`, scaffold and deploy a WASM module, generate TypeScript bindings, and run live subscriptions.
+- **[User Guide](user-guide.md)** — Running `whiskdb`, `config.toml`, admin token auth, durability modes, Docker Compose, and full `whisk` CLI & REPL reference.
+- **[TypeScript Client API](typescript-client.md)** — Full API reference for `clients/ts/whiskdb_client.ts`, WBIN helpers, subscriptions, and `whisk generate ts`.
 - **[SQL Reference](sql-reference.md)** — Isolated SQL dialect: types, DDL (`ALTER TABLE`, `DROP INDEX`), DML, DQL (aggregates, `ORDER BY`, `LIMIT`/`OFFSET`, `DISTINCT`), `SHOW`/`DESCRIBE`/`EXPLAIN`, and intentional non-goals.
-- **[Guest SDK v2](guest-sdk-v2.md)** — Writing freestanding C++23 Whisk modules with `whisk_guest.hpp` (`TypedTable`, `WHISK_TABLE`, `load_all<N>().commit()`, `WHISK_EXPORT_META`, `WHISK_TEST`), CLI workflow, and sandbox guarantees.
-- **[Wire Protocol v2](wire-protocol-v2.md)** — Single-port TCP/WebSocket framing, WBIN primitives & packed rows, opcodes (`0x01`–`0x31`), push events, and error codes.
+- **[Guest SDK v2](guest-sdk-v2.md)** — Writing freestanding C++23 Whisk modules with `whisk_guest.hpp`, `whisk.toml` manifest schema, lifecycle/tick hooks, caller identity, and sandbox guarantees.
+- **[Wire Protocol v2](wire-protocol-v2.md)** — Single-port TCP/WebSocket framing, WBIN primitives & packed rows, all 27 opcodes (`0x01`–`0x31`), push events, and error codes.
 - **[Development](development.md)** — v0.2.0 actor architecture, build & test commands, sanitizers, benchmarks, and repository layout.
 - **[Developer Guide](developer-guide.md)** — C++23 coding standards, `Result<T>` / `D_ASSERT` conventions, and contributing workflow.
-- **[Engineering Audit](engineering-audit.md)** — Engineering hardening audit, root-cause fixes, and measured benchmarks.
+- **[Engineering Audit (v0.1.0 Archive)](engineering-audit.md)** — Historical v0.1.0 SQLite-era hardening audit (archived for reference).

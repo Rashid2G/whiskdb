@@ -28,6 +28,7 @@ enum class Opcode : uint8_t {
     SqlQuery        = 0x08,
     DropIndex       = 0x09,
     AlterTable      = 0x0A,
+    Auth            = 0x0B,
 
     // Direct Zero-SQL Table CRUD (for Studio GUI & native clients)
     TableScan       = 0x10,
@@ -45,6 +46,7 @@ enum class Opcode : uint8_t {
     WhiskList       = 0x22,
     WhiskDelete     = 0x23,
     WhiskMeta       = 0x24,
+    WhiskLogs       = 0x25,
 
     // Real-Time Table Subscriptions
     Subscribe       = 0x30,
@@ -68,6 +70,7 @@ constexpr bool IsValidOpcode(uint8_t raw) noexcept {
         case Opcode::SqlQuery:
         case Opcode::DropIndex:
         case Opcode::AlterTable:
+        case Opcode::Auth:
         case Opcode::TableScan:
         case Opcode::RowGet:
         case Opcode::RowInsert:
@@ -81,6 +84,7 @@ constexpr bool IsValidOpcode(uint8_t raw) noexcept {
         case Opcode::WhiskList:
         case Opcode::WhiskDelete:
         case Opcode::WhiskMeta:
+        case Opcode::WhiskLogs:
         case Opcode::Subscribe:
         case Opcode::Unsubscribe:
             return true;
@@ -100,6 +104,7 @@ constexpr std::string_view ToString(Opcode op) noexcept {
         case Opcode::SqlQuery:        return "SqlQuery";
         case Opcode::DropIndex:       return "DropIndex";
         case Opcode::AlterTable:      return "AlterTable";
+        case Opcode::Auth:            return "Auth";
         case Opcode::TableScan:       return "TableScan";
         case Opcode::RowGet:          return "RowGet";
         case Opcode::RowInsert:       return "RowInsert";
@@ -113,6 +118,7 @@ constexpr std::string_view ToString(Opcode op) noexcept {
         case Opcode::WhiskList:       return "WhiskList";
         case Opcode::WhiskDelete:     return "WhiskDelete";
         case Opcode::WhiskMeta:       return "WhiskMeta";
+        case Opcode::WhiskLogs:       return "WhiskLogs";
         case Opcode::Subscribe:       return "Subscribe";
         case Opcode::Unsubscribe:     return "Unsubscribe";
     }

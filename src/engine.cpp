@@ -4,12 +4,24 @@
 #include "storage/wal_reader.hpp"
 #include "store/wbin.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 
 namespace database {
 
 namespace {
+
+bool ConstantTimeEquals(std::string_view a, std::string_view b) noexcept {
+    const size_t max_len = std::max(a.size(), b.size());
+    uint8_t diff = static_cast<uint8_t>(a.size() ^ b.size());
+    for (size_t i = 0; i < max_len; ++i) {
+        const uint8_t ca = (i < a.size()) ? static_cast<uint8_t>(a[i]) : 0;
+        const uint8_t cb = (i < b.size()) ? static_cast<uint8_t>(b[i]) : 0;
+        diff = static_cast<uint8_t>(diff | (ca ^ cb));
+    }
+    return diff == 0;
+}
 
 inline uint32_t ElapsedUs(std::chrono::steady_clock::time_point t0) noexcept {
     const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -146,6 +158,7 @@ Result<std::unique_ptr<Engine>> Engine::Open(const Config& cfg) {
     opts.wasm_config.max_exec_ms = cfg.WasmMaxExecMs();
     opts.wasm_config.enable_fuel = cfg.WasmEnableFuel();
     opts.wasm_config.max_fuel = cfg.WasmMaxFuel();
+    opts.admin_token = cfg.AdminToken();
     return Open(std::move(opts));
 }
 
@@ -536,15 +549,22 @@ Result<ModuleInfo> Engine::InstallPreparedModule(
     std::vector<SubscriptionHub::PendingPush> local_deferred;
     auto* push_target = defer_strict_push ? deferred_pushes : (strict ? &local_deferred : nullptr);
 
+    const std::string mod_name = prepared.name;
     store_.BeginTx();
     auto pub_res = (*reg_res)->InstallPrepared(store_, std::move(prepared));
     if (!pub_res) {
         store_.RollbackTx();
+        (*reg_res)->DiscardPendingTickSchedule(mod_name);
         return pub_res;
     }
 
     auto lsn_res = FinishCommit(strict, push_target);
-    if (!lsn_res) return std::unexpected(lsn_res.error());
+    if (!lsn_res) {
+        (*reg_res)->DiscardPendingTickSchedule(mod_name);
+        return std::unexpected(lsn_res.error());
+    }
+
+    ApplyPendingTickSchedule(pub_res->name);
 
     lsn_t final_lsn = *lsn_res;
 
@@ -589,20 +609,93 @@ Result<ModuleInfo> Engine::PublishModule(std::string_view name, std::span<const 
 
 Result<std::vector<uint8_t>> Engine::CallWhisk(std::string_view module_name,
                                                std::string_view func_name,
-                                               std::span<const uint8_t> args) {
+                                               std::span<const uint8_t> args,
+                                               SessionId session_id) {
     if (!module_registry_) {
         return MAKE_ERROR(ErrorCode::NotFound, "Whisk module '{}' not found", module_name);
     }
     std::vector<uint8_t> out;
     store_.BeginTx();
-    auto call_res = module_registry_->Call(store_, module_name, func_name, args, out);
+    auto call_res = module_registry_->Call(store_, module_name, func_name, args, out, session_id);
     if (!call_res) {
         store_.RollbackTx();
+        module_registry_->DiscardPendingTickSchedule(module_name);
         return std::unexpected(call_res.error());
     }
     auto lsn_res = CommitEmbeddedTx();
-    if (!lsn_res) return std::unexpected(lsn_res.error());
+    if (!lsn_res) {
+        module_registry_->DiscardPendingTickSchedule(module_name);
+        return std::unexpected(lsn_res.error());
+    }
+    ApplyPendingTickSchedule(module_name);
     return out;
+}
+
+Result<std::vector<ModuleLogEntry>> Engine::GetModuleLogs(std::string_view module_name,
+                                                          uint32_t limit) const {
+    if (!module_registry_) {
+        return MAKE_ERROR(ErrorCode::NotFound, "Whisk module '{}' not found", module_name);
+    }
+    return module_registry_->GetLogs(module_name, limit);
+}
+
+bool Engine::IsSessionAdmin(SessionId session_id) const noexcept {
+    if (opts_.admin_token.empty()) return true;
+    return admin_sessions_.contains(session_id);
+}
+
+void Engine::SetTickScheduleCallback(TickScheduleCallback cb) {
+    std::lock_guard<std::mutex> lk(tick_cb_mu_);
+    tick_cb_ = std::move(cb);
+}
+
+std::vector<std::pair<std::string, uint64_t>> Engine::ListTickSchedules() const {
+    if (!module_registry_) return {};
+    return module_registry_->ListTickSchedules();
+}
+
+uint64_t Engine::ModuleTickIntervalMs(std::string_view module_name) const {
+    if (!module_registry_) return 0;
+    const PersistentModule* mod = module_registry_->Find(module_name);
+    return mod ? mod->tick_interval_ms : 0;
+}
+
+void Engine::NotifyTickSchedule(std::string module_name, uint64_t interval_ms) {
+    TickScheduleCallback cb;
+    {
+        std::lock_guard<std::mutex> lk(tick_cb_mu_);
+        cb = tick_cb_;
+    }
+    if (cb) {
+        cb(std::move(module_name), interval_ms);
+    }
+}
+
+void Engine::ApplyPendingTickSchedule(std::string_view module_name) {
+    if (!module_registry_) return;
+    if (auto next = module_registry_->CommitPendingTickSchedule(module_name)) {
+        NotifyTickSchedule(std::string(module_name), *next);
+    }
+}
+
+Result<void> Engine::RunScheduledTick(std::string_view module_name, uint64_t dt_ms) {
+    if (!module_registry_) {
+        return MAKE_ERROR(ErrorCode::NotFound, "Whisk module '{}' not found", module_name);
+    }
+    store_.BeginTx();
+    auto r = module_registry_->CallTick(store_, module_name, dt_ms);
+    if (!r) {
+        store_.RollbackTx();
+        module_registry_->DiscardPendingTickSchedule(module_name);
+        return r;
+    }
+    auto lsn_res = CommitEmbeddedTx();
+    if (!lsn_res) {
+        module_registry_->DiscardPendingTickSchedule(module_name);
+        return std::unexpected(lsn_res.error());
+    }
+    ApplyPendingTickSchedule(module_name);
+    return {};
 }
 
 Result<std::vector<uint8_t>> Engine::CallWhiskTest(std::string_view module_name,
@@ -640,6 +733,7 @@ Result<void> Engine::DeleteModule(std::string_view name) {
     if (!module_registry_ || !module_registry_->Remove(name)) {
         return MAKE_ERROR(ErrorCode::NotFound, "Whisk module '{}' not found", name);
     }
+    NotifyTickSchedule(std::string(name), 0);
     if (opts_.durability != DurabilityMode::Ephemeral && wal_) {
         const lsn_t del_lsn = store_.CurrentLsn() + 1;
         store_.SetCurrentLsn(del_lsn);
@@ -695,6 +789,11 @@ Result<lsn_t> Engine::Checkpoint() {
 }
 
 EngineStats Engine::Stats() const noexcept {
+    const uint64_t alloc_pages = store_.AllocatedPageCount();
+    const uint64_t p_bytes = alloc_pages * Page::kPageSize;
+    const uint64_t b_bytes = store_.Blobs().TotalBytes();
+    const auto wasm_mem = module_registry_ ? module_registry_->MemoryStats()
+                                           : ModuleRegistry::WasmMemoryStats{};
     return EngineStats{
         .current_lsn = store_.CurrentLsn(),
         .durable_lsn = wal_ ? wal_->DurableLsn() : store_.CurrentLsn(),
@@ -703,17 +802,114 @@ EngineStats Engine::Stats() const noexcept {
         .active_subscriptions = static_cast<uint32_t>(sub_hub_.TotalSubscriptions()),
         .durability = opts_.durability,
         .wal_records_since_checkpoint = wal_ ? wal_->RecordsSinceCheckpoint() : 0,
+        .allocated_pages = alloc_pages,
+        .page_bytes = p_bytes,
+        .blob_bytes = b_bytes,
+        .wasm_memory_bytes = wasm_mem.linear_memory_bytes,
+        .wasm_code_bytes = wasm_mem.code_bytes,
     };
 }
 
-void Engine::OnSessionClosed(SessionId session_id) {
+void Engine::FlushEmbeddedLifecycleResult(HandledResult& res) {
+    if (opts_.durability == DurabilityMode::Strict && wal_ && res.wait_lsn > 0) {
+        (void)wal_->WaitDurable(res.wait_lsn);
+    }
+    for (auto& p : res.pending_pushes) {
+        if (p.sink) p.sink(std::move(p.body));
+    }
+}
+
+HandledResult Engine::HandleSessionOpened(SessionId session_id) {
+    HandledResult out;
+    if (!module_registry_) return out;
+
+    for (const auto& mname : module_registry_->ModulesWithOnConnect()) {
+        store_.BeginTx();
+        auto r = module_registry_->CallOnConnect(store_, mname, session_id);
+        if (!r) {
+            store_.RollbackTx();
+            module_registry_->DiscardPendingTickSchedule(mname);
+            LOG_WARN("[whisk:{}] __on_connect__ failed: {}", mname, r.error().Message());
+            continue;
+        }
+        auto lsn_res = FinishCommit(true, &out.pending_pushes);
+        if (!lsn_res) {
+            module_registry_->DiscardPendingTickSchedule(mname);
+            LOG_WARN("[whisk:{}] __on_connect__ commit failed: {}", mname, lsn_res.error().Message());
+            continue;
+        }
+        if (*lsn_res > out.wait_lsn) out.wait_lsn = *lsn_res;
+        ApplyPendingTickSchedule(mname);
+    }
+    return out;
+}
+
+HandledResult Engine::HandleSessionClosed(SessionId session_id) {
     sub_hub_.UnsubscribeSession(session_id);
+    admin_sessions_.erase(session_id);
+
+    HandledResult out;
+    if (!module_registry_) return out;
+
+    for (const auto& mname : module_registry_->ModulesWithOnDisconnect()) {
+        store_.BeginTx();
+        auto r = module_registry_->CallOnDisconnect(store_, mname, session_id);
+        if (!r) {
+            store_.RollbackTx();
+            module_registry_->DiscardPendingTickSchedule(mname);
+            LOG_WARN("[whisk:{}] __on_disconnect__ failed: {}", mname, r.error().Message());
+            continue;
+        }
+        auto lsn_res = FinishCommit(true, &out.pending_pushes);
+        if (!lsn_res) {
+            module_registry_->DiscardPendingTickSchedule(mname);
+            LOG_WARN("[whisk:{}] __on_disconnect__ commit failed: {}", mname, lsn_res.error().Message());
+            continue;
+        }
+        if (*lsn_res > out.wait_lsn) out.wait_lsn = *lsn_res;
+        ApplyPendingTickSchedule(mname);
+    }
+    return out;
+}
+
+HandledResult Engine::HandleScheduledTick(std::string_view module_name, uint64_t dt_ms) {
+    HandledResult out;
+    if (!module_registry_) return out;
+
+    store_.BeginTx();
+    auto r = module_registry_->CallTick(store_, module_name, dt_ms);
+    if (!r) {
+        store_.RollbackTx();
+        module_registry_->DiscardPendingTickSchedule(module_name);
+        LOG_WARN("[whisk:{}] __tick__ failed: {}", module_name, r.error().Message());
+        return out;
+    }
+    auto lsn_res = FinishCommit(true, &out.pending_pushes);
+    if (!lsn_res) {
+        module_registry_->DiscardPendingTickSchedule(module_name);
+        LOG_WARN("[whisk:{}] __tick__ commit failed: {}", module_name, lsn_res.error().Message());
+        return out;
+    }
+    out.wait_lsn = *lsn_res;
+    ApplyPendingTickSchedule(module_name);
+    return out;
+}
+
+void Engine::OnSessionOpened(SessionId session_id) {
+    auto res = HandleSessionOpened(session_id);
+    FlushEmbeddedLifecycleResult(res);
+}
+
+void Engine::OnSessionClosed(SessionId session_id) {
+    auto res = HandleSessionClosed(session_id);
+    FlushEmbeddedLifecycleResult(res);
 }
 
 // -----------------------------------------------------------------------------
 // Wire Protocol v2 Dispatcher
 // -----------------------------------------------------------------------------
 HandledResult Engine::HandleInstallPreparedModule(
+    SessionId session_id,
     uint32_t req_id,
     Result<PreparedModule> prepared_res,
     std::chrono::steady_clock::time_point started_at) {
@@ -728,6 +924,10 @@ HandledResult Engine::HandleInstallPreparedModule(
         EncodeErrorPayload(out.response.payload, err);
         return out;
     };
+
+    if (!IsSessionAdmin(session_id)) {
+        return fail(Error(ErrorCode::AccessDenied, "Admin authentication required"));
+    }
 
     if (!prepared_res) {
         return fail(prepared_res.error());
@@ -782,6 +982,11 @@ HandledResult Engine::HandleRequest(SessionId session_id, const Request& req, co
             w.WriteU32(st.active_subscriptions);
             w.WriteU8(static_cast<uint8_t>(st.durability));
             w.WriteU64(st.wal_records_since_checkpoint);
+            w.WriteU64(st.allocated_pages);
+            w.WriteU64(st.page_bytes);
+            w.WriteU64(st.blob_bytes);
+            w.WriteU64(st.wasm_memory_bytes);
+            w.WriteU64(st.wasm_code_bytes);
             out.response.exec_us = ElapsedUs(t0);
             return out;
         }
@@ -856,6 +1061,9 @@ HandledResult Engine::HandleRequest(SessionId session_id, const Request& req, co
         }
 
         case Opcode::DropTable: {
+            if (!IsSessionAdmin(session_id)) {
+                return fail(Error(ErrorCode::AccessDenied, "Admin authentication required"));
+            }
             TableId tid = 0;
             if (!r.ReadU32(tid)) return fail(Error(ErrorCode::ProtocolError, "Missing table_id"));
             store_.BeginTx();
@@ -996,7 +1204,29 @@ HandledResult Engine::HandleRequest(SessionId session_id, const Request& req, co
             return out;
         }
 
+        case Opcode::Auth: {
+            std::string_view token;
+            if (!r.ReadStringView(token)) {
+                return fail(Error(ErrorCode::ProtocolError, "Malformed Auth payload"));
+            }
+            if (!HasAdminToken()) {
+                admin_sessions_.insert(session_id);
+                out.response.exec_us = ElapsedUs(t0);
+                return out;
+            }
+            if (!ConstantTimeEquals(token, opts_.admin_token)) {
+                admin_sessions_.erase(session_id);
+                return fail(Error(ErrorCode::AccessDenied, "Invalid admin token"));
+            }
+            admin_sessions_.insert(session_id);
+            out.response.exec_us = ElapsedUs(t0);
+            return out;
+        }
+
         case Opcode::Snapshot: {
+            if (!IsSessionAdmin(session_id)) {
+                return fail(Error(ErrorCode::AccessDenied, "Admin authentication required"));
+            }
             auto res = Checkpoint();
             if (!res) return fail(res.error());
             WbinWriter w(out.response.payload);
@@ -1012,7 +1242,8 @@ HandledResult Engine::HandleRequest(SessionId session_id, const Request& req, co
                 return fail(Error(ErrorCode::ProtocolError, "Malformed SqlQuery payload"));
             }
             store_.BeginTx();
-            auto res = SqlFrontend::Execute(store_, sql);
+            auto res = SqlFrontend::Execute(
+                store_, sql, SqlExecuteOptions{.allow_drop_table = IsSessionAdmin(session_id)});
             if (!res) {
                 store_.RollbackTx();
                 return fail(res.error());
@@ -1200,13 +1431,16 @@ HandledResult Engine::HandleRequest(SessionId session_id, const Request& req, co
         }
 
         case Opcode::WhiskPublish: {
+            if (!IsSessionAdmin(session_id)) {
+                return fail(Error(ErrorCode::AccessDenied, "Admin authentication required"));
+            }
             std::string_view mname;
             std::span<const uint8_t> wbytes;
             if (!r.ReadStringView(mname) || !r.ReadBytesSpan(wbytes)) {
                 return fail(Error(ErrorCode::ProtocolError, "Malformed WhiskPublish payload"));
             }
             auto prep = PreparePublishOffActor(mname, wbytes);
-            return HandleInstallPreparedModule(req.req_id, std::move(prep), t0);
+            return HandleInstallPreparedModule(session_id, req.req_id, std::move(prep), t0);
         }
 
         case Opcode::WhiskCall: {
@@ -1219,13 +1453,18 @@ HandledResult Engine::HandleRequest(SessionId session_id, const Request& req, co
                 return fail(Error(ErrorCode::NotFound, "Module not found"));
             }
             store_.BeginTx();
-            auto call_res = module_registry_->Call(store_, mname, fname, args, out.response.payload);
+            auto call_res = module_registry_->Call(store_, mname, fname, args, out.response.payload, session_id);
             if (!call_res) {
                 store_.RollbackTx();
+                module_registry_->DiscardPendingTickSchedule(mname);
                 return fail(call_res.error());
             }
             auto lsn_res = FinishCommit(true, &out.pending_pushes);
-            if (!lsn_res) return fail(lsn_res.error());
+            if (!lsn_res) {
+                module_registry_->DiscardPendingTickSchedule(mname);
+                return fail(lsn_res.error());
+            }
+            ApplyPendingTickSchedule(mname);
             if (*lsn_res > 0) {
                 out.wait_lsn = *lsn_res;
             } else {
@@ -1253,11 +1492,15 @@ HandledResult Engine::HandleRequest(SessionId session_id, const Request& req, co
         }
 
         case Opcode::WhiskDelete: {
+            if (!IsSessionAdmin(session_id)) {
+                return fail(Error(ErrorCode::AccessDenied, "Admin authentication required"));
+            }
             std::string_view mname;
             if (!r.ReadStringView(mname)) return fail(Error(ErrorCode::ProtocolError, "Missing module name"));
             if (!module_registry_ || !module_registry_->Remove(mname)) {
                 return fail(Error(ErrorCode::NotFound, std::format("Whisk module '{}' not found", mname)));
             }
+            NotifyTickSchedule(std::string(mname), 0);
             if (opts_.durability != DurabilityMode::Ephemeral && wal_) {
                 const lsn_t del_lsn = store_.CurrentLsn() + 1;
                 store_.SetCurrentLsn(del_lsn);
@@ -1297,6 +1540,30 @@ HandledResult Engine::HandleRequest(SessionId session_id, const Request& req, co
                 }
             }
             ApplyStrictReadWait(out);
+            out.response.exec_us = ElapsedUs(t0);
+            return out;
+        }
+
+        case Opcode::WhiskLogs: {
+            std::string_view mname;
+            uint32_t limit = 0;
+            if (!r.ReadStringView(mname)) {
+                return fail(Error(ErrorCode::ProtocolError, "Missing module name"));
+            }
+            if (r.Remaining() >= 4) {
+                if (!r.ReadU32(limit)) {
+                    return fail(Error(ErrorCode::ProtocolError, "Malformed WhiskLogs limit"));
+                }
+            }
+            auto logs_res = GetModuleLogs(mname, limit);
+            if (!logs_res) return fail(logs_res.error());
+            WbinWriter w(out.response.payload);
+            w.WriteU32(static_cast<uint32_t>(logs_res->size()));
+            for (const auto& entry : *logs_res) {
+                w.WriteI64(entry.timestamp_ms);
+                w.WriteU8(entry.level);
+                w.WriteString(entry.message);
+            }
             out.response.exec_us = ElapsedUs(t0);
             return out;
         }

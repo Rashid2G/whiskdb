@@ -2003,9 +2003,17 @@ Result<SqlResult> ExecuteStatement(Datastore& db, const Statement& stmt) {
 // =============================================================================
 // Public Entry Point
 // =============================================================================
-Result<SqlResult> SqlFrontend::Execute(Datastore& db, std::string_view sql) {
+Result<SqlResult> SqlFrontend::Execute(Datastore& db, std::string_view sql, SqlExecuteOptions opts) {
     auto stmts = sql::ParseSql(sql);
     if (!stmts) return std::unexpected(stmts.error());
+
+    if (!opts.allow_drop_table) {
+        for (const auto& stmt : *stmts) {
+            if (std::holds_alternative<sql::DropTableStmt>(stmt.node)) {
+                return MAKE_ERROR(ErrorCode::AccessDenied, "Admin authentication required for DROP TABLE");
+            }
+        }
+    }
 
     if (stmts->empty()) {
         return MakeMessageResult("OK", false);

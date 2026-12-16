@@ -47,12 +47,15 @@ docker compose exec whiskdb whisk sql "SHOW TABLES;"
 Full documentation is in [`docs/`](docs/) (serve locally with `mkdocs serve`):
 
 - [Overview](docs/index.md)
-- [User Guide](docs/user-guide.md) — `whiskdb` server, `config.toml`, durability modes, `whisk` CLI/REPL, TypeScript client
+- [End-to-End Tutorial](docs/tutorial.md) — `whiskdb` → `whisk init`/`deploy` → `whisk generate ts` → live subscriptions
+- [User Guide](docs/user-guide.md) — `whiskdb` server, `config.toml`, admin auth, durability modes, `whisk` CLI/REPL
+- [TypeScript Client API](docs/typescript-client.md) — `clients/ts/whiskdb_client.ts` API reference and WBIN helpers
 - [SQL Reference](docs/sql-reference.md) — isolated SQL dialect, types, DDL/DML/DQL, `EXPLAIN`, non-goals
-- [Guest SDK v2](docs/guest-sdk-v2.md) — C++23 freestanding SDK (`whisk_guest.hpp`), `TypedTable`, `whisk init/build/test/deploy`
+- [Guest SDK v2](docs/guest-sdk-v2.md) — C++23 freestanding SDK (`whisk_guest.hpp`), `whisk.toml`, `whisk init/build/test/deploy`
 - [Wire Protocol v2](docs/wire-protocol-v2.md) — single-port TCP/WebSocket framing, WBIN encoding, opcodes (`0x01`–`0x31`), error codes
 - [Development](docs/development.md) — v0.2.0 actor architecture, build/test/sanitizer/benchmark commands, repo layout
 - [Developer Guide](docs/developer-guide.md) — C++23 coding standards and contribution workflow
+- [Changelog](CHANGELOG.md) — release history (`v0.1.0` → `v0.2.0`)
 
 ## License
 

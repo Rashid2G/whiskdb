@@ -36,9 +36,15 @@ struct SqlResult {
     static Result<SqlResult> Decode(std::span<const uint8_t> bytes);
 };
 
+struct SqlExecuteOptions {
+    bool allow_drop_table{true};
+};
+
 class SqlFrontend {
 public:
-    static Result<SqlResult> Execute(Datastore& db, std::string_view sql);
+    static Result<SqlResult> Execute(Datastore& db,
+                                     std::string_view sql,
+                                     SqlExecuteOptions opts = {});
 };
 
 } // namespace database

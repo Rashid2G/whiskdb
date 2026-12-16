@@ -9,7 +9,7 @@ This guide covers running the `whiskdb` server, configuring `config.toml` and du
 Start the server with defaults from `./config.toml` (if present) or override settings via CLI flags:
 
 ```bash
-whiskdb [--config <file>] [--data-dir <dir>] [--host <ip>] [--port <n>] [--durability strict|relaxed|ephemeral] [-v|--version] [-h|--help]
+whiskdb [--config <file>] [--data-dir <dir>] [--host <ip>] [--port <n>] [--durability strict|relaxed|ephemeral] [--admin-token <tok>] [-v|--version] [-h|--help]
 ```
 
 | Flag | Default | Description |
@@ -19,6 +19,7 @@ whiskdb [--config <file>] [--data-dir <dir>] [--host <ip>] [--port <n>] [--durab
 | `--host <ip>` | `0.0.0.0` | TCP/WebSocket bind address. |
 | `--port <n>` | `8080` | Single-port TCP/WebSocket listen port (`0`–`65535`; `0` picks an ephemeral port). |
 | `--durability <mode>` | `relaxed` | Durability mode: `strict`, `relaxed`, or `ephemeral`. |
+| `--admin-token <tok>` | `WHISKDB_ADMIN_TOKEN` / unset | Optional static admin token protecting `DropTable`, `WhiskPublish`, `WhiskDelete`, `Snapshot`, and SQL `DROP TABLE`. |
 | `-v`, `--version` | — | Print server version (`whiskdb 0.2.0`) and exit. |
 | `-h`, `--help` | — | Show usage information and exit. |
 
@@ -43,6 +44,9 @@ wasm_max_memory_mb = 64
 wasm_max_exec_ms = 5000
 wasm_enable_fuel = false
 wasm_max_fuel = 100000000
+
+# Optional static admin token (empty/unset disables auth for backwards compatibility)
+# admin_token = "change-me"
 ```
 
 ### Durability Modes
@@ -86,9 +90,10 @@ The `whisk` CLI connects to `whiskdb` over binary TCP and also provides offline 
 |---|---|---|
 | `--host <ip>` | `127.0.0.1` | Server hostname or IP. |
 | `--port <n>` | `8080` | Server TCP port (`1`–`65535`). |
+| `--token <tok>` | `WHISK_TOKEN` / empty | Admin auth token sent via `Opcode::Auth` before executing commands. |
 | `--json` | `false` | Emit machine-readable JSON output. |
 | `-v`, `--version` | — | Print CLI version (`whisk 0.2.0`) and exit. |
-| `-h`, `--help` | — | Show usage information and exit. |
+| `-h`, `--help` | — | Show usage information (or pass `--help` after any subcommand for subcommand-specific help). |
 
 ### Local Module Development (No Server Required)
 
@@ -115,13 +120,15 @@ The `whisk` CLI connects to `whiskdb` over binary TCP and also provides offline 
 | `scan` | `whisk scan <table> [--limit N]` | Scan a table directly over binary WBIN (`TableScan`, no SQL overhead). |
 | `subscribe` | `whisk subscribe <table> [--no-snapshot]` | Stream live `TableSnapshot` and `TableDelta` push events until `Ctrl-C`. |
 
-### WASM Modules
+### WASM Modules & Codegen
 
 | Command | Usage | Description |
 |---|---|---|
 | `publish` | `whisk publish <name> <file.wasm>` | Upload or hot-reload a compiled `.wasm` module (`__init__` / `__update__`). |
 | `modules` *(alias `list`)* | `whisk modules` | List published modules, versions, SHA-256 digests, and exported functions. |
 | `call` | `whisk call <mod> <fn> [args_json \| --hex <hex> \| --bin <file>]` | Invoke an exported Whisk function with typed JSON args (via `WHISK_EXPORT_META`) or raw WBIN (`--hex` / `--bin`). |
+| `logs` | `whisk logs <module> [--limit N]` | Fetch recent log entries (`whisk::Log*`) from the module's 1,000-entry ring buffer. |
+| `generate` | `whisk generate ts [--out <file>] [--client-import <path>] [--module <name>]` | Generate a strongly typed TypeScript wrapper from live server schemas and module `WHISK_EXPORT_META`. |
 | `delete-module` *(alias `delete`)* | `whisk delete-module <name>` | Delete a published WASM module from the server. |
 
 ### Server Admin
@@ -129,7 +136,7 @@ The `whisk` CLI connects to `whiskdb` over binary TCP and also provides offline 
 | Command | Usage | Description |
 |---|---|---|
 | `ping` | `whisk ping` | Measure server round-trip latency (`PONG (<us> us)`). |
-| `stats` | `whisk stats` | Show `current_lsn`, `durable_lsn`, table/module/subscription counts, durability mode, and WAL records since checkpoint. |
+| `stats` | `whisk stats` | Show LSNs, counts, durability mode, and memory breakdown (`allocated_pages`, `page_bytes`, `blob_bytes`, `wasm_memory_bytes`, `wasm_code_bytes`). |
 | `snapshot` | `whisk snapshot` | Trigger a manual incremental snapshot checkpoint and WAL prune. |
 
 ---
@@ -167,6 +174,7 @@ SQL statements terminate with `;` (multi-line input continues with `-> `). Meta-
 | `.watch <table>` | Stream live decoded table updates (`Ctrl-C` to stop). |
 | `.publish <name> <file.wasm>` | Publish a compiled WASM module. |
 | `.call <mod> <fn> [args]` | Invoke a WASM function (JSON, `--hex <h>`, or `--bin <f>`). |
+| `.logs <mod> [limit]` | Show recent in-memory log entries for a WASM module. |
 | `.delete <name>` | Delete a published WASM module. |
 | `.timing [on\|off]` | Toggle query execution timing display. |
 | `.mode [table\|json]` | Switch output format mode between ASCII table and JSON. |
@@ -216,4 +224,4 @@ await sub.unsubscribe();
 db.close();
 ```
 
-See the [Wire Protocol v2](wire-protocol-v2.md) specification for full binary framing, WBIN encoding, opcodes, and error codes.
+See the [TypeScript Client API](typescript-client.md), [End-to-End Tutorial](tutorial.md), and [Wire Protocol v2](wire-protocol-v2.md) documentation for the complete API reference, codegen workflow, WBIN encoding, and opcodes.

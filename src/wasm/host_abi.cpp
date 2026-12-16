@@ -860,6 +860,14 @@ wasm_trap_t* AbiLog(void*, wasmtime_caller_t* caller, wasmtime_val_raw_t* vals, 
     if (!ctx || !CheckBounds(ctx, sctx, ptr, len)) return nullptr;
     const size_t n = std::min<size_t>(static_cast<size_t>(len), kMaxGuestErrorMsgBytes);
     std::string_view msg(reinterpret_cast<const char*>(ctx->mem_data + ptr), n);
+    const uint8_t norm_level = (level >= 0 && level <= 4) ? static_cast<uint8_t>(level) : uint8_t{2};
+    if (ctx->logs != nullptr) {
+        const auto now_ms = std::chrono::time_point_cast<std::chrono::milliseconds>(
+                                std::chrono::system_clock::now())
+                                .time_since_epoch()
+                                .count();
+        ctx->logs->Push(now_ms, norm_level, msg);
+    }
     switch (level) {
         case 0: LOG_TRACE("[whisk:{}] {}", ctx->module_name, msg); break;
         case 1: LOG_DEBUG("[whisk:{}] {}", ctx->module_name, msg); break;
@@ -867,6 +875,38 @@ wasm_trap_t* AbiLog(void*, wasmtime_caller_t* caller, wasmtime_val_raw_t* vals, 
         case 4: LOG_ERROR("[whisk:{}] {}", ctx->module_name, msg); break;
         default: LOG_INFO("[whisk:{}] {}", ctx->module_name, msg); break;
     }
+    return nullptr;
+}
+
+// caller_id() -> i64 (u64 SessionId)
+wasm_trap_t* AbiCallerId(void*, wasmtime_caller_t* caller, wasmtime_val_raw_t* vals, size_t) {
+    wasmtime_context_t* sctx = nullptr;
+    WhiskCallContext* ctx = GetCtx(caller, sctx);
+    vals[0].i64 = ctx ? static_cast<int64_t>(ctx->session_id) : int64_t{0};
+    return nullptr;
+}
+
+// schedule_tick(interval_ms: i64) -> i32
+wasm_trap_t* AbiScheduleTick(void*, wasmtime_caller_t* caller, wasmtime_val_raw_t* vals, size_t) {
+    wasmtime_context_t* sctx = nullptr;
+    WhiskCallContext* ctx = GetCtx(caller, sctx);
+    const int64_t interval_ms = vals[0].i64;
+    if (!ctx) {
+        vals[0].i32 = -static_cast<int32_t>(ErrorCode::Internal);
+        return nullptr;
+    }
+    if (interval_ms < 0) {
+        ctx->last_error = Error(ErrorCode::InvalidArgument, "schedule_tick interval_ms must be non-negative");
+        vals[0].i32 = -static_cast<int32_t>(ErrorCode::InvalidArgument);
+        return nullptr;
+    }
+    if (interval_ms > 0 && !ctx->has_tick_fn) {
+        ctx->last_error = Error(ErrorCode::NotFound, "Module does not export __tick__");
+        vals[0].i32 = -static_cast<int32_t>(ErrorCode::NotFound);
+        return nullptr;
+    }
+    ctx->pending_tick_interval_ms = static_cast<uint64_t>(interval_ms);
+    vals[0].i32 = 0;
     return nullptr;
 }
 
@@ -969,6 +1009,8 @@ Result<void> RegisterHostAbi(wasmtime_linker_t* linker) {
     if (auto r = DefineUnchecked(linker, "now_ms", {}, {i64()}, AbiNowMs); !r) return r;
     if (auto r = DefineUnchecked(linker, "last_error", {i32(), i32()}, {i32()}, AbiLastError); !r) return r;
     if (auto r = DefineUnchecked(linker, "set_error", {i32(), i32()}, {}, AbiSetError); !r) return r;
+    if (auto r = DefineUnchecked(linker, "caller_id", {}, {i64()}, AbiCallerId); !r) return r;
+    if (auto r = DefineUnchecked(linker, "schedule_tick", {i64()}, {i32()}, AbiScheduleTick); !r) return r;
 
     return {};
 }

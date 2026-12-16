@@ -16,6 +16,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace database {
@@ -72,6 +73,11 @@ struct PersistentModule {
     FlatHashMap<std::string, wasmtime_func_t> test_func_handles;
     std::optional<wasmtime_func_t> init_fn;
     std::optional<wasmtime_func_t> update_fn;
+    std::optional<wasmtime_func_t> on_connect_fn;
+    std::optional<wasmtime_func_t> on_disconnect_fn;
+    std::optional<wasmtime_func_t> tick_fn;
+    uint64_t tick_interval_ms{0};
+    ModuleLogBuffer logs;
 
     // Optional fast-path direct guest memory layout (queried & bounds-verified ONCE at instantiation)
     // Eliminates whisk_alloc / whisk_reset_heap / whisk_result_ptr / whisk_result_len trampolines!
@@ -134,7 +140,8 @@ public:
                       std::string_view module_name,
                       std::string_view func_name,
                       std::span<const uint8_t> args,
-                      std::vector<uint8_t>& out_result);
+                      std::vector<uint8_t>& out_result,
+                      SessionId session_id = 0);
 
     /// Invokes a `test_*` export on a persistent warm instance (isolated from production `Call`).
     Result<void> CallTest(Datastore& db,
@@ -149,7 +156,28 @@ public:
     Result<std::span<const uint8_t>> CallZeroCopy(Datastore& db,
                                                   PersistentModule& mod,
                                                   const wasmtime_func_t& func,
-                                                  std::span<const uint8_t> args);
+                                                  std::span<const uint8_t> args,
+                                                  SessionId session_id = 0);
+
+    /// Connection lifecycle & scheduled tick dispatch helpers.
+    Result<void> CallOnConnect(Datastore& db, std::string_view module_name, SessionId session_id);
+    Result<void> CallOnDisconnect(Datastore& db, std::string_view module_name, SessionId session_id);
+    Result<void> CallTick(Datastore& db, std::string_view module_name, uint64_t dt_ms);
+
+    std::vector<std::string> ModulesWithOnConnect() const;
+    std::vector<std::string> ModulesWithOnDisconnect() const;
+    std::vector<std::pair<std::string, uint64_t>> ListTickSchedules() const;
+    std::optional<uint64_t> CommitPendingTickSchedule(std::string_view module_name);
+    void DiscardPendingTickSchedule(std::string_view module_name) noexcept;
+
+    /// Returns recent log entries captured from `whisk_log` for `module_name`.
+    Result<std::vector<ModuleLogEntry>> GetLogs(std::string_view module_name, uint32_t limit = 0) const;
+
+    struct WasmMemoryStats {
+        uint64_t linear_memory_bytes{0};
+        uint64_t code_bytes{0};
+    };
+    WasmMemoryStats MemoryStats() const noexcept;
 
     PersistentModule* Find(std::string_view name) noexcept;
     const PersistentModule* Find(std::string_view name) const noexcept;

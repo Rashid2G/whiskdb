@@ -9,11 +9,13 @@ import path from "node:path";
 import {
   ColumnType,
   DurabilityMode,
+  ErrorCode,
   IndexKind,
   PushEventType,
   SqlResultKind,
   WbinWriter,
   WhiskClient,
+  WhiskError,
   decodeRow,
   decodeRows,
   encodeKey,
@@ -116,6 +118,8 @@ async function main(): Promise<void> {
     const st0 = await client.stats();
     assert.equal(st0.durability, DurabilityMode.Strict);
     assert.equal(st0.tableCount, 0);
+    assert.equal(st0.allocatedPages, 0n);
+    assert.equal(st0.blobBytes, 0n);
 
     // 2. CreateTable & ListSchema
     let schema: TableSchema = await client.createTable("items", [
@@ -152,6 +156,11 @@ async function main(): Promise<void> {
     assert.equal(dec1["id"], 1n);
     assert.equal(dec1["score"], 100n);
     assert.equal(dec1["payload"], bigPayload);
+
+    const stBlob = await client.stats();
+    assert.ok(stBlob.allocatedPages >= 1n);
+    assert.equal(stBlob.pageBytes, stBlob.allocatedPages * 65536n);
+    assert.ok(stBlob.blobBytes >= BigInt(bigPayload.length));
 
     const updOk = await client.rowUpdate(
       tid,
@@ -255,6 +264,13 @@ async function main(): Promise<void> {
     const callOut = await client.callWhisk("min_mod", "ping", new Uint8Array(0));
     assert.equal(callOut.length, 0);
 
+    const stWasm = await client.stats();
+    assert.ok(stWasm.wasmCodeBytes === BigInt(MINIMAL_WASM.length));
+    assert.ok(stWasm.wasmMemoryBytes >= 65536n);
+
+    const logs = await client.getModuleLogs("min_mod");
+    assert.deepEqual(logs, []);
+
     await client.deleteModule("min_mod");
     const modsAfter = await client.listModules();
     assert.equal(modsAfter.length, 0);
@@ -267,7 +283,64 @@ async function main(): Promise<void> {
     const schemasAfter = await client.listSchema();
     assert.equal(schemasAfter.length, 0);
 
-    console.log("All 25 WhiskDB TypeScript client opcode tests passed!");
+    // 12. Admin Token Auth E2E
+    const authPort = await getEphemeralPort();
+    const authProc = spawn(
+      resolvedBin,
+      [
+        "--durability",
+        "ephemeral",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        String(authPort),
+        "--admin-token",
+        "ts-secret",
+      ],
+      { stdio: ["ignore", "pipe", "pipe"] },
+    );
+    const authUrl = `ws://127.0.0.1:${authPort}`;
+    const unauthCli = await connectWithRetry(authUrl);
+    const adminCli = new WhiskClient();
+    try {
+      const authSchema = await unauthCli.createTable("sec", [
+        { name: "id", type: ColumnType.U64, primaryKey: true },
+      ]);
+      await assert.rejects(
+        () => unauthCli.dropTable(authSchema.id),
+        (e: unknown) => e instanceof WhiskError && e.code === ErrorCode.AccessDenied,
+      );
+      await assert.rejects(
+        () => unauthCli.snapshot(),
+        (e: unknown) => e instanceof WhiskError && e.code === ErrorCode.AccessDenied,
+      );
+      await assert.rejects(
+        () => unauthCli.publishModule("m", MINIMAL_WASM),
+        (e: unknown) => e instanceof WhiskError && e.code === ErrorCode.AccessDenied,
+      );
+      await assert.rejects(
+        () => unauthCli.sql("DROP TABLE sec;"),
+        (e: unknown) => e instanceof WhiskError && e.code === ErrorCode.AccessDenied,
+      );
+
+      const badCli = new WhiskClient();
+      await assert.rejects(
+        () => badCli.connect(authUrl, { token: "wrong" }),
+        (e: unknown) => e instanceof WhiskError && e.code === ErrorCode.AccessDenied,
+      );
+      badCli.close();
+
+      await adminCli.connect(authUrl, { token: "ts-secret" });
+      await adminCli.publishModule("m", MINIMAL_WASM);
+      await adminCli.deleteModule("m");
+      await adminCli.dropTable(authSchema.id);
+    } finally {
+      adminCli.close();
+      unauthCli.close();
+      if (authProc.exitCode === null) authProc.kill("SIGTERM");
+    }
+
+    console.log("All 27 WhiskDB TypeScript client opcode tests passed!");
   } finally {
     subClient?.close();
     client?.close();

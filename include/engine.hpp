@@ -26,6 +26,8 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace database {
@@ -35,6 +37,7 @@ struct EngineOptions {
     DurabilityMode durability{DurabilityMode::Ephemeral};
     idx_t checkpoint_wal_records{100'000}; // 0 disables auto-checkpoint
     WasmConfig wasm_config{};
+    std::string admin_token{};
 };
 
 struct EngineStats {
@@ -45,6 +48,11 @@ struct EngineStats {
     uint32_t active_subscriptions{0};
     DurabilityMode durability{DurabilityMode::Ephemeral};
     uint64_t wal_records_since_checkpoint{0};
+    uint64_t allocated_pages{0};
+    uint64_t page_bytes{0};
+    uint64_t blob_bytes{0};
+    uint64_t wasm_memory_bytes{0};
+    uint64_t wasm_code_bytes{0};
 };
 
 struct HandledResult {
@@ -127,13 +135,24 @@ public:
     Result<ModuleInfo> PublishModule(std::string_view name, std::span<const uint8_t> wasm_bytes);
     Result<std::vector<uint8_t>> CallWhisk(std::string_view module_name,
                                            std::string_view func_name,
-                                           std::span<const uint8_t> args = {});
+                                           std::span<const uint8_t> args = {},
+                                           SessionId session_id = 0);
     Result<std::vector<uint8_t>> CallWhiskTest(std::string_view module_name,
                                                std::string_view test_func_name);
     std::vector<std::string> ListModuleTestFuncs(std::string_view module_name) const;
     Result<std::vector<FuncMeta>> GetModuleFuncMeta(std::string_view module_name) const;
+    Result<std::vector<ModuleLogEntry>> GetModuleLogs(std::string_view module_name, uint32_t limit = 0) const;
     Result<void> DeleteModule(std::string_view name);
     std::vector<ModuleInfo> ListModules() const;
+
+    bool HasAdminToken() const noexcept { return !opts_.admin_token.empty(); }
+    bool IsSessionAdmin(SessionId session_id) const noexcept;
+
+    using TickScheduleCallback = std::function<void(std::string module_name, uint64_t interval_ms)>;
+    void SetTickScheduleCallback(TickScheduleCallback cb);
+    std::vector<std::pair<std::string, uint64_t>> ListTickSchedules() const;
+    uint64_t ModuleTickIntervalMs(std::string_view module_name) const;
+    Result<void> RunScheduledTick(std::string_view module_name, uint64_t dt_ms = 0);
 
     /// Takes an incremental page snapshot and prunes older WAL segments.
     Result<lsn_t> Checkpoint();
@@ -146,15 +165,24 @@ public:
     HandledResult HandleRequest(SessionId session_id, const Request& req, const PushSink& session_sink);
 
     /// Completes an off-actor WhiskPublish compilation on the Engine Actor thread and encodes the wire reply.
-    HandledResult HandleInstallPreparedModule(uint32_t req_id,
+    HandledResult HandleInstallPreparedModule(SessionId session_id,
+                                              uint32_t req_id,
                                               Result<PreparedModule> prepared_res,
                                               std::chrono::steady_clock::time_point started_at);
 
+    HandledResult HandleSessionOpened(SessionId session_id);
+    HandledResult HandleSessionClosed(SessionId session_id);
+    HandledResult HandleScheduledTick(std::string_view module_name, uint64_t dt_ms);
+
+    void OnSessionOpened(SessionId session_id);
     void OnSessionClosed(SessionId session_id);
 
 private:
     explicit Engine(EngineOptions opts);
     Result<void> Recover();
+    void NotifyTickSchedule(std::string module_name, uint64_t interval_ms);
+    void ApplyPendingTickSchedule(std::string_view module_name);
+    void FlushEmbeddedLifecycleResult(HandledResult& res);
 
     /// Commits active transaction, appends to WAL (if durable), broadcasts or queues pushes, and auto-checkpoints.
     Result<lsn_t> FinishCommit(bool defer_strict_push,
@@ -180,6 +208,10 @@ private:
     std::unique_ptr<WasmRuntime> wasm_runtime_;
     std::unique_ptr<ModuleRegistry> module_registry_;
     std::vector<PersistedModuleRecord> deferred_restored_modules_;
+
+    std::unordered_set<SessionId> admin_sessions_;
+    mutable std::mutex tick_cb_mu_;
+    TickScheduleCallback tick_cb_;
 };
 
 } // namespace database

@@ -254,6 +254,8 @@ public:
     const BlobStore& TxBlobs() const noexcept { return tx_blobs_; }
     BlobStore& MutableBlobs() noexcept { return blobs_; }
     PagePool& Pool() noexcept { return page_pool_; }
+    const PagePool& Pool() const noexcept { return page_pool_; }
+    uint64_t AllocatedPageCount() const noexcept;
     const std::vector<std::unique_ptr<Table>>& RawTables() const noexcept { return tables_; }
 
     /// Installs a restored table schema + pages during snapshot load.

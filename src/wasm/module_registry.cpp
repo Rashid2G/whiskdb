@@ -123,6 +123,7 @@ Result<void> ModuleRegistry::InstantiateInto(PersistentModule& mod) {
     mod.instantiated = false;
     mod.call_ctx = std::make_unique<WhiskCallContext>();
     mod.call_ctx->module_name = mod.name;
+    mod.call_ctx->logs = &mod.logs;
 
     auto store_res = runtime_.CreateStore(mod.call_ctx.get(), nullptr);
     if (!store_res) return std::unexpected(store_res.error());
@@ -152,6 +153,9 @@ Result<void> ModuleRegistry::InstantiateInto(PersistentModule& mod) {
     mod.test_func_handles.Clear();
     mod.init_fn.reset();
     mod.update_fn.reset();
+    mod.on_connect_fn.reset();
+    mod.on_disconnect_fn.reset();
+    mod.tick_fn.reset();
     mod.alloc_fn.reset();
     mod.reset_heap_fn.reset();
     mod.result_ptr_fn.reset();
@@ -184,9 +188,13 @@ Result<void> ModuleRegistry::InstantiateInto(PersistentModule& mod) {
     };
 
     // Lifecycle & runtime support exports (strictly signature-checked!)
-    mod.init_fn       = get_func_checked("__init__", kTwoI32, kOneI32);
-    mod.update_fn     = get_func_checked("__update__", kTwoI32, kOneI32);
-    mod.alloc_fn      = get_func_checked("whisk_alloc", kOneI32, kOneI32);
+    mod.init_fn          = get_func_checked("__init__", kTwoI32, kOneI32);
+    mod.update_fn        = get_func_checked("__update__", kTwoI32, kOneI32);
+    mod.on_connect_fn    = get_func_checked("__on_connect__", kTwoI32, kOneI32);
+    mod.on_disconnect_fn = get_func_checked("__on_disconnect__", kTwoI32, kOneI32);
+    mod.tick_fn          = get_func_checked("__tick__", kTwoI32, kOneI32);
+    mod.call_ctx->has_tick_fn = mod.tick_fn.has_value();
+    mod.alloc_fn         = get_func_checked("whisk_alloc", kOneI32, kOneI32);
     mod.reset_heap_fn = get_func_checked("whisk_reset_heap", kEmptySig, kEmptySig);
     mod.result_ptr_fn = get_func_checked("whisk_result_ptr", kEmptySig, kOneI32);
     mod.result_len_fn = get_func_checked("whisk_result_len", kEmptySig, kOneI32);
@@ -342,9 +350,10 @@ Result<ModuleInfo> ModuleRegistry::InstallPrepared(Datastore& db, PreparedModule
         return MAKE_ERROR(ErrorCode::InvalidArgument, "PreparedModule is empty or already moved");
     }
 
-    const PersistentModule* existing = Find(prepared.name);
+    PersistentModule* existing = Find(prepared.name);
     const bool is_update = (existing != nullptr);
     const int64_t next_version = existing ? (existing->version + 1) : 1;
+    const uint64_t prev_tick_ms = existing ? existing->tick_interval_ms : 0;
 
     auto mod = std::make_unique<PersistentModule>();
     mod->name = std::move(prepared.name);
@@ -354,14 +363,24 @@ Result<ModuleInfo> ModuleRegistry::InstallPrepared(Datastore& db, PreparedModule
     mod->updated_at_us = NowEpochUs();
     mod->module = std::move(prepared.compiled.module);
     mod->instance_pre = std::move(prepared.compiled.instance_pre);
+    if (existing) {
+        mod->logs = std::move(existing->logs);
+    }
 
     if (auto r = InstantiateInto(*mod); !r) return std::unexpected(r.error());
+    if (mod->tick_fn.has_value()) {
+        mod->tick_interval_ms = prev_tick_ms;
+    }
 
     // Run lifecycle hook (__init__ on first publish, __update__ on upgrade)
     const auto& hook = is_update ? mod->update_fn : mod->init_fn;
     if (hook) {
         auto hook_res = CallZeroCopy(db, *mod, *hook, {});
         if (!hook_res) return std::unexpected(hook_res.error());
+    }
+    if (is_update && prev_tick_ms > 0 && !mod->tick_fn.has_value() &&
+        !mod->call_ctx->pending_tick_interval_ms.has_value()) {
+        mod->call_ctx->pending_tick_interval_ms = 0;
     }
 
     ModuleInfo info{
@@ -417,7 +436,8 @@ Result<void> ModuleRegistry::RestoreModule(std::string name, int64_t version, st
 Result<std::span<const uint8_t>> ModuleRegistry::CallZeroCopy(Datastore& db,
                                                               PersistentModule& mod,
                                                               const wasmtime_func_t& func,
-                                                              std::span<const uint8_t> args) {
+                                                              std::span<const uint8_t> args,
+                                                              SessionId session_id) {
     if (args.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
         return MAKE_ERROR(ErrorCode::PayloadTooLarge, "WASM argument payload too large");
     }
@@ -429,6 +449,8 @@ Result<std::span<const uint8_t>> ModuleRegistry::CallZeroCopy(Datastore& db,
     runtime_.PrepareCall(sctx);
 
     mod.call_ctx->db = &db;
+    mod.call_ctx->session_id = session_id;
+    mod.call_ctx->pending_tick_interval_ms.reset();
     mod.call_ctx->last_error.reset();
     mod.call_ctx->RefreshMemory(sctx);
 
@@ -438,6 +460,7 @@ Result<std::span<const uint8_t>> ModuleRegistry::CallZeroCopy(Datastore& db,
             if (ctx) {
                 ctx->CloseAllIterators();
                 ctx->db = nullptr;
+                ctx->session_id = 0;
             }
         }
     } scope_guard{mod.call_ctx.get()};
@@ -516,17 +539,20 @@ Result<std::span<const uint8_t>> ModuleRegistry::CallZeroCopy(Datastore& db,
     wasmtime_error_t* err = wasmtime_func_call_unchecked(sctx, &func, call_vals, 2, &trap);
 
     if (err) {
+        mod.call_ctx->pending_tick_interval_ms.reset();
         mod.instantiated = false;
         return std::unexpected(WasmRuntime::TranslateError(err));
     }
     if (trap) {
         // Poisoned instance after trap -> mark for clean re-instantiation on next call
+        mod.call_ctx->pending_tick_interval_ms.reset();
         mod.instantiated = false;
         return std::unexpected(WasmRuntime::TranslateTrap(trap));
     }
 
     const int32_t rc = call_vals[0].i32;
     if (rc != 0) {
+        mod.call_ctx->pending_tick_interval_ms.reset();
         if (mod.call_ctx->last_error) {
             return std::unexpected(*mod.call_ctx->last_error);
         }
@@ -584,7 +610,8 @@ Result<void> ModuleRegistry::Call(Datastore& db,
                                   std::string_view module_name,
                                   std::string_view func_name,
                                   std::span<const uint8_t> args,
-                                  std::vector<uint8_t>& out_result) {
+                                  std::vector<uint8_t>& out_result,
+                                  SessionId session_id) {
     PersistentModule* mod = Find(module_name);
     if (!mod) {
         return MAKE_ERROR(ErrorCode::NotFound, "Whisk module '{}' not found", module_name);
@@ -596,10 +623,127 @@ Result<void> ModuleRegistry::Call(Datastore& db,
     if (!func) {
         return MAKE_ERROR(ErrorCode::NotFound, "Function '{}' not found in module '{}'", func_name, module_name);
     }
-    auto res = CallZeroCopy(db, *mod, *func, args);
+    auto res = CallZeroCopy(db, *mod, *func, args, session_id);
     if (!res) return std::unexpected(res.error());
     out_result.assign(res->begin(), res->end());
     return {};
+}
+
+Result<void> ModuleRegistry::CallOnConnect(Datastore& db,
+                                           std::string_view module_name,
+                                           SessionId session_id) {
+    PersistentModule* mod = Find(module_name);
+    if (!mod) return {};
+    if (!mod->instantiated) {
+        if (auto r = InstantiateInto(*mod); !r) return std::unexpected(r.error());
+    }
+    if (!mod->on_connect_fn) return {};
+    std::array<uint8_t, 8> arg_buf{};
+    std::memcpy(arg_buf.data(), &session_id, sizeof(session_id));
+    auto res = CallZeroCopy(db, *mod, *mod->on_connect_fn, arg_buf, session_id);
+    if (!res) return std::unexpected(res.error());
+    return {};
+}
+
+Result<void> ModuleRegistry::CallOnDisconnect(Datastore& db,
+                                              std::string_view module_name,
+                                              SessionId session_id) {
+    PersistentModule* mod = Find(module_name);
+    if (!mod) return {};
+    if (!mod->instantiated) {
+        if (auto r = InstantiateInto(*mod); !r) return std::unexpected(r.error());
+    }
+    if (!mod->on_disconnect_fn) return {};
+    std::array<uint8_t, 8> arg_buf{};
+    std::memcpy(arg_buf.data(), &session_id, sizeof(session_id));
+    auto res = CallZeroCopy(db, *mod, *mod->on_disconnect_fn, arg_buf, session_id);
+    if (!res) return std::unexpected(res.error());
+    return {};
+}
+
+Result<void> ModuleRegistry::CallTick(Datastore& db,
+                                      std::string_view module_name,
+                                      uint64_t dt_ms) {
+    PersistentModule* mod = Find(module_name);
+    if (!mod) {
+        return MAKE_ERROR(ErrorCode::NotFound, "Whisk module '{}' not found", module_name);
+    }
+    if (!mod->instantiated) {
+        if (auto r = InstantiateInto(*mod); !r) return std::unexpected(r.error());
+    }
+    if (!mod->tick_fn) {
+        return MAKE_ERROR(ErrorCode::NotFound, "Module '{}' does not export __tick__", module_name);
+    }
+    std::array<uint8_t, 8> arg_buf{};
+    std::memcpy(arg_buf.data(), &dt_ms, sizeof(dt_ms));
+    auto res = CallZeroCopy(db, *mod, *mod->tick_fn, arg_buf, 0);
+    if (!res) return std::unexpected(res.error());
+    return {};
+}
+
+std::vector<std::string> ModuleRegistry::ModulesWithOnConnect() const {
+    std::vector<std::string> out;
+    modules_.ForEach([&](const std::string&, const std::unique_ptr<PersistentModule>& m) {
+        if (m && m->on_connect_fn.has_value()) out.push_back(m->name);
+    });
+    return out;
+}
+
+std::vector<std::string> ModuleRegistry::ModulesWithOnDisconnect() const {
+    std::vector<std::string> out;
+    modules_.ForEach([&](const std::string&, const std::unique_ptr<PersistentModule>& m) {
+        if (m && m->on_disconnect_fn.has_value()) out.push_back(m->name);
+    });
+    return out;
+}
+
+std::vector<std::pair<std::string, uint64_t>> ModuleRegistry::ListTickSchedules() const {
+    std::vector<std::pair<std::string, uint64_t>> out;
+    modules_.ForEach([&](const std::string&, const std::unique_ptr<PersistentModule>& m) {
+        if (m && m->tick_interval_ms > 0 && m->tick_fn.has_value()) {
+            out.emplace_back(m->name, m->tick_interval_ms);
+        }
+    });
+    return out;
+}
+
+std::optional<uint64_t> ModuleRegistry::CommitPendingTickSchedule(std::string_view module_name) {
+    PersistentModule* mod = Find(module_name);
+    if (!mod || !mod->call_ctx || !mod->call_ctx->pending_tick_interval_ms.has_value()) {
+        return std::nullopt;
+    }
+    const uint64_t next = *mod->call_ctx->pending_tick_interval_ms;
+    mod->call_ctx->pending_tick_interval_ms.reset();
+    mod->tick_interval_ms = (next > 0 && mod->tick_fn.has_value()) ? next : 0;
+    return mod->tick_interval_ms;
+}
+
+void ModuleRegistry::DiscardPendingTickSchedule(std::string_view module_name) noexcept {
+    PersistentModule* mod = Find(module_name);
+    if (mod && mod->call_ctx) {
+        mod->call_ctx->pending_tick_interval_ms.reset();
+    }
+}
+
+Result<std::vector<ModuleLogEntry>> ModuleRegistry::GetLogs(std::string_view module_name,
+                                                            uint32_t limit) const {
+    const PersistentModule* mod = Find(module_name);
+    if (!mod) {
+        return MAKE_ERROR(ErrorCode::NotFound, "Whisk module '{}' not found", module_name);
+    }
+    return mod->logs.Recent(limit);
+}
+
+ModuleRegistry::WasmMemoryStats ModuleRegistry::MemoryStats() const noexcept {
+    WasmMemoryStats stats;
+    modules_.ForEach([&](const std::string&, const std::unique_ptr<PersistentModule>& m) {
+        if (!m) return;
+        stats.code_bytes += m->wasm_bytes.size();
+        if (m->instantiated && m->call_ctx && m->call_ctx->has_memory) {
+            stats.linear_memory_bytes += m->call_ctx->mem_size;
+        }
+    });
+    return stats;
 }
 
 Result<void> ModuleRegistry::CallTest(Datastore& db,

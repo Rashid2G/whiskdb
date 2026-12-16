@@ -124,22 +124,23 @@ Notation used throughout this spec:
 
 ## 3. Opcodes (`0x01..0x31`)
 
-### Summary Table (All 25 Opcodes)
+### Summary Table (All 27 Opcodes)
 
-#### Control, Schema & SQL (`0x01..0x0A`)
+#### Control, Schema & SQL (`0x01..0x0B`)
 
 | Opcode | Code | Request Payload (WBIN) | Reply Payload (WBIN) |
 | :--- | :---: | :--- | :--- |
 | `Ping` | `0x01` | *(empty)* | `"PONG"` (4 raw ASCII bytes) |
-| `Stats` | `0x02` | *(empty)* | `[u64 current_lsn][u64 durable_lsn][u32 tables][u32 modules][u32 active_subs][u8 durability][u64 wal_records_since_checkpoint]` |
+| `Stats` | `0x02` | *(empty)* | `[u64 current_lsn][u64 durable_lsn][u32 tables][u32 modules][u32 active_subs][u8 durability][u64 wal_records_since_checkpoint][u64 allocated_pages][u64 page_bytes][u64 blob_bytes][u64 wasm_memory_bytes][u64 wasm_code_bytes]` |
 | `ListSchema` | `0x03` | *(empty)* | `[u32 count][TableSchema * count]` |
 | `CreateTable` | `0x04` | `[str name][u16 ncols]([str cname][u8 type][u8 flags])*[u16 nidx]([str iname][u16 col_id][u8 kind])*` | `[u32 table_id][TableSchema]` |
-| `DropTable` | `0x05` | `[u32 table_id]` | *(empty)* |
+| `DropTable` | `0x05` | `[u32 table_id]` | *(empty)* *(requires admin auth when `admin_token` is set)* |
 | `CreateIndex` | `0x06` | `[u32 table_id][str name][u16 col_id][u8 kind]` | `[u32 index_id]` |
-| `Snapshot` | `0x07` | *(empty)* | `[u64 snapshot_lsn]` |
-| `SqlQuery` | `0x08` | `[str sql]` | `[SqlResult]` *(see §4.1)* |
+| `Snapshot` | `0x07` | *(empty)* | `[u64 snapshot_lsn]` *(requires admin auth when `admin_token` is set)* |
+| `SqlQuery` | `0x08` | `[str sql]` | `[SqlResult]` *(see §4.1; `DROP TABLE` requires admin auth when `admin_token` is set)* |
 | `DropIndex` | `0x09` | `[u32 table_id][u32 index_id]` | *(empty)* *(see §4.2)* |
 | `AlterTable` | `0x0A` | `[u32 table_id][u8 alter_op][op_payload...]` | `[TableSchema]` *(see §4.3)* |
+| `Auth` | `0x0B` | `[str token]` | *(empty)* *(see §4.4)* |
 
 #### Direct Zero-SQL Table CRUD (`0x10..0x17`)
 
@@ -154,21 +155,22 @@ Notation used throughout this spec:
 | `RowsUpdateBatch` | `0x16` | `[u32 table_id][u32 index_id][bytes packed_rows]` | `[u32 updated_count]` |
 | `TableClear` | `0x17` | `[u32 table_id]` | *(empty)* |
 
-#### WASM Modules (`0x20..0x24`)
+#### WASM Modules (`0x20..0x25`)
 
 | Opcode | Code | Request Payload (WBIN) | Reply Payload (WBIN) |
 | :--- | :---: | :--- | :--- |
-| `WhiskPublish` | `0x20` | `[str name][bytes wasm_bytes]` | `[str name][i64 version][str sha256][u32 nfuncs][str func_name * nfuncs]` |
+| `WhiskPublish` | `0x20` | `[str name][bytes wasm_bytes]` | `[str name][i64 version][str sha256][u32 nfuncs][str func_name * nfuncs]` *(requires admin auth when `admin_token` is set)* |
 | `WhiskCall` | `0x21` | `[str mod_name][str func_name][bytes args]` | raw guest result bytes *(not length-prefixed)* |
 | `WhiskList` | `0x22` | *(empty)* | `[u32 nmods]([str name][i64 version][str sha256][i64 updated_at_us][u32 nfuncs][str func_name * nfuncs])*` |
-| `WhiskDelete` | `0x23` | `[str name]` | *(empty)* |
-| `WhiskMeta` | `0x24` | `[str module_name]` | `[u32 func_count][FuncMeta * func_count]` *(see §4.4)* |
+| `WhiskDelete` | `0x23` | `[str name]` | *(empty)* *(requires admin auth when `admin_token` is set)* |
+| `WhiskMeta` | `0x24` | `[str module_name]` | `[u32 func_count][FuncMeta * func_count]` *(see §4.5)* |
+| `WhiskLogs` | `0x25` | `[str module_name][u32 limit (optional, 0 = all)]` | `[u32 count]([i64 timestamp_ms][u8 level][str message])*` *(see §4.6)* |
 
 #### Real-Time Subscriptions (`0x30..0x31`)
 
 | Opcode | Code | Request Payload (WBIN) | Reply Payload (WBIN) |
 | :--- | :---: | :--- | :--- |
-| `Subscribe` | `0x30` | `[u8 flags (bit0=snapshot)][u8 by_name][u32 table_id \| str table_name]` | `[u32 table_id][u64 snapshot_lsn]` *(followed by `TableSnapshot` push if bit0 set; see §4.5)* |
+| `Subscribe` | `0x30` | `[u8 flags (bit0=snapshot)][u8 by_name][u32 table_id \| str table_name]` | `[u32 table_id][u64 snapshot_lsn]` *(followed by `TableSnapshot` push if bit0 set; see §4.7)* |
 | `Unsubscribe` | `0x31` | `[u32 table_id]` | *(empty)* |
 
 ---
@@ -227,7 +229,18 @@ Notation used throughout this spec:
 [TableSchema]   // Updated schema (no extra leading table_id prefix)
 ```
 
-### 4.4 `WhiskMeta (0x24)`
+### 4.4 `Auth (0x0B)`
+
+Authenticates the current session against the server's configured `admin_token`. When `admin_token` is unset/empty, `Auth` succeeds immediately as a no-op; when set, `DropTable`, `Snapshot`, `WhiskPublish`, `WhiskDelete`, and SQL `DROP TABLE` return `ErrorCode::AccessDenied (19)` until the session authenticates with a matching token.
+
+**Request:**
+```text
+[str token]
+```
+
+**Reply:** *(empty on `Ok`, or `AccessDenied` if the token does not match)*
+
+### 4.5 `WhiskMeta (0x24)`
 
 Returns typed function signature metadata exported by a published WASM module (if exported via `whisk_func_meta`).
 
@@ -248,7 +261,26 @@ Returns typed function signature metadata exported by a published WASM module (i
       [u8 ret_col_type]
 ```
 
-### 4.5 `Subscribe (0x30)` & `Unsubscribe (0x31)`
+### 4.6 `WhiskLogs (0x25)`
+
+Fetches recent in-memory log entries captured from `whisk::Log*` / `whisk_log` calls in the target module (ring buffer capped at the most recent `1,000` entries per module).
+
+**Request:**
+```text
+[str module_name]
+[u32 LE limit]           // optional; 0 returns all buffered entries (oldest to newest)
+```
+
+**Reply:**
+```text
+[u32 LE count]
+  for each entry in 0 .. count - 1:
+    [i64 LE timestamp_ms] // Unix epoch milliseconds
+    [u8  level]           // 0=TRACE, 1=DEBUG, 2=INFO, 3=WARN, 4=ERROR
+    [str message]
+```
+
+### 4.7 `Subscribe (0x30)` & `Unsubscribe (0x31)`
 
 **`Subscribe (0x30)` Request:**
 ```text
