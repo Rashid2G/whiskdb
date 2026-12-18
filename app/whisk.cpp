@@ -360,6 +360,8 @@ std::string FormatFuncSignature(const FuncMeta& m) {
 // -----------------------------------------------------------------------------
 // Zero-Dependency RFC 8259 JSON Value Parser + WBIN Argument Codec
 // -----------------------------------------------------------------------------
+struct JsonField;
+
 struct JsonValue {
     enum class Kind : uint8_t { Null, Bool, Number, String, Array, Object };
 
@@ -372,16 +374,37 @@ struct JsonValue {
     bool is_uint{false};
     std::string str_val;
     std::vector<JsonValue> arr_val;
-    std::vector<std::pair<std::string, JsonValue>> obj_val;
+    std::vector<JsonField> obj_val;
 
-    const JsonValue* Find(std::string_view key) const noexcept {
-        if (kind != Kind::Object) return nullptr;
-        for (const auto& [k, v] : obj_val) {
-            if (k == key) return &v;
-        }
-        return nullptr;
-    }
+    JsonValue();
+    ~JsonValue();
+    JsonValue(const JsonValue&);
+    JsonValue& operator=(const JsonValue&);
+    JsonValue(JsonValue&&) noexcept;
+    JsonValue& operator=(JsonValue&&) noexcept;
+
+    const JsonValue* Find(std::string_view key) const noexcept;
 };
+
+struct JsonField {
+    std::string key;
+    JsonValue value;
+};
+
+JsonValue::JsonValue() = default;
+JsonValue::~JsonValue() = default;
+JsonValue::JsonValue(const JsonValue&) = default;
+JsonValue& JsonValue::operator=(const JsonValue&) = default;
+JsonValue::JsonValue(JsonValue&&) noexcept = default;
+JsonValue& JsonValue::operator=(JsonValue&&) noexcept = default;
+
+const JsonValue* JsonValue::Find(std::string_view key) const noexcept {
+    if (kind != Kind::Object) return nullptr;
+    for (const auto& field : obj_val) {
+        if (field.key == key) return &field.value;
+    }
+    return nullptr;
+}
 
 class JsonParser {
 public:
@@ -643,7 +666,7 @@ private:
                 ++pos_;
                 auto val = ParseValue(depth + 1);
                 if (!val) return val;
-                v.obj_val.emplace_back(std::move(*key), std::move(*val));
+                v.obj_val.push_back(JsonField{std::move(*key), std::move(*val)});
                 SkipWs();
                 if (pos_ >= src_.size()) {
                     return MAKE_ERROR(ErrorCode::InvalidArgument, "Unterminated JSON object");
@@ -764,13 +787,13 @@ Result<std::vector<uint8_t>> EncodeJsonArgsToWbin(const FuncMeta& meta, const Js
     }
 
     if (json.kind == JsonValue::Kind::Object) {
-        for (const auto& [k, _] : json.obj_val) {
+        for (const auto& field : json.obj_val) {
             const bool known = std::any_of(meta.args.begin(), meta.args.end(),
-                                           [&](const FuncArgMeta& a) { return a.name == k; });
+                                           [&](const FuncArgMeta& a) { return a.name == field.key; });
             if (!known) {
                 return MAKE_ERROR(ErrorCode::InvalidArgument,
                                   "Unknown argument '{}' for function '{}' (expected: {})",
-                                  k, meta.name, FormatFuncSignature(meta));
+                                  field.key, meta.name, FormatFuncSignature(meta));
             }
         }
         for (const auto& arg : meta.args) {
