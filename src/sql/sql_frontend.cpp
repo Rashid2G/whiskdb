@@ -2007,10 +2007,17 @@ Result<SqlResult> SqlFrontend::Execute(Datastore& db, std::string_view sql, SqlE
     auto stmts = sql::ParseSql(sql);
     if (!stmts) return std::unexpected(stmts.error());
 
-    if (!opts.allow_drop_table) {
+    if (!opts.allow_drop_table || !opts.allow_admin_ddl) {
         for (const auto& stmt : *stmts) {
             if (std::holds_alternative<sql::DropTableStmt>(stmt.node)) {
                 return MAKE_ERROR(ErrorCode::AccessDenied, "Admin authentication required for DROP TABLE");
+            }
+            if (!opts.allow_admin_ddl &&
+                (std::holds_alternative<sql::TruncateStmt>(stmt.node) ||
+                 std::holds_alternative<sql::AlterTableStmt>(stmt.node) ||
+                 std::holds_alternative<sql::DropIndexStmt>(stmt.node))) {
+                return MAKE_ERROR(ErrorCode::AccessDenied,
+                                  "Admin authentication required for destructive DDL/TRUNCATE");
             }
         }
     }

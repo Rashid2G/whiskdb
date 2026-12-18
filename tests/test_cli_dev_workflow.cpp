@@ -76,7 +76,7 @@ void TestDevWorkflowTemplates() {
     std::filesystem::remove_all(base);
     const auto sdk_dir = test_util::FindSdkIncludeDir();
 
-    for (std::string_view tmpl : {"counter", "drones", "physics"}) {
+    for (std::string_view tmpl : {"counter", "drones", "physics", "chat"}) {
         const auto proj_dir = base / tmpl;
         auto init_res = InitProject(proj_dir, tmpl, false);
         assert(init_res.has_value());

@@ -70,19 +70,22 @@ WHISK_EXPORT_META(
 )
 
 WHISK_TEST(increment_and_get) {
-    Counter row{whisk::Str("clicks"), 10};
-    WHISK_ASSERT_EQ(g_counters.insert(row), 0);
+    WHISK_ASSERT_EQ(whisk::test::call(increment, "clicks", int64_t{10}), 0);
+    WHISK_ASSERT_EQ(whisk::test::result<int64_t>(), int64_t{10});
 
-    auto found = g_counters.find("clicks");
-    WHISK_ASSERT(found.has_value());
-    WHISK_ASSERT_EQ(found->value, int64_t{10});
+    WHISK_ASSERT_EQ(whisk::test::call(increment, "clicks", int64_t{5}), 0);
+    WHISK_ASSERT_EQ(whisk::test::result<int64_t>(), int64_t{15});
 
-    found->value += 5;
-    WHISK_ASSERT_EQ(g_counters.update(*found), 1);
-
-    auto after = g_counters.find("clicks");
-    WHISK_ASSERT(after.has_value());
-    WHISK_ASSERT_EQ(after->value, int64_t{15});
+    WHISK_ASSERT_EQ(whisk::test::call(get, "clicks"), 0);
+    WHISK_ASSERT_EQ(whisk::test::result<int64_t>(), int64_t{15});
     WHISK_ASSERT_EQ(g_counters.count(), int64_t{1});
+
+    Counter temp{whisk::Str("temp"), 1};
+    WHISK_ASSERT_EQ(g_counters.upsert(temp), 0);
+    temp.value = 7;
+    WHISK_ASSERT_EQ(g_counters.upsert(temp), 1);
+    auto found = g_counters.find("temp");
+    WHISK_ASSERT(found.has_value());
+    WHISK_ASSERT_EQ(found->value, int64_t{7});
     return whisk::ok();
 }

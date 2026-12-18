@@ -9,7 +9,7 @@ This page covers WhiskDB v0.2.0's actor architecture, external dependencies, bui
 WhiskDB v2 runs a lean, lock-free single-writer actor model with zero SQLite dependency:
 
 ```text
-  Clients (whisk CLI, TypeScript / Whisk Studio, C++ / WBIN)
+  Clients (whisk CLI, C++ WhiskClient, WebSocket / WBIN)
         │
         │  Single Port (8080): Raw Binary TCP  OR  Binary WebSocket (ws://)
         ▼
@@ -51,7 +51,7 @@ WhiskDB v2 runs a lean, lock-free single-writer actor model with zero SQLite dep
 - **Isolated SQL Frontend (`include/sql/`, `src/sql/`)**: Zero-dependency lexer, Pratt parser, index-aware planner, and executor on top of `Datastore` (zero SQLite3; omit at compile time with `-DWHISKDB_DISABLE_SQL`).
 - **Durability (`include/storage/`, `src/storage/`)**: CRC32-verified physical WAL segments and incremental 64 KiB page snapshots.
 - **Single-Port Server (`include/network/`, `src/network/`)**: Standalone Asio server auto-detecting raw Binary TCP and RFC 6455 Binary WebSockets on one port, with non-blocking `Strict` durability hold queue.
-- **CLI, Clients & Benchmarks (`app/`, `src/cli/`, `clients/`)**: `whiskdb` server, `whisk` CLI/REPL, `whisk_bench` harness, and zero-dependency TypeScript client (`clients/ts/whiskdb_client.ts`).
+- **CLI & Benchmarks (`app/`, `src/cli/`)**: `whiskdb` server, `whisk` CLI/REPL (`init/build/test/dev/deploy`), `WhiskClient`, and `whisk_bench` harness.
 
 ---
 
@@ -112,7 +112,6 @@ CMake uses system-installed libraries when available and falls back to `FetchCon
 
 ```text
 app/          Executables (whiskdb server, whisk CLI/REPL, whisk_bench)
-clients/      Zero-dependency TypeScript TCP/WebSocket client (clients/ts/whiskdb_client.ts)
 include/      Public headers (cli, client, common, network, sdk, sql, storage, store, wasm)
 src/          Core library implementation
 tests/        Unit, sandbox, SQL, store, and end-to-end test suites (CTest)

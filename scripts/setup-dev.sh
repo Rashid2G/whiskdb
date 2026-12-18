@@ -168,7 +168,6 @@ install_packages() {
     clang
     lld
     clang-tidy
-    libsqlite3-dev
     libasio-dev
     curl
     tar

@@ -20,7 +20,6 @@ nav:
   - Home: index.md
   - Tutorial: tutorial.md
   - User Guide: user-guide.md
-  - TypeScript Client: typescript-client.md
   - SQL Reference: sql-reference.md
   - Guest SDK v2: guest-sdk-v2.md
   - Wire Protocol v2: wire-protocol-v2.md

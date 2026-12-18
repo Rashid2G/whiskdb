@@ -38,6 +38,7 @@ struct SqlResult {
 
 struct SqlExecuteOptions {
     bool allow_drop_table{true};
+    bool allow_admin_ddl{true};
 };
 
 class SqlFrontend {

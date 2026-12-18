@@ -4,7 +4,7 @@ WhiskDB v2 uses a single compact binary protocol over **one port** supporting tw
 
 - **Raw Binary TCP** (native C++ / CLI / SDKs): each frame is prefixed by a 4-byte Big-Endian length:
   `[u32 BE body_len][body]` (`1 <= body_len <= 16 MiB`, i.e. `16,777,216` bytes).
-- **Binary WebSocket (`ws://host:port`)** (Whisk Studio, browsers, Node 22+, Bun, Deno): the server inspects the first 4 bytes of every accepted connection; if they begin with `"GET "`, it performs an RFC 6455 HTTP/1.1 `101 Switching Protocols` WebSocket handshake and exchanges the **exact same `body` bytes** inside Binary WebSocket frames (opcode `0x02`) without the redundant 4-byte TCP length prefix.
+- **Binary WebSocket (`ws://host:port`)**: the server inspects the first 4 bytes of every accepted connection; if they begin with `"GET "` and include a `Sec-WebSocket-Key` header, it performs an RFC 6455 HTTP/1.1 `101 Switching Protocols` WebSocket handshake and exchanges the **exact same `body` bytes** inside Binary WebSocket frames (opcode `0x02`) without the redundant 4-byte TCP length prefix. Plain HTTP `GET /health` (or `GET /`) without `Sec-WebSocket-Key` returns `200 OK` JSON health metadata and closes cleanly.
 
 ### RFC 6455 WebSocket Transport Details
 
@@ -137,9 +137,9 @@ Notation used throughout this spec:
 | `DropTable` | `0x05` | `[u32 table_id]` | *(empty)* *(requires admin auth when `admin_token` is set)* |
 | `CreateIndex` | `0x06` | `[u32 table_id][str name][u16 col_id][u8 kind]` | `[u32 index_id]` |
 | `Snapshot` | `0x07` | *(empty)* | `[u64 snapshot_lsn]` *(requires admin auth when `admin_token` is set)* |
-| `SqlQuery` | `0x08` | `[str sql]` | `[SqlResult]` *(see §4.1; `DROP TABLE` requires admin auth when `admin_token` is set)* |
-| `DropIndex` | `0x09` | `[u32 table_id][u32 index_id]` | *(empty)* *(see §4.2)* |
-| `AlterTable` | `0x0A` | `[u32 table_id][u8 alter_op][op_payload...]` | `[TableSchema]` *(see §4.3)* |
+| `SqlQuery` | `0x08` | `[str sql]` | `[SqlResult]` *(see §4.1; `DROP TABLE`, `TRUNCATE`, `ALTER TABLE`, and `DROP INDEX` require admin auth when `admin_token` is set)* |
+| `DropIndex` | `0x09` | `[u32 table_id][u32 index_id]` | *(empty)* *(requires admin auth when `admin_token` is set; see §4.2)* |
+| `AlterTable` | `0x0A` | `[u32 table_id][u8 alter_op][op_payload...]` | `[TableSchema]` *(requires admin auth when `admin_token` is set; see §4.3)* |
 | `Auth` | `0x0B` | `[str token]` | *(empty)* *(see §4.4)* |
 
 #### Direct Zero-SQL Table CRUD (`0x10..0x17`)
@@ -153,7 +153,7 @@ Notation used throughout this spec:
 | `RowDelete` | `0x14` | `[u32 table_id][u32 index_id][bytes key_wbin]` | `[u32 deleted_count]` |
 | `RowsInsertBatch` | `0x15` | `[u32 table_id][bytes packed_rows]` | `[u32 inserted_count]` |
 | `RowsUpdateBatch` | `0x16` | `[u32 table_id][u32 index_id][bytes packed_rows]` | `[u32 updated_count]` |
-| `TableClear` | `0x17` | `[u32 table_id]` | *(empty)* |
+| `TableClear` | `0x17` | `[u32 table_id]` | *(empty)* *(requires admin auth when `admin_token` is set)* |
 
 #### WASM Modules (`0x20..0x25`)
 
@@ -231,7 +231,7 @@ Notation used throughout this spec:
 
 ### 4.4 `Auth (0x0B)`
 
-Authenticates the current session against the server's configured `admin_token`. When `admin_token` is unset/empty, `Auth` succeeds immediately as a no-op; when set, `DropTable`, `Snapshot`, `WhiskPublish`, `WhiskDelete`, and SQL `DROP TABLE` return `ErrorCode::AccessDenied (19)` until the session authenticates with a matching token.
+Authenticates the current session against the server's configured `admin_token`. When `admin_token` is unset/empty, `Auth` succeeds immediately as a no-op; when set, `DropTable`, `TableClear`, `DropIndex`, `AlterTable`, `Snapshot`, `WhiskPublish`, `WhiskDelete`, and SQL `DROP TABLE` / `TRUNCATE` / `ALTER TABLE` / `DROP INDEX` return `ErrorCode::AccessDenied (19)` until the session authenticates with a matching token.
 
 **Request:**
 ```text
@@ -342,71 +342,51 @@ Exact values from `include/errors.hpp`:
 
 ---
 
-## 6. Whisk Studio TypeScript Quickstart
+## 6. C++ Client (`WhiskClient`) & HTTP `/health` Endpoint
 
-Zero dependencies — import `clients/ts/whiskdb_client.ts` directly in Vite/Next.js/React, Bun, Deno, or Node.js 22+ (`node app.ts`):
+Include [`include/client/whisk_client.hpp`](https://github.com/Rashid2G/whiskdb/blob/dev/include/client/whisk_client.hpp) and link `whiskdb_core` to connect from C++ over Binary TCP, perform direct zero-SQL WBIN CRUD, execute SQL, invoke WASM functions, and consume live `TableSnapshot` / `TableDelta` streams:
 
-```ts
-import {
-  WhiskClient,
-  ColumnType,
-  PushEventType,
-  WhiskError,
-  encodeRow,
-  decodeRows,
-  sqlResultToRecords,
-} from "./clients/ts/whiskdb_client.ts";
+```cpp
+#include "client/whisk_client.hpp"
+#include "store/wbin.hpp"
 
-const db = new WhiskClient();
-await db.connect("ws://127.0.0.1:8080");
+database::WhiskClient db;
+if (!db.Connect("127.0.0.1", 8080)) return 1;
+// Optional if --admin-token is configured:
+// if (!db.Authenticate("dev-secret")) return 1;
 
-// 1. Create a table (auto-incrementing U64 primary key + coordinates)
-const schema = await db.createTable("drones", [
-  { name: "id", type: ColumnType.U64, primaryKey: true, autoInc: true },
-  { name: "x",  type: ColumnType.F32 },
-  { name: "y",  type: ColumnType.F32 },
-  { name: "label", type: ColumnType.String, nullable: true },
-]);
-
-// 2. Subscribe to real-time snapshot + deltas (race-free by name or tableId)
-const live = new Map<bigint, Record<string, unknown>>();
-const sub = await db.subscribe("drones", (ev) => {
-  if (ev.eventType === PushEventType.TableSnapshot) {
-    live.clear();
-    for (const row of decodeRows(schema, ev.rowCount, ev.rows)) {
-      live.set(row.id as bigint, row);
-    }
-  } else {
-    if (ev.truncated) live.clear();
-    for (const row of decodeRows(schema, ev.deletedCount, ev.deletedRows)) {
-      live.delete(row.id as bigint);
-    }
-    for (const row of decodeRows(schema, ev.insertedCount, ev.insertedRows)) {
-      live.set(row.id as bigint, row);
-    }
-  }
+auto schema = db.CreateTable("drones", {
+    {"id", database::ColumnType::U64, false, true, true},
+    {"x",  database::ColumnType::F32, false, false, false},
+    {"y",  database::ColumnType::F32, false, false, false},
 });
 
-// 3. Insert a row (omitting autoInc `id` automatically encodes 0n)
-await db.rowInsert(schema.id, encodeRow(schema, { x: 12.5, y: 4.0, label: "alpha" }));
+auto sub = db.SubscribeByName("drones", true);
 
-// 4. Run SQL queries & inspect server latency
-const res = await db.sql("SELECT id, x, y, label FROM drones WHERE x > 10");
-console.log(sqlResultToRecords(res), `(${db.lastExecUs} us)`);
+std::vector<uint8_t> row;
+database::WbinWriter w(row);
+w.WriteU64(0);
+w.WriteF32(12.5f);
+w.WriteF32(4.0f);
+(void)db.RowInsert(schema->id, row);
 
-// 5. Inspect & call published WASM modules
-for (const mod of await db.listModules()) {
-  const meta = await db.getModuleMeta(mod.name);
-  console.log(mod.name, meta);
-}
+auto snap = db.ReadPush();  // TableSnapshot at sub->snapshot_lsn
+auto delta = db.ReadPush(); // TableDelta from RowInsert
 
-// 6. Typed error handling
-try {
-  await db.dropTable(999999);
-} catch (err) {
-  if (err instanceof WhiskError) console.error("WhiskDB error:", err.code, err.message);
-}
+(void)db.Unsubscribe(sub->table_id);
+db.Close();
+```
 
-await sub.unsubscribe();
-db.close();
+For container readiness and orchestration checks without speaking WBIN, send an HTTP `GET /health` request to the same listening port:
+
+```http
+GET /health HTTP/1.1
+Host: 127.0.0.1:8080
+
+HTTP/1.1 200 OK
+Content-Type: application/json
+Connection: close
+Content-Length: 108
+
+{"status":"ok","version":"0.2.0","durability":"relaxed","tables":1,"modules":0,"active_subscriptions":0,"current_lsn":1}
 ```

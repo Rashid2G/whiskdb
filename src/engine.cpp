@@ -1098,6 +1098,9 @@ HandledResult Engine::HandleRequest(SessionId session_id, const Request& req, co
         }
 
         case Opcode::DropIndex: {
+            if (!IsSessionAdmin(session_id)) {
+                return fail(Error(ErrorCode::AccessDenied, "Admin authentication required"));
+            }
             TableId tid = 0;
             IndexId iid = 0;
             if (!r.ReadU32(tid) || !r.ReadU32(iid)) {
@@ -1114,6 +1117,9 @@ HandledResult Engine::HandleRequest(SessionId session_id, const Request& req, co
         }
 
         case Opcode::AlterTable: {
+            if (!IsSessionAdmin(session_id)) {
+                return fail(Error(ErrorCode::AccessDenied, "Admin authentication required"));
+            }
             TableId tid = 0;
             uint8_t op = 0;
             if (!r.ReadU32(tid) || !r.ReadU8(op)) {
@@ -1243,7 +1249,9 @@ HandledResult Engine::HandleRequest(SessionId session_id, const Request& req, co
             }
             store_.BeginTx();
             auto res = SqlFrontend::Execute(
-                store_, sql, SqlExecuteOptions{.allow_drop_table = IsSessionAdmin(session_id)});
+                store_, sql,
+                SqlExecuteOptions{.allow_drop_table = IsSessionAdmin(session_id),
+                                  .allow_admin_ddl = IsSessionAdmin(session_id)});
             if (!res) {
                 store_.RollbackTx();
                 return fail(res.error());
@@ -1414,6 +1422,9 @@ HandledResult Engine::HandleRequest(SessionId session_id, const Request& req, co
         }
 
         case Opcode::TableClear: {
+            if (!IsSessionAdmin(session_id)) {
+                return fail(Error(ErrorCode::AccessDenied, "Admin authentication required"));
+            }
             TableId tid = 0;
             if (!r.ReadU32(tid)) return fail(Error(ErrorCode::ProtocolError, "Missing table_id"));
             store_.BeginTx();

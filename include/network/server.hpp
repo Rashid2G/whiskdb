@@ -28,10 +28,10 @@ class ClientSession;
 /**
  * @brief Lean WhiskDB v2 Server (1 Asio I/O loop + 1 single-writer Engine Actor + off-actor WASM compile pool).
  *
- * Single-port dual transport:
+ * Single-port multi-protocol transport:
  *  - Raw Binary TCP for C++/CLI/native clients (`[u32 BE len][body]`)
- *  - Binary WebSocket (`ws://`) for Whisk Studio & browser demos (auto-detected via "GET " prefix,
- *    RFC 6455 handshake + fragmentation, carrying identical `body` bytes inside binary WS frames).
+ *  - Binary WebSocket (`ws://`) and plain HTTP GET /health (auto-detected via "GET " prefix,
+ *    RFC 6455 handshake + fragmentation carrying identical `body` bytes, or JSON health response).
  *
  * Non-blocking `Strict` durability:
  *  - Engine Actor never stalls on fdatasync; responses and subscriber pushes with `wait_lsn > durable_lsn`
@@ -53,7 +53,7 @@ public:
 
 private:
     struct ActorTask {
-        enum class Kind : uint8_t { Request, InstallModule, SessionOpened, SessionClosed, ModuleTick };
+        enum class Kind : uint8_t { Request, InstallModule, SessionOpened, SessionClosed, ModuleTick, HttpHealth };
         Kind kind{Kind::Request};
         SessionId session_id{0};
         std::weak_ptr<ClientSession> session;

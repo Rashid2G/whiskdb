@@ -577,6 +577,125 @@ inline void LogError(const char* msg) noexcept {
     whisk_log(4, PtrToI32(msg), static_cast<int32_t>(StrLen(msg)));
 }
 
+inline void LogTrace(Str msg) noexcept {
+    if (msg.data && msg.len > 0) whisk_log(0, PtrToI32(msg.data), static_cast<int32_t>(msg.len));
+}
+
+inline void LogDebug(Str msg) noexcept {
+    if (msg.data && msg.len > 0) whisk_log(1, PtrToI32(msg.data), static_cast<int32_t>(msg.len));
+}
+
+inline void LogInfo(Str msg) noexcept {
+    if (msg.data && msg.len > 0) whisk_log(2, PtrToI32(msg.data), static_cast<int32_t>(msg.len));
+}
+
+inline void LogWarn(Str msg) noexcept {
+    if (msg.data && msg.len > 0) whisk_log(3, PtrToI32(msg.data), static_cast<int32_t>(msg.len));
+}
+
+inline void LogError(Str msg) noexcept {
+    if (msg.data && msg.len > 0) whisk_log(4, PtrToI32(msg.data), static_cast<int32_t>(msg.len));
+}
+
+/// Freestanding stack-allocated string formatter for guest logs and errors.
+template <size_t N = 256>
+class FmtBuf {
+    static_assert(N >= 2, "FmtBuf requires capacity >= 2");
+
+public:
+    constexpr FmtBuf() noexcept { buf_[0] = '\0'; }
+
+    void clear() noexcept {
+        pos_ = 0;
+        buf_[0] = '\0';
+    }
+
+    size_t size() const noexcept { return pos_; }
+    const char* c_str() const noexcept { return buf_; }
+    Str view() const noexcept { return Str(buf_, static_cast<uint32_t>(pos_)); }
+
+    FmtBuf& ch(char c) noexcept {
+        if (pos_ + 1 < N) {
+            buf_[pos_++] = c;
+            buf_[pos_] = '\0';
+        }
+        return *this;
+    }
+
+    FmtBuf& str(Str s) noexcept {
+        if (!s.data || s.len == 0) return *this;
+        const size_t avail = (N - 1) - pos_;
+        const size_t n = static_cast<size_t>(s.len) < avail ? static_cast<size_t>(s.len) : avail;
+        if (n > 0) {
+            __builtin_memcpy(buf_ + pos_, s.data, n);
+            pos_ += n;
+            buf_[pos_] = '\0';
+        }
+        return *this;
+    }
+
+    FmtBuf& str(const char* s) noexcept {
+        return s ? str(Str(s)) : *this;
+    }
+
+    FmtBuf& u64(uint64_t v) noexcept {
+        char rev[24]{};
+        size_t n = 0;
+        if (v == 0) {
+            rev[n++] = '0';
+        } else {
+            while (v > 0 && n < sizeof(rev)) {
+                rev[n++] = static_cast<char>('0' + (v % 10ULL));
+                v /= 10ULL;
+            }
+        }
+        while (n > 0) ch(rev[--n]);
+        return *this;
+    }
+
+    FmtBuf& i64(int64_t v) noexcept {
+        if (v < 0) {
+            ch('-');
+            const uint64_t mag = uint64_t{0} - static_cast<uint64_t>(v);
+            return u64(mag);
+        }
+        return u64(static_cast<uint64_t>(v));
+    }
+
+    FmtBuf& f64(double v, int decimals = 2) noexcept {
+        if (__builtin_isnan(v)) return str("nan");
+        if (__builtin_isinf(v)) return str(v < 0.0 ? "-inf" : "inf");
+        if (v < 0.0) {
+            ch('-');
+            v = -v;
+        }
+        if (decimals < 0) decimals = 0;
+        if (decimals > 9) decimals = 9;
+        uint64_t scale = 1;
+        for (int i = 0; i < decimals; ++i) scale *= 10ULL;
+        if (v >= 1e15) {
+            return str("ovf");
+        }
+        const uint64_t scaled = static_cast<uint64_t>(v * static_cast<double>(scale) + 0.5);
+        u64(scaled / scale);
+        if (decimals > 0) {
+            ch('.');
+            uint64_t frac = scaled % scale;
+            char digits[10]{};
+            for (int i = decimals - 1; i >= 0; --i) {
+                digits[i] = static_cast<char>('0' + (frac % 10ULL));
+                frac /= 10ULL;
+            }
+            str(Str(digits, static_cast<uint32_t>(decimals)));
+        }
+        return *this;
+    }
+
+private:
+    char buf_[N]{};
+    size_t pos_{0};
+};
+
 inline int64_t NowMs() noexcept {
     return whisk_now_ms();
 }
@@ -1151,6 +1270,18 @@ public:
 
     int32_t update(const Row& row) noexcept {
         return update_by_id(pk_index_id(), row);
+    }
+
+    /// Updates existing row by primary key, or inserts if not present (returns 1 if updated, 0 if inserted, < 0 on error).
+    int32_t upsert(Row& row) noexcept {
+        const int32_t upd = update(row);
+        if (upd != 0) return upd;
+        return insert(row);
+    }
+
+    int32_t upsert(const Row& row) noexcept {
+        Row copy = row;
+        return upsert(copy);
     }
 
     int32_t update_by(const char* idx_name, const Row& row) noexcept {
@@ -1749,6 +1880,41 @@ inline int32_t EncodeFuncMeta(uint8_t* buf, size_t cap, const Specs&... specs) n
     const bool ok_all = (specs.WriteTo(w) && ...);
     return ok_all ? PtrToI32(buf) : 0;
 }
+
+// -----------------------------------------------------------------------------
+// Unit Test Invocation Helpers (`whisk::test::call`, `result`, `result_str`)
+// -----------------------------------------------------------------------------
+namespace test {
+
+template <typename Fn, typename... Args>
+inline int32_t call(Fn fn, const Args&... args) noexcept {
+    alignas(8) static uint8_t buf[16 * 1024];
+    Writer w(buf, sizeof(buf));
+    if constexpr (sizeof...(Args) > 0) {
+        if (!(w.Write(args) && ...)) {
+            return err("whisk::test::call argument buffer overflow");
+        }
+    }
+    g_whisk_result_len = 0;
+    return fn(PtrToI32(w.Data()), static_cast<int32_t>(w.Size()));
+}
+
+template <typename T>
+inline T result() noexcept {
+    static_assert(__is_trivially_copyable(T),
+                  "whisk::test::result<T>() requires a trivially copyable type (use result_str() for Str)");
+    T out{};
+    if (g_whisk_result_len >= sizeof(T)) {
+        __builtin_memcpy(&out, g_whisk_result_buf, sizeof(T));
+    }
+    return out;
+}
+
+inline Str result_str() noexcept {
+    return Str(reinterpret_cast<const char*>(g_whisk_result_buf), g_whisk_result_len);
+}
+
+} // namespace test
 
 } // namespace whisk
 

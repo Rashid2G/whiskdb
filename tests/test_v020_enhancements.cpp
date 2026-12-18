@@ -40,7 +40,7 @@ struct CmdOutput {
 
 CmdOutput RunCliWithEnv(const std::filesystem::path& bin,
                         const std::vector<std::string>& args,
-                        std::optional<std::pair<std::string, std::string>> env_var = std::nullopt) {
+                        const std::vector<std::pair<std::string, std::string>>& env_vars = {}) {
     int pipefd[2]{-1, -1};
     assert(::pipe(pipefd) == 0);
 
@@ -51,8 +51,8 @@ CmdOutput RunCliWithEnv(const std::filesystem::path& bin,
         ::dup2(pipefd[1], STDOUT_FILENO);
         ::dup2(pipefd[1], STDERR_FILENO);
         ::close(pipefd[1]);
-        if (env_var) {
-            ::setenv(env_var->first.c_str(), env_var->second.c_str(), 1);
+        for (const auto& kv : env_vars) {
+            ::setenv(kv.first.c_str(), kv.second.c_str(), 1);
         }
 
         std::vector<char*> argv;
@@ -141,11 +141,28 @@ WHISK_FUNC(ping_mod) { return whisk::ok(uint64_t{7}); }
             {"name", ColumnType::String, false, false, false},
         });
         assert(tbl.has_value());
+        auto idx_r = unauth.CreateIndex(tbl->id, "idx_name", 1, IndexKind::Hash);
+        assert(idx_r.has_value());
         assert(unauth.ExecuteSql("INSERT INTO items VALUES (1, 'ok');").has_value());
 
         // Admin/destructive operations fail with AccessDenied when unauthenticated
         auto drop_r = unauth.DropTable(tbl->id);
         assert(!drop_r.has_value() && drop_r.error().Code() == ErrorCode::AccessDenied);
+
+        auto clr_r = unauth.TableClear(tbl->id);
+        assert(!clr_r.has_value() && clr_r.error().Code() == ErrorCode::AccessDenied);
+
+        auto didx_r = unauth.DropIndex(tbl->id, *idx_r);
+        assert(!didx_r.has_value() && didx_r.error().Code() == ErrorCode::AccessDenied);
+
+        auto addcol_r = unauth.AlterTableAddColumn(tbl->id, {"age", ColumnType::I32, true, false, false});
+        assert(!addcol_r.has_value() && addcol_r.error().Code() == ErrorCode::AccessDenied);
+
+        auto dropcol_r = unauth.AlterTableDropColumn(tbl->id, 1);
+        assert(!dropcol_r.has_value() && dropcol_r.error().Code() == ErrorCode::AccessDenied);
+
+        auto rentbl_r = unauth.AlterTableRenameTable(tbl->id, "items2");
+        assert(!rentbl_r.has_value() && rentbl_r.error().Code() == ErrorCode::AccessDenied);
 
         auto snap_r = unauth.Snapshot();
         assert(!snap_r.has_value() && snap_r.error().Code() == ErrorCode::AccessDenied);
@@ -158,6 +175,15 @@ WHISK_FUNC(ping_mod) { return whisk::ok(uint64_t{7}); }
 
         auto sql_drop = unauth.ExecuteSql("DROP TABLE items;");
         assert(!sql_drop.has_value() && sql_drop.error().Code() == ErrorCode::AccessDenied);
+
+        auto sql_trunc = unauth.ExecuteSql("TRUNCATE TABLE items;");
+        assert(!sql_trunc.has_value() && sql_trunc.error().Code() == ErrorCode::AccessDenied);
+
+        auto sql_alter = unauth.ExecuteSql("ALTER TABLE items ADD COLUMN age I32;");
+        assert(!sql_alter.has_value() && sql_alter.error().Code() == ErrorCode::AccessDenied);
+
+        auto sql_didx = unauth.ExecuteSql("DROP INDEX idx_name ON items;");
+        assert(!sql_didx.has_value() && sql_didx.error().Code() == ErrorCode::AccessDenied);
 
         // Multi-statement SQL batch containing DROP TABLE must fail atomically before executing INSERT
         auto sql_batch = unauth.ExecuteSql("INSERT INTO items VALUES (2, 'blocked'); DROP TABLE items;");
@@ -173,6 +199,11 @@ WHISK_FUNC(ping_mod) { return whisk::ok(uint64_t{7}); }
 
         // Valid admin token succeeds
         assert(admin.Authenticate("top-secret").has_value());
+        assert(admin.AlterTableAddColumn(tbl->id, {"note", ColumnType::String, true, false, false}).has_value());
+        assert(admin.AlterTableDropColumn(tbl->id, 2).has_value());
+        assert(admin.DropIndex(tbl->id, *idx_r).has_value());
+        assert(admin.TableClear(tbl->id).has_value());
+        assert(admin.ExecuteSql("TRUNCATE TABLE items;").has_value());
         assert(admin.PublishModule("m", *wasm_res).has_value());
         assert(admin.Snapshot().has_value());
         assert(admin.DeleteModule("m").has_value());
@@ -584,7 +615,135 @@ WHISK_FUNC(get_count) {
     srv.Stop();
 }
 
-void TestCliLogsHelpAuthAndCodegen() {
+void TestHttpHealthEndpoint() {
+    auto eng_res = Engine::Open(EngineOptions{.durability = DurabilityMode::Ephemeral});
+    assert(eng_res.has_value());
+    Server srv("127.0.0.1", 0, **eng_res);
+    assert(srv.Start().has_value());
+    const uint16_t port = srv.Port();
+
+    auto send_http_get = [&](std::string_view path) -> std::string {
+        asio::io_context ioc;
+        asio::ip::tcp::socket sock(ioc);
+        sock.connect(asio::ip::tcp::endpoint(asio::ip::make_address("127.0.0.1"), port));
+        const std::string req =
+            std::string("GET ") + std::string(path) + " HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+        asio::write(sock, asio::buffer(req));
+
+        std::string out;
+        char buf[1024]{};
+        asio::error_code ec;
+        while (true) {
+            const size_t n = sock.read_some(asio::buffer(buf), ec);
+            if (n > 0) out.append(buf, n);
+            if (ec) break;
+        }
+        return out;
+    };
+
+    const std::string ok_resp = send_http_get("/health");
+    assert(ok_resp.find("HTTP/1.1 200 OK") != std::string::npos);
+    assert(ok_resp.find("application/json") != std::string::npos);
+    assert(ok_resp.find(R"("status":"ok")") != std::string::npos);
+    assert(ok_resp.find(R"("version":"0.2.0")") != std::string::npos);
+
+    const std::string root_resp = send_http_get("/");
+    assert(root_resp.find("HTTP/1.1 200 OK") != std::string::npos);
+    assert(root_resp.find(R"("status":"ok")") != std::string::npos);
+
+    const std::string missing_resp = send_http_get("/missing");
+    assert(missing_resp.find("HTTP/1.1 404 Not Found") != std::string::npos);
+    assert(missing_resp.find(R"("error":"not found")") != std::string::npos);
+
+    srv.Stop();
+}
+
+void TestGuestSdkErgonomics() {
+    const std::string kSrc = R"cpp(
+#include "whisk_guest.hpp"
+
+struct Item {
+    uint64_t id;
+    whisk::Str label;
+    int64_t score;
+};
+
+WHISK_TABLE(g_items, "sdk_items", Item,
+            WHISK_PK(Item, id),
+            WHISK_COL(Item, label),
+            WHISK_COL(Item, score));
+
+WHISK_INIT() {
+    if (g_items.ensure_exists() < 0) return whisk::err("create failed");
+    return whisk::ok();
+}
+
+WHISK_FUNC(put_item) {
+    whisk::Reader r(_args_ptr, _args_len);
+    uint64_t id = 0;
+    whisk::Str label;
+    int64_t score = 0;
+    if (!r.ReadAll(id, label, score)) return whisk::err("bad args");
+    Item item{id, label, score};
+    const int32_t rc = g_items.upsert(item);
+    if (rc < 0) return whisk::err("upsert failed");
+
+    whisk::FmtBuf<128> buf;
+    buf.str("upsert id=").u64(id).str(" score=").i64(score).str(" ratio=").f64(3.14159, 2);
+    whisk::LogInfo(buf.view());
+    return whisk::ok(rc);
+}
+
+WHISK_FUNC(greet) {
+    whisk::Reader r(_args_ptr, _args_len);
+    whisk::Str who;
+    if (!r.Read(who)) return whisk::err("bad name");
+    whisk::FmtBuf<64> buf;
+    buf.str("hi ").str(who);
+    return whisk::ok(buf.view());
+}
+
+WHISK_TEST(sdk_ergo) {
+    WHISK_ASSERT_EQ(whisk::test::call(put_item, uint64_t{7}, "alpha", int64_t{-42}), 0);
+    WHISK_ASSERT_EQ(whisk::test::result<int32_t>(), 0); // inserted
+
+    WHISK_ASSERT_EQ(whisk::test::call(put_item, uint64_t{7}, "beta", int64_t{99}), 0);
+    WHISK_ASSERT_EQ(whisk::test::result<int32_t>(), 1); // updated
+
+    auto found = g_items.find(uint64_t{7});
+    WHISK_ASSERT(found.has_value());
+    WHISK_ASSERT(found->label == "beta");
+    WHISK_ASSERT_EQ(found->score, int64_t{99});
+
+    WHISK_ASSERT_EQ(whisk::test::call(greet, "whisk"), 0);
+    WHISK_ASSERT(whisk::test::result_str() == "hi whisk");
+    return whisk::ok();
+}
+)cpp";
+
+    auto wasm = test_util::CompileWasmFromSource(kSrc, "sdk_ergo_mod");
+    assert(wasm.has_value());
+
+    auto eng_res = Engine::Open(EngineOptions{.durability = DurabilityMode::Ephemeral});
+    assert(eng_res.has_value());
+    Engine& eng = **eng_res;
+    assert(eng.PublishModule("sdk_ergo_mod", *wasm).has_value());
+    assert(eng.CallWhiskTest("sdk_ergo_mod", "test_sdk_ergo").has_value());
+
+    // Verify FmtBuf + LogInfo(Str) formatting in live CallWhisk
+    std::vector<uint8_t> call_args;
+    WbinWriter w(call_args);
+    w.WriteU64(11);
+    w.WriteString("live");
+    w.WriteI64(-15);
+    assert(eng.CallWhisk("sdk_ergo_mod", "put_item", call_args).has_value());
+
+    auto logs = eng.GetModuleLogs("sdk_ergo_mod", 5);
+    assert(logs.has_value() && !logs->empty());
+    assert(logs->back().message == "upsert id=11 score=-15 ratio=3.14");
+}
+
+void TestCliLogsHelpAuthAndDev() {
     auto bin_opt = FindSiblingBinary("whisk");
     if (!bin_opt.has_value()) {
         std::cout << "[SKIP] whisk binary not found next to test binary; skipping CLI tests.\n";
@@ -594,9 +753,9 @@ void TestCliLogsHelpAuthAndCodegen() {
 
     // 1. Per-subcommand --help checks (must differ from global usage banner)
     const std::vector<std::string> subcmds = {
-        "init", "build", "test", "deploy", "repl", "sql", "tables", "schema", "scan",
+        "init", "build", "test", "deploy", "dev", "repl", "sql", "tables", "schema", "scan",
         "subscribe", "publish", "modules", "list", "delete-module", "delete",
-        "call", "logs", "generate", "ping", "stats", "snapshot"
+        "call", "logs", "ping", "stats", "snapshot"
     };
     for (const auto& sc : subcmds) {
         auto hr = RunCliWithEnv(whisk_bin, {sc, "--help"});
@@ -689,36 +848,29 @@ WHISK_EXPORT_META(
         assert(r_snap.exit_code == 0);
     }
 
-    // WHISK_TOKEN env var + stats memory breakdown + logs + generate ts
+    // WHISK_HOST / WHISK_PORT / WHISK_TOKEN env vars + stats memory breakdown + logs
     {
-        const auto env = std::make_pair(std::string("WHISK_TOKEN"), std::string("cli-secret"));
+        const std::vector<std::pair<std::string, std::string>> env = {
+            {"WHISK_HOST", "127.0.0.1"},
+            {"WHISK_PORT", port_s},
+            {"WHISK_TOKEN", "cli-secret"},
+        };
 
-        auto r_stats = RunCliWithEnv(whisk_bin, {"--host", "127.0.0.1", "--port", port_s, "--json", "stats"}, env);
+        auto r_ping = RunCliWithEnv(whisk_bin, {"--json", "ping"}, env);
+        assert(r_ping.exit_code == 0);
+        assert(r_ping.stdout_str.find("pong") != std::string::npos);
+
+        auto r_stats = RunCliWithEnv(whisk_bin, {"--json", "stats"}, env);
         assert(r_stats.exit_code == 0);
         assert(r_stats.stdout_str.find("allocated_pages") != std::string::npos);
         assert(r_stats.stdout_str.find("page_bytes") != std::string::npos);
         assert(r_stats.stdout_str.find("wasm_memory_bytes") != std::string::npos);
         assert(r_stats.stdout_str.find("wasm_code_bytes") != std::string::npos);
 
-        auto r_logs = RunCliWithEnv(whisk_bin, {"--host", "127.0.0.1", "--port", port_s, "--json",
-                                                "logs", "widget_mod", "--limit", "5"});
+        auto r_logs = RunCliWithEnv(whisk_bin, {"--json", "logs", "widget_mod", "--limit", "5"}, env);
         assert(r_logs.exit_code == 0);
         assert(r_logs.stdout_str.find("widget module initialized") != std::string::npos);
         assert(r_logs.stdout_str.find("widget added") != std::string::npos);
-
-        const auto gen_path = tmp_dir / "generated.ts";
-        auto r_gen = RunCliWithEnv(whisk_bin, {"--host", "127.0.0.1", "--port", port_s,
-                                               "generate", "ts", "--out", gen_path.string(),
-                                               "--client-import", "./whiskdb_client.ts"});
-        assert(r_gen.exit_code == 0);
-        assert(std::filesystem::exists(gen_path));
-
-        std::ifstream ifs(gen_path);
-        std::string gen_code((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-        assert(gen_code.find("GeneratedWhiskClient") != std::string::npos);
-        assert(gen_code.find("WidgetsRow") != std::string::npos);
-        assert(gen_code.find("WidgetModModule") != std::string::npos);
-        assert(gen_code.find("async add_widget(name: string, qty: bigint | number): Promise<bigint>") != std::string::npos);
     }
 
     srv.Stop();
@@ -733,7 +885,9 @@ int main() {
     TestModuleLogsRingBuffer();
     TestStatsMemoryBreakdown();
     TestScheduledTickHook();
-    TestCliLogsHelpAuthAndCodegen();
+    TestHttpHealthEndpoint();
+    TestGuestSdkErgonomics();
+    TestCliLogsHelpAuthAndDev();
     std::cout << "All test_v020_enhancements tests passed!\n";
     return 0;
 }

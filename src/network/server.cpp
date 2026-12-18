@@ -4,13 +4,19 @@
 #include "network/ws_codec.hpp"
 #include "store/wbin.hpp"
 
+#include <cctype>
 #include <cstring>
+#include <format>
+
+#ifndef WHISKDB_VERSION
+#define WHISKDB_VERSION "0.2.0"
+#endif
 
 namespace database {
 
 class ClientSession : public std::enable_shared_from_this<ClientSession> {
 public:
-    enum class Transport : uint8_t { Detecting, RawTcp, WebSocket };
+    enum class Transport : uint8_t { Detecting, RawTcp, WebSocket, HttpClosing };
 
     ClientSession(SessionId id, asio::ip::tcp::socket socket, Server& server)
         : id_(id), socket_(std::move(socket)), server_(server) {
@@ -48,10 +54,17 @@ public:
         });
     }
 
+    void SendRawBytesAndClose(std::string bytes) {
+        auto self = shared_from_this();
+        asio::post(server_.io_context_, [self, bytes = std::move(bytes)]() mutable {
+            self->EnqueueOutboundOnIo(OutboundItem{OutboundKind::RawBytesAndClose, nullptr, std::move(bytes)});
+        });
+    }
+
 private:
     static constexpr size_t kMaxOutboundQueue = 4096;
 
-    enum class OutboundKind : uint8_t { ProtocolBody, RawBytes, WsPong };
+    enum class OutboundKind : uint8_t { ProtocolBody, RawBytes, RawBytesAndClose, WsPong };
     struct OutboundItem {
         OutboundKind kind{OutboundKind::ProtocolBody};
         SharedPayload body;
@@ -72,6 +85,10 @@ private:
 
     void SendRawBytesOnIo(std::string bytes) {
         EnqueueOutboundOnIo(OutboundItem{OutboundKind::RawBytes, nullptr, std::move(bytes)});
+    }
+
+    void SendRawBytesAndCloseOnIo(std::string bytes) {
+        EnqueueOutboundOnIo(OutboundItem{OutboundKind::RawBytesAndClose, nullptr, std::move(bytes)});
     }
 
     void SendWsPongOnIo(std::span<const uint8_t> payload) {
@@ -118,6 +135,10 @@ private:
     }
 
     bool ProcessBuffer() {
+        if (transport_ == Transport::HttpClosing) {
+            read_buf_.clear();
+            return true;
+        }
         if (transport_ == Transport::Detecting) {
             if (read_buf_.size() < 4) return true;
             if (std::memcmp(read_buf_.data(), "GET ", 4) == 0) {
@@ -127,7 +148,59 @@ private:
                 if (hdr_end == std::string_view::npos) {
                     return read_buf_.size() < 16384; // cap header size
                 }
-                auto hs = WsCodec::BuildHandshakeResponse(sv.substr(0, hdr_end + 4));
+                const std::string_view req_hdrs = sv.substr(0, hdr_end + 4);
+                auto has_ws_key = [&]() noexcept {
+                    constexpr std::string_view kNeedle = "sec-websocket-key:";
+                    if (req_hdrs.size() < kNeedle.size()) return false;
+                    for (size_t pos = 0; pos + kNeedle.size() <= req_hdrs.size(); ++pos) {
+                        bool match = true;
+                        for (size_t k = 0; k < kNeedle.size(); ++k) {
+                            if (static_cast<char>(std::tolower(static_cast<unsigned char>(req_hdrs[pos + k]))) !=
+                                kNeedle[k]) {
+                                match = false;
+                                break;
+                            }
+                        }
+                        if (match && (pos == 0 || req_hdrs[pos - 1] == '\n')) {
+                            return true;
+                        }
+                    }
+                    return false;
+                };
+
+                if (!has_ws_key()) {
+                    const std::string_view req_line = req_hdrs.substr(0, req_hdrs.find("\r\n"));
+                    std::string_view req_target;
+                    if (req_line.size() > 4) {
+                        const size_t sp2 = req_line.find(' ', 4);
+                        req_target = (sp2 != std::string_view::npos)
+                                         ? req_line.substr(4, sp2 - 4)
+                                         : req_line.substr(4);
+                        if (const size_t q = req_target.find('?'); q != std::string_view::npos) {
+                            req_target = req_target.substr(0, q);
+                        }
+                    }
+                    transport_ = Transport::HttpClosing;
+                    read_buf_.clear();
+                    if (req_target == "/health" || req_target == "/") {
+                        Server::ActorTask health_task;
+                        health_task.kind = Server::ActorTask::Kind::HttpHealth;
+                        health_task.session_id = id_;
+                        health_task.session = weak_from_this();
+                        server_.EnqueueActorTask(std::move(health_task));
+                    } else {
+                        SendRawBytesAndCloseOnIo(
+                            "HTTP/1.1 404 Not Found\r\n"
+                            "Content-Type: application/json\r\n"
+                            "Connection: close\r\n"
+                            "Content-Length: 21\r\n"
+                            "\r\n"
+                            R"({"error":"not found"})");
+                    }
+                    return true;
+                }
+
+                auto hs = WsCodec::BuildHandshakeResponse(req_hdrs);
                 if (!hs) {
                     LOG_WARN("Session {} invalid WebSocket handshake: {}", id_, hs.error().Message());
                     return false;
@@ -269,12 +342,16 @@ private:
         // Batch contiguous outbound items into one reusable write_scratch_ syscall!
         write_scratch_.clear();
         size_t batched = 0;
+        bool close_after_write = false;
         while (!outbound_.empty() && write_scratch_.size() < 65536 && batched < 64) {
             const auto& item = outbound_.front();
-            if (item.kind == OutboundKind::RawBytes) {
+            if (item.kind == OutboundKind::RawBytes || item.kind == OutboundKind::RawBytesAndClose) {
                 const size_t old = write_scratch_.size();
                 write_scratch_.resize(old + item.raw.size());
                 std::memcpy(write_scratch_.data() + old, item.raw.data(), item.raw.size());
+                if (item.kind == OutboundKind::RawBytesAndClose) {
+                    close_after_write = true;
+                }
             } else if (item.kind == OutboundKind::WsPong) {
                 WsCodec::EncodeServerFrame(
                     write_scratch_, 0x0A,
@@ -292,12 +369,13 @@ private:
             }
             outbound_.pop_front();
             ++batched;
+            if (close_after_write) break;
         }
 
         auto self = shared_from_this();
         asio::async_write(socket_, asio::buffer(write_scratch_),
-            [self](const asio::error_code& ec, size_t) {
-                if (ec) {
+            [self, close_after_write](const asio::error_code& ec, size_t) {
+                if (ec || close_after_write) {
                     self->CloseOnIo();
                     return;
                 }
@@ -586,6 +664,26 @@ void Server::ActorLoop() {
                     HandledResult res = engine_.HandleInstallPreparedModule(
                         task.session_id, task.req_id, std::move(*task.prepared_module), task.started_at);
                     DeliverOrHold(std::move(task.session), std::move(res));
+                }
+                continue;
+            }
+
+            if (task.kind == ActorTask::Kind::HttpHealth) {
+                if (auto s = task.session.lock()) {
+                    const EngineStats st = engine_.Stats();
+                    const std::string body = std::format(
+                        R"({{"status":"ok","version":"{}","durability":"{}","tables":{},"modules":{},"active_subscriptions":{},"current_lsn":{}}})",
+                        WHISKDB_VERSION, ToString(st.durability), st.table_count,
+                        st.module_count, st.active_subscriptions, st.current_lsn);
+                    const std::string resp = std::format(
+                        "HTTP/1.1 200 OK\r\n"
+                        "Content-Type: application/json\r\n"
+                        "Connection: close\r\n"
+                        "Content-Length: {}\r\n"
+                        "\r\n"
+                        "{}",
+                        body.size(), body);
+                    s->SendRawBytesAndClose(std::move(resp));
                 }
                 continue;
             }

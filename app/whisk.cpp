@@ -27,8 +27,8 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unistd.h>
-#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -50,13 +50,16 @@ void OnWatchSignal(int) {
 struct WatchSignalGuard {
     using Handler = void (*)(int);
     Handler prev_sigint{SIG_DFL};
+    Handler prev_sigterm{SIG_DFL};
 
     WatchSignalGuard() noexcept {
         g_watch_stop = 0;
         prev_sigint = std::signal(SIGINT, OnWatchSignal);
+        prev_sigterm = std::signal(SIGTERM, OnWatchSignal);
     }
     ~WatchSignalGuard() noexcept {
         std::signal(SIGINT, prev_sigint);
+        std::signal(SIGTERM, prev_sigterm);
     }
 };
 
@@ -1356,479 +1359,6 @@ bool PrintModuleLogs(WhiskClient& client,
     return true;
 }
 
-// -----------------------------------------------------------------------------
-// TypeScript Client Codegen (`whisk generate ts`)
-// -----------------------------------------------------------------------------
-bool IsTsReservedWord(std::string_view s) noexcept {
-    static constexpr std::string_view kReserved[] = {
-        "await", "break", "case", "catch", "class", "const", "continue", "debugger", "default",
-        "delete", "do", "else", "enum", "export", "extends", "false", "finally", "for",
-        "function", "if", "implements", "import", "in", "instanceof", "interface", "let",
-        "new", "null", "package", "private", "protected", "public", "return", "static",
-        "super", "switch", "this", "throw", "true", "try", "typeof", "var", "void",
-        "while", "with", "yield"
-    };
-    for (auto kw : kReserved) {
-        if (s == kw) return true;
-    }
-    return false;
-}
-
-std::string SanitizeTsMemberIdent(std::string_view raw, std::string_view fallback = "item") {
-    std::string out;
-    out.reserve(raw.size() + 2);
-    for (unsigned char c : raw) {
-        if (std::isalnum(c) || c == '_' || c == '$') {
-            out.push_back(static_cast<char>(c));
-        } else {
-            out.push_back('_');
-        }
-    }
-    if (out.empty()) out = std::string(fallback);
-    if (std::isdigit(static_cast<unsigned char>(out.front()))) out.insert(out.begin(), '_');
-    if (out == "constructor" || out == "__proto__") out += "_";
-    return out;
-}
-
-std::string SanitizeTsIdent(std::string_view raw, std::string_view fallback = "item") {
-    std::string out = SanitizeTsMemberIdent(raw, fallback);
-    if (IsTsReservedWord(out)) out += "_";
-    return out;
-}
-
-std::string ToPascalCase(std::string_view raw, std::string_view fallback = "Item") {
-    std::string out;
-    bool upper_next = true;
-    for (unsigned char c : raw) {
-        if (!std::isalnum(c)) {
-            upper_next = true;
-            continue;
-        }
-        out.push_back(upper_next ? static_cast<char>(std::toupper(c))
-                                 : static_cast<char>(c));
-        upper_next = false;
-    }
-    if (out.empty()) out = std::string(fallback);
-    if (std::isdigit(static_cast<unsigned char>(out.front()))) out.insert(out.begin(), 'T');
-    return out;
-}
-
-std::string ToUpperSnake(std::string_view raw) {
-    std::string out;
-    for (unsigned char c : raw) {
-        out.push_back(std::isalnum(c) ? static_cast<char>(std::toupper(c)) : '_');
-    }
-    if (out.empty()) out = "TABLE";
-    if (std::isdigit(static_cast<unsigned char>(out.front()))) out.insert(out.begin(), '_');
-    return out;
-}
-
-std::string DedupeIdent(std::string base, std::unordered_set<std::string>& used) {
-    std::string cand = base;
-    size_t n = 2;
-    while (!used.insert(cand).second) {
-        cand = base + "_" + std::to_string(n++);
-    }
-    return cand;
-}
-
-std::string TsValueType(ColumnType t, bool for_input) {
-    switch (t) {
-        case ColumnType::Bool:   return "boolean";
-        case ColumnType::I32:
-        case ColumnType::U32:
-        case ColumnType::F32:
-        case ColumnType::F64:    return "number";
-        case ColumnType::I64:
-        case ColumnType::U64:    return for_input ? "bigint | number" : "bigint";
-        case ColumnType::String: return "string";
-        case ColumnType::Bytes:  return "Uint8Array";
-    }
-    return "WhiskValue";
-}
-
-std::string TsColumnTypeExpr(ColumnType t) {
-    switch (t) {
-        case ColumnType::Bool:   return "ColumnType.Bool";
-        case ColumnType::I32:    return "ColumnType.I32";
-        case ColumnType::I64:    return "ColumnType.I64";
-        case ColumnType::U32:    return "ColumnType.U32";
-        case ColumnType::U64:    return "ColumnType.U64";
-        case ColumnType::F32:    return "ColumnType.F32";
-        case ColumnType::F64:    return "ColumnType.F64";
-        case ColumnType::String: return "ColumnType.String";
-        case ColumnType::Bytes:  return "ColumnType.Bytes";
-    }
-    return "ColumnType.U64";
-}
-
-std::string TsIndexKindExpr(IndexKind k) {
-    switch (k) {
-        case IndexKind::UniqueDirect: return "IndexKind.UniqueDirect";
-        case IndexKind::UniqueHash:   return "IndexKind.UniqueHash";
-        case IndexKind::Hash:         return "IndexKind.Hash";
-        case IndexKind::UniqueBTree:  return "IndexKind.UniqueBTree";
-        case IndexKind::BTree:        return "IndexKind.BTree";
-    }
-    return "IndexKind.BTree";
-}
-
-std::string TsWriterMethod(ColumnType t) {
-    switch (t) {
-        case ColumnType::Bool:   return "writeBool";
-        case ColumnType::I32:    return "writeI32";
-        case ColumnType::I64:    return "writeI64";
-        case ColumnType::U32:    return "writeU32";
-        case ColumnType::U64:    return "writeU64";
-        case ColumnType::F32:    return "writeF32";
-        case ColumnType::F64:    return "writeF64";
-        case ColumnType::String: return "writeString";
-        case ColumnType::Bytes:  return "writeBytes";
-    }
-    return "writeU64";
-}
-
-std::string TsDecodeReturnExpr(ColumnType t, std::string_view buf_var) {
-    switch (t) {
-        case ColumnType::Bool:   return std::format("new WbinReader({}).readBool()", buf_var);
-        case ColumnType::I32:    return std::format("new WbinReader({}).readI32()", buf_var);
-        case ColumnType::I64:    return std::format("new WbinReader({}).readI64()", buf_var);
-        case ColumnType::U32:    return std::format("new WbinReader({}).readU32()", buf_var);
-        case ColumnType::U64:    return std::format("new WbinReader({}).readU64()", buf_var);
-        case ColumnType::F32:    return std::format("new WbinReader({}).readF32()", buf_var);
-        case ColumnType::F64:    return std::format("new WbinReader({}).readF64()", buf_var);
-        case ColumnType::String: return std::format("new TextDecoder().decode({})", buf_var);
-        case ColumnType::Bytes:  return std::string(buf_var);
-    }
-    return std::string(buf_var);
-}
-
-struct ModuleCodegenEntry {
-    ModuleInfo info;
-    std::vector<FuncMeta> metas;
-};
-
-std::string GenerateTsBindings(std::string_view client_import,
-                               const std::vector<TableSchema>& schemas,
-                               const std::vector<ModuleCodegenEntry>& modules) {
-    std::string out;
-    out += "// Code generated by `whisk generate ts` — DO NOT EDIT.\n";
-    out += "import {\n";
-    out += "  WhiskClient,\n";
-    out += "  ColumnType,\n";
-    out += "  IndexKind,\n";
-    out += "  PushEventType,\n";
-    out += "  WbinWriter,\n";
-    out += "  WbinReader,\n";
-    out += "  encodeRow,\n";
-    out += "  encodeRows,\n";
-    out += "  decodeRow,\n";
-    out += "  decodeRows,\n";
-    out += "  encodeKey,\n";
-    out += "} from " + JsonQuote(client_import) + ";\n";
-    out += "import type {\n";
-    out += "  TableSchema,\n";
-    out += "  TablePushEvent,\n";
-    out += "  SubscriptionHandle,\n";
-    out += "  WhiskValue,\n";
-    out += "} from " + JsonQuote(client_import) + ";\n\n";
-
-    out += "export type TypedTablePushEvent<TRow> =\n";
-    out += "  | { eventType: typeof PushEventType.TableSnapshot; lsn: bigint; tableId: number; rows: TRow[] }\n";
-    out += "  | { eventType: typeof PushEventType.TableDelta; lsn: bigint; tableId: number; truncated: boolean; inserted: TRow[]; deleted: TRow[] };\n\n";
-
-    out += "export class TypedTableClient<TRow extends Record<string, WhiskValue>, TInsert extends Record<string, WhiskValue>> {\n";
-    out += "  private readonly client: WhiskClient;\n";
-    out += "  public readonly schema: TableSchema;\n\n";
-    out += "  constructor(client: WhiskClient, schema: TableSchema) {\n";
-    out += "    this.client = client;\n";
-    out += "    this.schema = schema;\n";
-    out += "  }\n\n";
-    out += "  async scan(): Promise<TRow[]> {\n";
-    out += "    const res = await this.client.tableScan(this.schema.id);\n";
-    out += "    return decodeRows(this.schema, res.rowCount, res.packedWbin) as TRow[];\n";
-    out += "  }\n\n";
-    out += "  async get(pk: bigint | number): Promise<TRow | null> {\n";
-    out += "    const raw = await this.client.rowGet(this.schema.id, pk);\n";
-    out += "    return raw ? (decodeRow(this.schema, raw) as TRow) : null;\n";
-    out += "  }\n\n";
-    out += "  async insert(row: TInsert): Promise<TRow> {\n";
-    out += "    const inserted = await this.client.rowInsert(this.schema.id, encodeRow(this.schema, row));\n";
-    out += "    return decodeRow(this.schema, inserted) as TRow;\n";
-    out += "  }\n\n";
-    out += "  async insertBatch(rows: ReadonlyArray<TInsert>): Promise<number> {\n";
-    out += "    return this.client.rowsInsertBatch(this.schema.id, encodeRows(this.schema, rows));\n";
-    out += "  }\n\n";
-    out += "  async update(indexId: number, row: TRow): Promise<boolean> {\n";
-    out += "    return this.client.rowUpdate(this.schema.id, indexId, encodeRow(this.schema, row));\n";
-    out += "  }\n\n";
-    out += "  async deleteByKey(indexId: number, colType: ColumnType, key: WhiskValue): Promise<number> {\n";
-    out += "    return this.client.rowDelete(this.schema.id, indexId, encodeKey(colType, key));\n";
-    out += "  }\n\n";
-    out += "  async clear(): Promise<void> {\n";
-    out += "    await this.client.tableClear(this.schema.id);\n";
-    out += "  }\n\n";
-    out += "  async subscribe(\n";
-    out += "    onEvent: (ev: TypedTablePushEvent<TRow>) => void,\n";
-    out += "    sendInitialSnapshot = true,\n";
-    out += "  ): Promise<SubscriptionHandle> {\n";
-    out += "    return this.client.subscribe(\n";
-    out += "      this.schema.id,\n";
-    out += "      (ev: TablePushEvent) => {\n";
-    out += "        if (ev.eventType === PushEventType.TableSnapshot) {\n";
-    out += "          onEvent({\n";
-    out += "            eventType: PushEventType.TableSnapshot,\n";
-    out += "            lsn: ev.lsn,\n";
-    out += "            tableId: ev.tableId,\n";
-    out += "            rows: decodeRows(this.schema, ev.rowCount, ev.rows) as TRow[],\n";
-    out += "          });\n";
-    out += "        } else {\n";
-    out += "          onEvent({\n";
-    out += "            eventType: PushEventType.TableDelta,\n";
-    out += "            lsn: ev.lsn,\n";
-    out += "            tableId: ev.tableId,\n";
-    out += "            truncated: ev.truncated,\n";
-    out += "            inserted: decodeRows(this.schema, ev.insertedCount, ev.insertedRows) as TRow[],\n";
-    out += "            deleted: decodeRows(this.schema, ev.deletedCount, ev.deletedRows) as TRow[],\n";
-    out += "          });\n";
-    out += "        }\n";
-    out += "      },\n";
-    out += "      sendInitialSnapshot,\n";
-    out += "    );\n";
-    out += "  }\n";
-    out += "}\n\n";
-
-    std::unordered_set<std::string> used_types;
-    std::unordered_set<std::string> used_schema_consts;
-    std::unordered_set<std::string> used_table_props;
-
-    struct TableEmitInfo {
-        std::string prop_name;
-        std::string row_type;
-        std::string insert_type;
-        std::string schema_const;
-    };
-    std::vector<TableEmitInfo> table_infos;
-    table_infos.reserve(schemas.size());
-
-    for (const auto& s : schemas) {
-        const std::string pascal = ToPascalCase(s.name, "Table");
-        const std::string row_type = DedupeIdent(pascal + "Row", used_types);
-        const std::string insert_type = DedupeIdent(pascal + "Insert", used_types);
-        const std::string schema_const = DedupeIdent(ToUpperSnake(s.name) + "_SCHEMA", used_schema_consts);
-        const std::string prop_name = DedupeIdent(SanitizeTsMemberIdent(s.name, "table"), used_table_props);
-
-        out += "export interface " + row_type + " {\n";
-        for (const auto& c : s.columns) {
-            const std::string nullable_suffix = c.nullable ? " | null" : "";
-            out += "  " + JsonQuote(c.name) + ": " + TsValueType(c.type, false) + nullable_suffix + ";\n";
-        }
-        out += "}\n\n";
-
-        out += "export interface " + insert_type + " {\n";
-        for (const auto& c : s.columns) {
-            const bool opt = c.auto_inc || c.nullable;
-            const std::string qmark = opt ? "?" : "";
-            const std::string nullable_suffix = c.nullable ? " | null" : "";
-            out += "  " + JsonQuote(c.name) + qmark + ": " + TsValueType(c.type, true) + nullable_suffix + ";\n";
-        }
-        out += "}\n\n";
-
-        out += "export const " + schema_const + ": TableSchema = {\n";
-        out += std::format("  id: {},\n", s.id);
-        out += "  name: " + JsonQuote(s.name) + ",\n";
-        out += "  columns: [\n";
-        for (const auto& c : s.columns) {
-            out += "    { name: " + JsonQuote(c.name) + ", type: " + TsColumnTypeExpr(c.type);
-            if (c.nullable) out += ", nullable: true";
-            if (c.primary_key) out += ", primaryKey: true";
-            if (c.auto_inc) out += ", autoInc: true";
-            out += " },\n";
-        }
-        out += "  ],\n";
-        out += "  indexes: [\n";
-        for (const auto& idx : s.indexes) {
-            out += std::format("    {{ id: {}, name: {}, colId: {}, kind: {} }},\n",
-                               idx.id, JsonQuote(idx.name), idx.col_id, TsIndexKindExpr(idx.kind));
-        }
-        out += "  ],\n";
-        out += "};\n\n";
-
-        table_infos.push_back(TableEmitInfo{prop_name, row_type, insert_type, schema_const});
-    }
-
-    std::unordered_set<std::string> used_mod_props;
-    struct ModEmitInfo {
-        std::string prop_name;
-        std::string class_name;
-    };
-    std::vector<ModEmitInfo> mod_infos;
-    mod_infos.reserve(modules.size());
-
-    for (const auto& mod : modules) {
-        const std::string pascal = ToPascalCase(mod.info.name, "Module");
-        const std::string class_name = DedupeIdent(pascal + "Module", used_types);
-        const std::string prop_name = DedupeIdent(SanitizeTsMemberIdent(mod.info.name, "mod"), used_mod_props);
-
-        out += "export class " + class_name + " {\n";
-        out += "  private readonly client: WhiskClient;\n";
-        out += "  constructor(client: WhiskClient) {\n";
-        out += "    this.client = client;\n";
-        out += "  }\n\n";
-
-        std::unordered_set<std::string> emitted_methods;
-        for (const auto& fm : mod.metas) {
-            const std::string method_name = DedupeIdent(SanitizeTsMemberIdent(fm.name, "fn"), emitted_methods);
-            std::string params;
-            std::unordered_set<std::string> used_arg_names;
-            std::vector<std::string> arg_idents;
-            arg_idents.reserve(fm.args.size());
-            for (size_t ai = 0; ai < fm.args.size(); ++ai) {
-                if (ai > 0) params += ", ";
-                std::string aname = DedupeIdent(SanitizeTsIdent(fm.args[ai].name, "arg"), used_arg_names);
-                params += aname + ": " + TsValueType(fm.args[ai].type, true);
-                arg_idents.push_back(std::move(aname));
-            }
-            const std::string ret_ts = fm.return_type ? TsValueType(*fm.return_type, false) : "Uint8Array";
-            out += "  async " + method_name + "(" + params + "): Promise<" + ret_ts + "> {\n";
-            if (fm.args.empty()) {
-                out += "    const out = await this.client.callWhisk(" +
-                       JsonQuote(mod.info.name) + ", " + JsonQuote(fm.name) + ");\n";
-            } else {
-                out += "    const w = new WbinWriter();\n";
-                for (size_t ai = 0; ai < fm.args.size(); ++ai) {
-                    out += "    w." + TsWriterMethod(fm.args[ai].type) + "(" + arg_idents[ai] + ");\n";
-                }
-                out += "    const out = await this.client.callWhisk(" +
-                       JsonQuote(mod.info.name) + ", " + JsonQuote(fm.name) + ", w.finish());\n";
-            }
-            if (fm.return_type) {
-                out += "    return " + TsDecodeReturnExpr(*fm.return_type, "out") + ";\n";
-            } else {
-                out += "    return out;\n";
-            }
-            out += "  }\n\n";
-        }
-
-        for (const auto& fn_name : mod.info.exported_funcs) {
-            const bool has_meta = std::any_of(mod.metas.begin(), mod.metas.end(),
-                                              [&](const FuncMeta& fm) { return fm.name == fn_name; });
-            if (has_meta) continue;
-            const std::string method_name = DedupeIdent(SanitizeTsMemberIdent(fn_name, "fn"), emitted_methods);
-            out += "  async " + method_name + "(args: Uint8Array = new Uint8Array(0)): Promise<Uint8Array> {\n";
-            out += "    return this.client.callWhisk(" +
-                   JsonQuote(mod.info.name) + ", " + JsonQuote(fn_name) + ", args);\n";
-            out += "  }\n\n";
-        }
-
-        out += "}\n\n";
-        mod_infos.push_back(ModEmitInfo{prop_name, class_name});
-    }
-
-    out += "export class GeneratedWhiskClient {\n";
-    out += "  public readonly client: WhiskClient;\n";
-    out += "  public readonly tables: {\n";
-    for (const auto& ti : table_infos) {
-        out += "    " + ti.prop_name + ": TypedTableClient<" + ti.row_type + ", " + ti.insert_type + ">;\n";
-    }
-    out += "  };\n";
-    out += "  public readonly modules: {\n";
-    for (const auto& mi : mod_infos) {
-        out += "    " + mi.prop_name + ": " + mi.class_name + ";\n";
-    }
-    out += "  };\n\n";
-    out += "  constructor(client: WhiskClient) {\n";
-    out += "    this.client = client;\n";
-    out += "    this.tables = {\n";
-    for (const auto& ti : table_infos) {
-        out += "      " + ti.prop_name + ": new TypedTableClient<" + ti.row_type + ", " + ti.insert_type +
-               ">(client, " + ti.schema_const + "),\n";
-    }
-    out += "    };\n";
-    out += "    this.modules = {\n";
-    for (const auto& mi : mod_infos) {
-        out += "      " + mi.prop_name + ": new " + mi.class_name + "(client),\n";
-    }
-    out += "    };\n";
-    out += "  }\n\n";
-    out += "  static async connect(url: string, options?: { token?: string }): Promise<GeneratedWhiskClient> {\n";
-    out += "    const client = new WhiskClient();\n";
-    out += "    await client.connect(url, options);\n";
-    out += "    return new GeneratedWhiskClient(client);\n";
-    out += "  }\n\n";
-    out += "  close(): void {\n";
-    out += "    this.client.close();\n";
-    out += "  }\n";
-    out += "}\n";
-    return out;
-}
-
-bool RunGenerateTs(WhiskClient& client,
-                   const std::optional<std::filesystem::path>& out_path,
-                   std::string_view client_import,
-                   const std::optional<std::string_view>& module_filter,
-                   bool json_mode) {
-    auto schemas = client.ListSchema();
-    if (!schemas) {
-        std::println(stderr, "error: {}", schemas.error().Message());
-        return false;
-    }
-    auto mods = client.ListModules();
-    if (!mods) {
-        std::println(stderr, "error: {}", mods.error().Message());
-        return false;
-    }
-
-    std::vector<ModuleCodegenEntry> entries;
-    for (const auto& m : *mods) {
-        if (module_filter && m.name != *module_filter) continue;
-        ModuleCodegenEntry entry;
-        entry.info = m;
-        if (auto meta_res = client.GetModuleMeta(m.name)) {
-            entry.metas = std::move(*meta_res);
-        }
-        entries.push_back(std::move(entry));
-    }
-    if (module_filter && entries.empty()) {
-        std::println(stderr, "error: module '{}' not found", *module_filter);
-        return false;
-    }
-
-    std::string code = GenerateTsBindings(client_import, *schemas, entries);
-    if (out_path) {
-        std::error_code ec;
-        if (out_path->has_parent_path() && !out_path->parent_path().empty()) {
-            std::filesystem::create_directories(out_path->parent_path(), ec);
-        }
-        std::ofstream ofs(*out_path, std::ios::binary | std::ios::trunc);
-        if (!ofs) {
-            std::println(stderr, "error: failed to open '{}' for writing", out_path->string());
-            return false;
-        }
-        ofs.write(code.data(), static_cast<std::streamsize>(code.size()));
-        if (!ofs.good()) {
-            std::println(stderr, "error: failed writing '{}'", out_path->string());
-            return false;
-        }
-        if (json_mode) {
-            std::println(R"({{"ok":true,"out":{},"tables":{},"modules":{}}})",
-                         JsonQuote(out_path->string()), schemas->size(), entries.size());
-        } else {
-            std::println("Generated TypeScript bindings -> {} ({} table(s), {} module(s))",
-                         out_path->string(), schemas->size(), entries.size());
-        }
-        return true;
-    }
-
-    if (json_mode) {
-        std::println(R"({{"ok":true,"tables":{},"modules":{},"code":{}}})",
-                     schemas->size(), entries.size(), JsonQuote(code));
-    } else {
-        std::print("{}", code);
-    }
-    return true;
-}
-
 bool PrintModules(WhiskClient& client, bool json_mode) {
     auto r = client.ListModules();
     if (!r) {
@@ -2533,20 +2063,21 @@ void PrintUsage(std::FILE* out = stdout) {
     std::println(out, "usage: whisk [global options] [command] [args...]");
     std::println(out, "");
     std::println(out, "Global options:");
-    std::println(out, "  --host <ip>          Server hostname or IP (default: 127.0.0.1)");
-    std::println(out, "  --port <n>           Server TCP port (default: 8080)");
+    std::println(out, "  --host <ip>          Server hostname or IP (default: 127.0.0.1 or WHISK_HOST)");
+    std::println(out, "  --port <n>           Server TCP port (default: 8080 or WHISK_PORT)");
     std::println(out, "  --token <tok>        Admin auth token (or WHISK_TOKEN env var)");
     std::println(out, "  --json               Format output as JSON");
     std::println(out, "  -v, --version        Show version information");
     std::println(out, "  -h, --help           Show this help message");
     std::println(out, "");
     std::println(out, "Local module development (no server required):");
-    std::println(out, "  init <dir> [--template counter|drones|physics] [--force]");
+    std::println(out, "  init <dir> [--template counter|drones|physics|chat] [--force]");
     std::println(out, "  build [dir_or_cpp] [--debug] [--sdk-include <dir>]");
     std::println(out, "  test [dir] [--sdk-include <dir>]");
     std::println(out, "");
     std::println(out, "Build & deploy:");
     std::println(out, "  deploy [dir] [--name <override>] [--debug] [--sdk-include <dir>]");
+    std::println(out, "  dev [dir_or_cpp] [--name <override>] [--interval <ms>] [--debug] [--no-logs] [--sdk-include <dir>]");
     std::println(out, "");
     std::println(out, "SQL & data:");
     std::println(out, "  repl                 Interactive SQL & admin REPL (default on TTY)");
@@ -2557,12 +2088,11 @@ void PrintUsage(std::FILE* out = stdout) {
     std::println(out, "  scan <table> [--limit N]");
     std::println(out, "  subscribe <table> [--no-snapshot]");
     std::println(out, "");
-    std::println(out, "WASM modules & codegen:");
+    std::println(out, "WASM modules:");
     std::println(out, "  publish <name> <file.wasm>");
     std::println(out, "  modules | list");
     std::println(out, "  call <mod> <fn> [args_json | --hex <hex> | --bin <file>]");
     std::println(out, "  logs <module> [--limit N]");
-    std::println(out, "  generate ts [--out <file>] [--client-import <path>] [--module <name>]");
     std::println(out, "  delete-module | delete <name>");
     std::println(out, "");
     std::println(out, "Server admin:");
@@ -2573,7 +2103,7 @@ void PrintUsage(std::FILE* out = stdout) {
 
 void PrintSubcommandHelp(std::string_view cmd, std::FILE* out = stdout) {
     if (cmd == "init") {
-        std::println(out, "usage: whisk init <dir> [--template counter|drones|physics] [--force] [--json]");
+        std::println(out, "usage: whisk init <dir> [--template counter|drones|physics|chat] [--force] [--json]");
         std::println(out, "  Scaffold a new WhiskDB C++23 module project (whisk.toml, src/module.cpp, .gitignore).");
     } else if (cmd == "build") {
         std::println(out, "usage: whisk build [dir_or_cpp] [--debug] [--sdk-include <dir>] [--json]");
@@ -2584,6 +2114,9 @@ void PrintSubcommandHelp(std::string_view cmd, std::FILE* out = stdout) {
     } else if (cmd == "deploy") {
         std::println(out, "usage: whisk deploy [dir] [--name <override>] [--debug] [--sdk-include <dir>] [--json]");
         std::println(out, "  Build a local Whisk module project and publish it to the running whiskdb server.");
+    } else if (cmd == "dev") {
+        std::println(out, "usage: whisk dev [dir_or_cpp] [--name <override>] [--interval <ms>] [--debug] [--no-logs] [--sdk-include <dir>] [--json]");
+        std::println(out, "  Watch module source files, rebuild & hot-reload on save, and stream module logs.");
     } else if (cmd == "repl") {
         std::println(out, "usage: whisk repl [--json]");
         std::println(out, "  Start the interactive SQL and admin REPL connected to whiskdb.");
@@ -2618,9 +2151,6 @@ void PrintSubcommandHelp(std::string_view cmd, std::FILE* out = stdout) {
     } else if (cmd == "logs") {
         std::println(out, "usage: whisk logs <module> [--limit N] [--json]");
         std::println(out, "  Fetch recent in-memory log entries (last 1,000) emitted by a WASM module.");
-    } else if (cmd == "generate") {
-        std::println(out, "usage: whisk generate ts [--out <file>] [--client-import <path>] [--module <name>] [--json]");
-        std::println(out, "  Generate strongly typed TypeScript bindings from live server schemas and module metadata.");
     } else if (cmd == "ping") {
         std::println(out, "usage: whisk ping [--json]");
         std::println(out, "  Ping the whiskdb server and report execution latency in microseconds.");
@@ -2652,13 +2182,218 @@ bool ConnectAndAuth(WhiskClient& client,
     return true;
 }
 
+struct WatchFileStamp {
+    std::filesystem::path path;
+    std::filesystem::file_time_type mtime{};
+    uintmax_t size{0};
+
+    bool operator==(const WatchFileStamp& o) const = default;
+};
+
+std::vector<WatchFileStamp> CollectWatchFiles(const std::filesystem::path& target) {
+    std::vector<WatchFileStamp> out;
+    std::error_code ec;
+    auto push_if_file = [&](const std::filesystem::path& p) {
+        std::error_code sec;
+        if (!std::filesystem::is_regular_file(p, sec)) return;
+        const auto mt = std::filesystem::last_write_time(p, sec);
+        const auto sz = std::filesystem::file_size(p, sec);
+        out.push_back(WatchFileStamp{p.lexically_normal(), mt, sz});
+    };
+
+    if (std::filesystem::is_regular_file(target, ec) && target.filename() != "whisk.toml") {
+        push_if_file(target);
+        return out;
+    }
+
+    const std::filesystem::path proj_dir =
+        (target.filename() == "whisk.toml")
+            ? (target.has_parent_path() ? target.parent_path() : std::filesystem::path("."))
+            : target;
+    push_if_file(proj_dir / "whisk.toml");
+
+    const auto scan_dir = [&](const std::filesystem::path& dir, bool recursive) {
+        std::error_code dec;
+        if (!std::filesystem::is_directory(dir, dec)) return;
+        auto handle_entry = [&](const std::filesystem::directory_entry& e) {
+            if (!e.is_regular_file(dec)) return;
+            const std::string ext = e.path().extension().string();
+            if (ext == ".cpp" || ext == ".cc" || ext == ".cxx" || ext == ".hpp" || ext == ".h") {
+                push_if_file(e.path());
+            }
+        };
+        if (recursive) {
+            for (const auto& e : std::filesystem::recursive_directory_iterator(dir, dec)) {
+                handle_entry(e);
+            }
+        } else {
+            for (const auto& e : std::filesystem::directory_iterator(dir, dec)) {
+                handle_entry(e);
+            }
+        }
+    };
+
+    scan_dir(proj_dir / "src", true);
+    scan_dir(proj_dir, false);
+    std::sort(out.begin(), out.end(), [](const WatchFileStamp& a, const WatchFileStamp& b) {
+        return a.path < b.path;
+    });
+    return out;
+}
+
+size_t NewLogStartIndex(const std::vector<ModuleLogEntry>& prev,
+                        const std::vector<ModuleLogEntry>& cur) {
+    const size_t max_k = std::min(prev.size(), cur.size());
+    for (size_t k = max_k; k > 0; --k) {
+        const size_t prev_off = prev.size() - k;
+        bool match = true;
+        for (size_t j = 0; j < k; ++j) {
+            if (prev[prev_off + j].timestamp_ms != cur[j].timestamp_ms ||
+                prev[prev_off + j].level != cur[j].level ||
+                prev[prev_off + j].message != cur[j].message) {
+                match = false;
+                break;
+            }
+        }
+        if (match) return k;
+    }
+    return 0;
+}
+
+int RunDevLoop(const std::filesystem::path& target,
+               const std::optional<std::string>& name_override,
+               const std::optional<std::filesystem::path>& sdk_include,
+               bool debug,
+               uint64_t interval_ms,
+               bool tail_logs,
+               const std::string& host,
+               uint16_t port,
+               std::string_view token,
+               bool json_mode) {
+    std::error_code ec;
+    if (!std::filesystem::exists(target, ec)) {
+        std::println(stderr, "error: target not found: {}", target.string());
+        return 1;
+    }
+
+    WhiskClient client;
+    if (!ConnectAndAuth(client, host, port, token)) {
+        return 1;
+    }
+
+    WatchSignalGuard sig_guard;
+    auto prev_stamps = CollectWatchFiles(target);
+    std::vector<ModuleLogEntry> prev_logs;
+    std::string active_module;
+    bool dirty = true;
+    bool first_watch_banner = true;
+
+    while (!g_watch_stop) {
+        if (dirty) {
+            dirty = false;
+            auto build_res = BuildProject(target, sdk_include, debug);
+            if (!build_res) {
+                if (json_mode) {
+                    std::println(R"({{"event":"build_error","error":{}}})",
+                                 JsonQuote(build_res.error().Message()));
+                } else {
+                    std::println(stderr, "[dev] Build failed:\n{}", build_res.error().Message());
+                }
+            } else {
+                const std::string deploy_name = name_override.value_or(build_res->module_name);
+                active_module = deploy_name;
+                if (!client.IsConnected() && !ConnectAndAuth(client, host, port, token)) {
+                    return 1;
+                }
+                auto wasm_bytes = ReadFileBytes(build_res->output_path);
+                if (!wasm_bytes) {
+                    std::println(stderr, "[dev] Failed reading {}: {}",
+                                 build_res->output_path.string(), wasm_bytes.error().Message());
+                } else {
+                    auto pub = client.PublishModule(deploy_name, *wasm_bytes);
+                    if (!pub) {
+                        if (json_mode) {
+                            std::println(R"({{"event":"publish_error","module":{},"error":{}}})",
+                                         JsonQuote(deploy_name), JsonQuote(pub.error().Message()));
+                        } else {
+                            std::println(stderr, "[dev] Publish failed: {}", pub.error().Message());
+                        }
+                    } else if (json_mode) {
+                        std::println(
+                            R"({{"event":"published","module":{},"version":{},"binary_size":{},"compile_ms":{}}})",
+                            JsonQuote(pub->name), pub->version, wasm_bytes->size(), build_res->compile_ms);
+                    } else {
+                        std::println("[dev] Built & published '{}' v{} ({} bytes, {} ms build)",
+                                     pub->name, pub->version, wasm_bytes->size(), build_res->compile_ms);
+                    }
+                }
+            }
+
+            if (first_watch_banner && !json_mode) {
+                first_watch_banner = false;
+                std::println("[dev] Watching {} every {} ms (Ctrl-C to stop)...",
+                             target.string(), interval_ms);
+            }
+            std::fflush(stdout);
+            std::fflush(stderr);
+        }
+
+        if (tail_logs && !active_module.empty() && client.IsConnected()) {
+            if (auto logs = client.GetModuleLogs(active_module, 0)) {
+                const size_t start = NewLogStartIndex(prev_logs, *logs);
+                for (size_t idx = start; idx < logs->size(); ++idx) {
+                    const auto& e = (*logs)[idx];
+                    if (json_mode) {
+                        std::println(R"({{"event":"log","timestamp_ms":{},"level":{},"message":{}}})",
+                                     e.timestamp_ms, JsonQuote(LogLevelName(e.level)), JsonQuote(e.message));
+                    } else {
+                        std::println("[log] [{}] [{:<5}] {}",
+                                     FormatTimestampUtcMs(e.timestamp_ms), LogLevelName(e.level), e.message);
+                    }
+                }
+                if (start < logs->size()) std::fflush(stdout);
+                prev_logs = std::move(*logs);
+            }
+        }
+
+        uint64_t slept = 0;
+        while (!g_watch_stop && slept < interval_ms) {
+            const uint64_t step = std::min<uint64_t>(100, interval_ms - slept);
+            std::this_thread::sleep_for(std::chrono::milliseconds(step));
+            slept += step;
+        }
+        if (g_watch_stop) break;
+
+        auto cur_stamps = CollectWatchFiles(target);
+        if (cur_stamps != prev_stamps) {
+            prev_stamps = std::move(cur_stamps);
+            dirty = true;
+        }
+    }
+
+    if (!json_mode) {
+        std::println("");
+    }
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     std::signal(SIGPIPE, SIG_IGN);
 
     std::string host = "127.0.0.1";
+    if (const char* env_host = std::getenv("WHISK_HOST"); env_host != nullptr && env_host[0] != '\0') {
+        host = env_host;
+    }
     uint16_t port = 8080;
+    if (const char* env_port = std::getenv("WHISK_PORT"); env_port != nullptr && env_port[0] != '\0') {
+        if (auto p = ParseUintInRange(env_port, 1, 65535)) {
+            port = static_cast<uint16_t>(*p);
+        } else {
+            std::println(stderr, "warning: ignoring invalid WHISK_PORT '{}'", env_port);
+        }
+    }
     std::string token;
     if (const char* env_tok = std::getenv("WHISK_TOKEN"); env_tok != nullptr && env_tok[0] != '\0') {
         token = env_tok;
@@ -2786,7 +2521,7 @@ int main(int argc, char** argv) {
             }
         }
         if (!dir) {
-            std::println(stderr, "usage: whisk init <dir> [--template counter|drones|physics] [--force]");
+            std::println(stderr, "usage: whisk init <dir> [--template counter|drones|physics|chat] [--force]");
             return 2;
         }
 
@@ -2990,6 +2725,67 @@ int main(int argc, char** argv) {
         return RunPublish(client, deploy_name, build_res->output_path, json_mode) ? 0 : 1;
     }
 
+    if (cmd == "dev") {
+        std::filesystem::path target = ".";
+        bool has_target = false;
+        bool debug = false;
+        bool tail_logs = true;
+        uint64_t interval_ms = 500;
+        std::optional<std::string> name_override;
+        std::optional<std::filesystem::path> sdk_include;
+
+        for (; i < argc; ++i) {
+            std::string_view flag;
+            std::optional<std::string_view> inline_val;
+            SplitFlagEq(argv[i], flag, inline_val);
+
+            if (flag == "-h" || flag == "--help") {
+                PrintSubcommandHelp("dev", stdout);
+                return 0;
+            }
+            if (flag == "--json") { json_mode = true; continue; }
+            if (flag == "--debug" || flag == "-g") { debug = true; continue; }
+            if (flag == "--no-logs") { tail_logs = false; continue; }
+            if (flag == "--name") {
+                auto val = take_sub_val(i, flag, inline_val);
+                if (!val) return 2;
+                name_override = std::string(*val);
+                continue;
+            }
+            if (flag == "--interval") {
+                auto val = take_sub_val(i, flag, inline_val);
+                if (!val) return 2;
+                auto ms = ParseUintInRange(*val, 100, 60000);
+                if (!ms) {
+                    std::println(stderr, "error: invalid --interval '{}' (expected 100-60000 ms)", *val);
+                    return 2;
+                }
+                interval_ms = *ms;
+                continue;
+            }
+            if (flag == "--sdk-include") {
+                auto val = take_sub_val(i, flag, inline_val);
+                if (!val) return 2;
+                sdk_include = std::filesystem::path(*val);
+                continue;
+            }
+            if (flag.starts_with("-")) {
+                std::println(stderr, "error: unknown option '{}' for dev", argv[i]);
+                return 2;
+            }
+            if (!has_target) {
+                target = std::filesystem::path(argv[i]);
+                has_target = true;
+            } else {
+                std::println(stderr, "error: unexpected argument '{}' for dev", argv[i]);
+                return 2;
+            }
+        }
+
+        return RunDevLoop(target, name_override, sdk_include, debug, interval_ms, tail_logs,
+                          host, port, token, json_mode);
+    }
+
     // -------------------------------------------------------------------------
     // Server commands: validate command name before connecting
     // -------------------------------------------------------------------------
@@ -2998,7 +2794,7 @@ int main(int argc, char** argv) {
         cmd == "scan" || cmd == "subscribe" || cmd == "publish" ||
         cmd == "modules" || cmd == "list" ||
         cmd == "delete-module" || cmd == "delete" ||
-        cmd == "call" || cmd == "logs" || cmd == "generate" ||
+        cmd == "call" || cmd == "logs" ||
         cmd == "ping" || cmd == "stats" || cmd == "snapshot";
 
     if (!known_server_cmd) {
@@ -3333,57 +3129,6 @@ int main(int argc, char** argv) {
             return 1;
         }
         return PrintModuleLogs(client, *mname, limit, json_mode) ? 0 : 1;
-    }
-
-    if (cmd == "generate") {
-        std::optional<std::string_view> target_lang;
-        std::optional<std::filesystem::path> out_path;
-        std::string client_import = "./whiskdb_client.ts";
-        std::optional<std::string_view> module_filter;
-
-        for (; i < argc; ++i) {
-            std::string_view flag;
-            std::optional<std::string_view> inline_val;
-            SplitFlagEq(argv[i], flag, inline_val);
-
-            if (flag == "--json") { json_mode = true; continue; }
-            if (flag == "--out" || flag == "-o") {
-                auto val = take_sub_val(i, flag, inline_val);
-                if (!val) return 2;
-                out_path = std::filesystem::path(*val);
-                continue;
-            }
-            if (flag == "--client-import") {
-                auto val = take_sub_val(i, flag, inline_val);
-                if (!val) return 2;
-                client_import = std::string(*val);
-                continue;
-            }
-            if (flag == "--module") {
-                auto val = take_sub_val(i, flag, inline_val);
-                if (!val) return 2;
-                module_filter = *val;
-                continue;
-            }
-            if (flag.starts_with("-")) {
-                std::println(stderr, "error: unknown option '{}' for generate", argv[i]);
-                return 2;
-            }
-            if (!target_lang) target_lang = argv[i];
-            else {
-                std::println(stderr, "error: unexpected argument '{}' for generate", argv[i]);
-                return 2;
-            }
-        }
-        if (!target_lang || (*target_lang != "ts" && *target_lang != "typescript")) {
-            std::println(stderr, "usage: whisk generate ts [--out <file>] [--client-import <path>] [--module <name>]");
-            return 2;
-        }
-        WhiskClient client;
-        if (!ConnectAndAuth(client, host, port, token)) {
-            return 1;
-        }
-        return RunGenerateTs(client, out_path, client_import, module_filter, json_mode) ? 0 : 1;
     }
 
     if (cmd == "call") {

@@ -12,7 +12,7 @@ Traditional architectures separate application logic from database state across 
 - **Direct Zero-SQL WASM ABI & Guest SDK v2.1**: Modules compiled with `include/sdk/whisk_guest.hpp` call host table/index primitives directly over linear memory — zero SQL parsing on the hot path — with persistent warm instances, epoch interruption, optional fuel metering, and atomic rollback on error or trap.
 - **Isolated Zero-Dependency SQL Frontend**: Standalone SQL parser, index-aware planner, and executor in `src/sql/` (zero SQLite3) with compile-time opt-out (`-DWHISKDB_DISABLE_SQL`).
 - **Three Durability Modes**: `strict`, `relaxed` (default), and `ephemeral`, backed by a CRC32-verified physical WAL and incremental 64 KiB page snapshots.
-- **Single-Port TCP & Binary WebSocket**: One port (`8080`) serves both raw Binary TCP clients and RFC 6455 Binary WebSocket clients (`ws://`), including gapless `TableSnapshot` + `TableDelta` live subscriptions.
+- **Single-Port TCP, WebSocket & HTTP Health**: One port (`8080`) serves raw Binary TCP clients, RFC 6455 Binary WebSocket clients (`ws://`), and `GET /health` HTTP probes, including gapless `TableSnapshot` + `TableDelta` live subscriptions.
 
 ---
 
@@ -33,12 +33,11 @@ bash scripts/demo.sh
 
 ## Guides
 
-- **[End-to-End Tutorial](tutorial.md)** — Start `whiskdb`, scaffold and deploy a WASM module, generate TypeScript bindings, and run live subscriptions.
-- **[User Guide](user-guide.md)** — Running `whiskdb`, `config.toml`, admin token auth, durability modes, Docker Compose, and full `whisk` CLI & REPL reference.
-- **[TypeScript Client API](typescript-client.md)** — Full API reference for `clients/ts/whiskdb_client.ts`, WBIN helpers, subscriptions, and `whisk generate ts`.
+- **[End-to-End Tutorial](tutorial.md)** — Start `whiskdb`, scaffold and live-reload a WASM module with `whisk dev`, stream live subscriptions, and connect from C++.
+- **[User Guide](user-guide.md)** — Running `whiskdb`, `config.toml`, admin token auth, `/health`, durability modes, Docker Compose, and full `whisk` CLI & REPL reference.
 - **[SQL Reference](sql-reference.md)** — Isolated SQL dialect: types, DDL (`ALTER TABLE`, `DROP INDEX`), DML, DQL (aggregates, `ORDER BY`, `LIMIT`/`OFFSET`, `DISTINCT`), `SHOW`/`DESCRIBE`/`EXPLAIN`, and intentional non-goals.
-- **[Guest SDK v2](guest-sdk-v2.md)** — Writing freestanding C++23 Whisk modules with `whisk_guest.hpp`, `whisk.toml` manifest schema, lifecycle/tick hooks, caller identity, and sandbox guarantees.
-- **[Wire Protocol v2](wire-protocol-v2.md)** — Single-port TCP/WebSocket framing, WBIN primitives & packed rows, all 27 opcodes (`0x01`–`0x31`), push events, and error codes.
+- **[Guest SDK v2](guest-sdk-v2.md)** — Writing freestanding C++23 Whisk modules with `whisk_guest.hpp`, `whisk.toml` manifest schema, lifecycle/tick hooks, caller identity, Host ABI reference, and sandbox guarantees.
+- **[Wire Protocol v2](wire-protocol-v2.md)** — Single-port TCP/WebSocket framing, HTTP `/health`, WBIN primitives & packed rows, all 27 opcodes (`0x01`–`0x31`), push events, and error codes.
 - **[Development](development.md)** — v0.2.0 actor architecture, build & test commands, sanitizers, benchmarks, and repository layout.
 - **[Developer Guide](developer-guide.md)** — C++23 coding standards, `Result<T>` / `D_ASSERT` conventions, and contributing workflow.
 - **[Engineering Audit (v0.1.0 Archive)](engineering-audit.md)** — Historical v0.1.0 SQLite-era hardening audit (archived for reference).

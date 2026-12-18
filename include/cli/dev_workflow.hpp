@@ -58,7 +58,7 @@ struct TestSummary {
 /**
  * @brief Scaffold a new local Whisk module project (`whisk.toml`, `src/module.cpp`, `.gitignore`).
  *
- * Supported templates: `"counter"` (default), `"drones"`, `"physics"`.
+ * Supported templates: `"counter"` (default), `"drones"`, `"physics"`, `"chat"`.
  * Fails with `ErrorCode::AlreadyExists` if `whisk.toml` already exists and `force` is false.
  */
 Result<InitResult> InitProject(const std::filesystem::path& project_dir,

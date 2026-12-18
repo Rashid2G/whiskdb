@@ -1,19 +1,19 @@
-# End-to-End Tutorial: Whisk Module + Generated TypeScript Client
+# End-to-End Tutorial: Whisk Module + Live Subscriptions + C++ Client
 
-This walkthrough takes you from a fresh server start to deploying a C++23 Whisk module, inspecting module logs & memory stats, generating strongly typed TypeScript bindings, and streaming live updates in Node.js 22+.
+This walkthrough takes you from a fresh server start to scaffolding a presence-aware C++23 Whisk module, running local unit tests, live-reloading with `whisk dev`, streaming real-time `TableDelta` updates, and connecting with the C++ `WhiskClient`.
 
 ---
 
 ## Prerequisites
 
 - Built WhiskDB binaries (`./scripts/macro.sh build-release` -> `build/release/whiskdb` and `build/release/whisk`)
-- Node.js 22+ (for running TypeScript natively with zero extra packages)
+- `clang++` + `lld` (installed by `./scripts/setup-dev.sh`)
 
 ---
 
 ## 1. Start `whiskdb` with Admin Token Auth
 
-Start a server with an optional static admin token protecting administrative operations (`DropTable`, `WhiskPublish`, `WhiskDelete`, `Snapshot`, and SQL `DROP TABLE`):
+Start a server with an optional static admin token protecting destructive operations (`DropTable`, `TableClear`, `DropIndex`, `AlterTable`, `WhiskPublish`, `WhiskDelete`, `Snapshot`, and SQL `DROP TABLE` / `TRUNCATE` / `ALTER TABLE` / `DROP INDEX`):
 
 ```bash
 ./build/release/whiskdb \
@@ -24,85 +24,88 @@ Start a server with an optional static admin token protecting administrative ope
   --admin-token dev-secret
 ```
 
-In a second terminal, export `WHISK_TOKEN` (or pass `--token dev-secret` to `whisk`):
+In a second terminal, configure the `whisk` CLI via environment variables and check health + ping:
 
 ```bash
+export WHISK_HOST=127.0.0.1
+export WHISK_PORT=8080
 export WHISK_TOKEN=dev-secret
+
 ./build/release/whisk ping
+curl -s http://127.0.0.1:8080/health
 ```
 
 ---
 
 ## 2. Scaffold, Test, and Deploy a Whisk Module
 
-Initialize a new counter module project, run its freestanding `WHISK_TEST` unit tests locally, and deploy it to the server:
+Initialize a new `chat` presence + messaging module project (showcasing `WHISK_ON_CONNECT()`, `WHISK_ON_DISCONNECT()`, `whisk::CallerId()`, `upsert()`, `whisk::FmtBuf`, and `whisk::test::call`), run its freestanding `WHISK_TEST` unit tests locally, and deploy it:
 
 ```bash
-./build/release/whisk init ./my_counter --template counter
-./build/release/whisk test ./my_counter
-./build/release/whisk deploy ./my_counter
+./build/release/whisk init ./my_chat --template chat
+./build/release/whisk test ./my_chat
+./build/release/whisk deploy ./my_chat
 ```
 
-Invoke the module from the CLI and inspect the engine's memory breakdown and module logs:
+For active development, run `whisk dev ./my_chat` instead of manual `deploy` — it watches `whisk.toml` and `src/` files, automatically rebuilds and hot-reloads on save, and tails `whisk::Log*` entries live.
+
+---
+
+## 3. Watch Live Subscriptions & Invoke Functions
+
+In a third terminal, stream live `TableSnapshot` and `TableDelta` push events on the `messages` table:
 
 ```bash
-./build/release/whisk call my_counter increment '{"name":"visits","delta":5}'
-./build/release/whisk scan counters
+WHISK_HOST=127.0.0.1 WHISK_PORT=8080 ./build/release/whisk subscribe messages
+```
+
+Back in your second terminal, invoke module functions using typed JSON arguments (decoded via `WHISK_EXPORT_META`), inspect table state, memory stats, and module logs:
+
+```bash
+./build/release/whisk call my_chat set_nick '{"nick":"alice"}'
+./build/release/whisk call my_chat send_message '{"body":"hello from whiskdb!"}'
+./build/release/whisk scan messages
 ./build/release/whisk stats
-./build/release/whisk logs my_counter --limit 20
+./build/release/whisk logs my_chat --limit 20
 ```
 
 ---
 
-## 3. Generate Strongly Typed TypeScript Bindings
+## 4. Connect from C++ (`WhiskClient`)
 
-Use `whisk generate ts` to introspect live table schemas (`ListSchema`) and exported module metadata (`WhiskMeta`) into a single TypeScript wrapper around `clients/ts/whiskdb_client.ts`:
+Include `include/client/whisk_client.hpp` and link against `whiskdb_core` (`libwhiskdb`) to connect over binary TCP, authenticate, invoke WASM functions, or subscribe to table deltas:
 
-```bash
-./build/release/whisk generate ts \
-  --out ./generated_counter.ts \
-  --client-import ./clients/ts/whiskdb_client.ts
-```
+```cpp
+#include "client/whisk_client.hpp"
+#include "store/wbin.hpp"
+#include <iostream>
 
----
+int main() {
+    database::WhiskClient db;
+    if (auto r = db.Connect("127.0.0.1", 8080); !r) return 1;
+    if (auto r = db.Authenticate("dev-secret"); !r) return 1;
 
-## 4. Connect, Subscribe, and Call from TypeScript
+    // Subscribe to `messages` with an atomic initial snapshot
+    auto sub = db.SubscribeByName("messages", true);
+    if (!sub) return 1;
 
-Create `demo.ts` using the generated `GeneratedWhiskClient`:
+    // Call `my_chat::send_message(Str body)`
+    std::vector<uint8_t> args;
+    database::WbinWriter w(args);
+    w.WriteString("hello from C++");
+    auto res = db.CallWhisk("my_chat", "send_message", args);
+    if (!res) return 1;
 
-```ts
-import { PushEventType } from "./clients/ts/whiskdb_client.ts";
-import { GeneratedWhiskClient } from "./generated_counter.ts";
+    // Read the initial TableSnapshot + TableDelta push
+    for (int i = 0; i < 2; ++i) {
+        if (auto push = db.ReadPush()) {
+            std::cout << "Push LSN=" << push->lsn
+                      << " type=" << static_cast<int>(push->event_type) << "\n";
+        }
+    }
 
-const db = await GeneratedWhiskClient.connect("ws://127.0.0.1:8080", {
-  token: process.env.WHISK_TOKEN ?? "dev-secret",
-});
-
-// Subscribe to atomic initial snapshot + live deltas on `counters`
-const sub = await db.tables.counters.subscribe((ev) => {
-  if (ev.eventType === PushEventType.TableSnapshot) {
-    console.log("Snapshot:", ev.rows);
-  } else {
-    console.log("Delta:", { inserted: ev.inserted, deleted: ev.deleted });
-  }
-});
-
-// Call typed WASM RPC methods generated from WHISK_EXPORT_META
-const total = await db.modules.my_counter.increment("visits", 3n);
-console.log("Updated visits counter:", total);
-
-const current = await db.modules.my_counter.get("visits");
-console.log("Read back counter:", current);
-
-// Query the table using the typed table client
-console.log("All counters:", await db.tables.counters.scan());
-
-await sub.unsubscribe();
-db.close();
-```
-
-Run it directly with Node.js 22+:
-
-```bash
-node demo.ts
+    (void)db.Unsubscribe(sub->table_id);
+    db.Close();
+    return 0;
+}
 ```

@@ -1,6 +1,6 @@
 # User Guide
 
-This guide covers running the `whiskdb` server, configuring `config.toml` and durability modes, using Docker Compose, the full `whisk` CLI & REPL reference, and connecting with the TypeScript client.
+This guide covers running the `whiskdb` server, configuring `config.toml` and durability modes, HTTP health checks, TLS termination, Docker Compose, the full `whisk` CLI & REPL reference, and connecting with the C++ `WhiskClient`.
 
 ---
 
@@ -19,7 +19,7 @@ whiskdb [--config <file>] [--data-dir <dir>] [--host <ip>] [--port <n>] [--durab
 | `--host <ip>` | `0.0.0.0` | TCP/WebSocket bind address. |
 | `--port <n>` | `8080` | Single-port TCP/WebSocket listen port (`0`–`65535`; `0` picks an ephemeral port). |
 | `--durability <mode>` | `relaxed` | Durability mode: `strict`, `relaxed`, or `ephemeral`. |
-| `--admin-token <tok>` | `WHISKDB_ADMIN_TOKEN` / unset | Optional static admin token protecting `DropTable`, `WhiskPublish`, `WhiskDelete`, `Snapshot`, and SQL `DROP TABLE`. |
+| `--admin-token <tok>` | `WHISKDB_ADMIN_TOKEN` / unset | Optional static admin token protecting `DropTable`, `TableClear`, `DropIndex`, `AlterTable`, `WhiskPublish`, `WhiskDelete`, `Snapshot`, and SQL `DROP TABLE` / `TRUNCATE` / `ALTER TABLE` / `DROP INDEX`. |
 | `-v`, `--version` | — | Print server version (`whiskdb 0.2.0`) and exit. |
 | `-h`, `--help` | — | Show usage information and exit. |
 
@@ -57,6 +57,14 @@ wasm_max_fuel = 100000000
 | `relaxed` *(default)* | Buffered physical WAL write to OS page cache; replies return immediately. | Low-latency writes that survive process crashes. |
 | `ephemeral` | Purely in-memory; zero disk I/O and sub-millisecond boot. | Local tests (`whisk test`) and compute benchmarks. |
 
+### HTTP Health Check (`GET /health`) & TLS Termination
+
+- **Built-in HTTP Health Probe**: Plain HTTP `GET /health` (or `GET /`) on the server's listening port returns `200 OK` with JSON status:
+  ```json
+  {"status":"ok","version":"0.2.0","durability":"relaxed","tables":2,"modules":1,"active_subscriptions":0,"current_lsn":42}
+  ```
+- **TLS / `wss://` in Production**: WhiskDB speaks plaintext TCP/WebSocket on localhost/VPC. For public or TLS-encrypted deployments, terminate TLS in front of `whiskdb` with Caddy or Nginx (both binary TCP streams and WebSocket `Upgrade` requests pass straight through).
+
 ### Running with Docker Compose
 
 Build and run `whiskdb` using `docker-compose.yml` and `Dockerfile`:
@@ -88,8 +96,8 @@ The `whisk` CLI connects to `whiskdb` over binary TCP and also provides offline 
 
 | Option | Default | Description |
 |---|---|---|
-| `--host <ip>` | `127.0.0.1` | Server hostname or IP. |
-| `--port <n>` | `8080` | Server TCP port (`1`–`65535`). |
+| `--host <ip>` | `WHISK_HOST` / `127.0.0.1` | Server hostname or IP. |
+| `--port <n>` | `WHISK_PORT` / `8080` | Server TCP port (`1`–`65535`). |
 | `--token <tok>` | `WHISK_TOKEN` / empty | Admin auth token sent via `Opcode::Auth` before executing commands. |
 | `--json` | `false` | Emit machine-readable JSON output. |
 | `-v`, `--version` | — | Print CLI version (`whisk 0.2.0`) and exit. |
@@ -99,7 +107,7 @@ The `whisk` CLI connects to `whiskdb` over binary TCP and also provides offline 
 
 | Command | Usage | Description |
 |---|---|---|
-| `init` | `whisk init <dir> [--template counter\|drones\|physics] [--force]` | Scaffold a new C++23 Whisk module (`whisk.toml`, `src/module.cpp`, `.gitignore`). |
+| `init` | `whisk init <dir> [--template counter\|drones\|physics\|chat] [--force]` | Scaffold a new C++23 Whisk module (`whisk.toml`, `src/module.cpp`, `.gitignore`). |
 | `build` | `whisk build [dir_or_cpp] [--debug] [--sdk-include <dir>]` | Compile a Whisk project (or standalone `.cpp`) to `.wasm` and validate exports. |
 | `test` | `whisk test [dir] [--sdk-include <dir>]` | Build and run each `WHISK_TEST` in its own isolated ephemeral WhiskDB engine. |
 
@@ -108,6 +116,7 @@ The `whisk` CLI connects to `whiskdb` over binary TCP and also provides offline 
 | Command | Usage | Description |
 |---|---|---|
 | `deploy` | `whisk deploy [dir] [--name <override>] [--debug] [--sdk-include <dir>]` | Build locally, then connect and publish the `.wasm` module to `whiskdb`. |
+| `dev` | `whisk dev [dir_or_cpp] [--name <override>] [--interval <ms>] [--debug] [--no-logs] [--sdk-include <dir>]` | Watch source files, rebuild and hot-reload on save, and stream new module logs. |
 
 ### SQL & Data
 
@@ -120,7 +129,7 @@ The `whisk` CLI connects to `whiskdb` over binary TCP and also provides offline 
 | `scan` | `whisk scan <table> [--limit N]` | Scan a table directly over binary WBIN (`TableScan`, no SQL overhead). |
 | `subscribe` | `whisk subscribe <table> [--no-snapshot]` | Stream live `TableSnapshot` and `TableDelta` push events until `Ctrl-C`. |
 
-### WASM Modules & Codegen
+### WASM Modules
 
 | Command | Usage | Description |
 |---|---|---|
@@ -128,7 +137,6 @@ The `whisk` CLI connects to `whiskdb` over binary TCP and also provides offline 
 | `modules` *(alias `list`)* | `whisk modules` | List published modules, versions, SHA-256 digests, and exported functions. |
 | `call` | `whisk call <mod> <fn> [args_json \| --hex <hex> \| --bin <file>]` | Invoke an exported Whisk function with typed JSON args (via `WHISK_EXPORT_META`) or raw WBIN (`--hex` / `--bin`). |
 | `logs` | `whisk logs <module> [--limit N]` | Fetch recent log entries (`whisk::Log*`) from the module's 1,000-entry ring buffer. |
-| `generate` | `whisk generate ts [--out <file>] [--client-import <path>] [--module <name>]` | Generate a strongly typed TypeScript wrapper from live server schemas and module `WHISK_EXPORT_META`. |
 | `delete-module` *(alias `delete`)* | `whisk delete-module <name>` | Delete a published WASM module from the server. |
 
 ### Server Admin
@@ -182,46 +190,32 @@ SQL statements terminate with `;` (multi-line input continues with `-> `). Meta-
 
 ---
 
-## TypeScript Client Quickstart
+## C++ Client Quickstart (`WhiskClient`)
 
-WhiskDB ships a zero-dependency TypeScript client at `clients/ts/whiskdb_client.ts` that connects over the Binary WebSocket transport (`ws://host:port`) in Whisk Studio, browsers, Node.js 22+, Bun, and Deno:
+Include [`include/client/whisk_client.hpp`](https://github.com/Rashid2G/whiskdb/blob/dev/include/client/whisk_client.hpp) and link `whiskdb_core` to interact with `whiskdb` over raw binary TCP (`WBIN`):
 
-```ts
-import {
-  WhiskClient,
-  ColumnType,
-  PushEventType,
-  encodeRow,
-  decodeRows,
-  sqlResultToRecords,
-} from "./clients/ts/whiskdb_client.ts";
+```cpp
+#include "client/whisk_client.hpp"
+#include "store/wbin.hpp"
 
-const db = new WhiskClient();
-await db.connect("ws://127.0.0.1:8080");
+database::WhiskClient db;
+if (!db.Connect("127.0.0.1", 8080)) return 1;
 
-const schema = await db.createTable("drones", [
-  { name: "id", type: ColumnType.U64, primaryKey: true, autoInc: true },
-  { name: "x",  type: ColumnType.F32 },
-  { name: "y",  type: ColumnType.F32 },
-]);
-
-const sub = await db.subscribe("drones", (ev) => {
-  if (ev.eventType === PushEventType.TableSnapshot) {
-    console.log("Snapshot:", decodeRows(schema, ev.rowCount, ev.rows));
-  } else {
-    console.log("Delta:", {
-      inserted: decodeRows(schema, ev.insertedCount, ev.insertedRows),
-      deleted: decodeRows(schema, ev.deletedCount, ev.deletedRows),
-    });
-  }
+auto schema = db.CreateTable("drones", {
+    {"id", database::ColumnType::U64, false, true, true},
+    {"x",  database::ColumnType::F32, false, false, false},
+    {"y",  database::ColumnType::F32, false, false, false},
 });
 
-await db.rowInsert(schema.id, encodeRow(schema, { x: 12.5, y: 4.0 }));
-const res = await db.sql("SELECT * FROM drones;");
-console.log(sqlResultToRecords(res));
+std::vector<uint8_t> row;
+database::WbinWriter w(row);
+w.WriteU64(0);      // autoInc assigns ID
+w.WriteF32(12.5f);
+w.WriteF32(4.0f);
+(void)db.RowInsert(schema->id, row);
 
-await sub.unsubscribe();
-db.close();
+auto sql_res = db.ExecuteSql("SELECT * FROM drones;");
+db.Close();
 ```
 
-See the [TypeScript Client API](typescript-client.md), [End-to-End Tutorial](tutorial.md), and [Wire Protocol v2](wire-protocol-v2.md) documentation for the complete API reference, codegen workflow, WBIN encoding, and opcodes.
+See the [End-to-End Tutorial](tutorial.md) and [Wire Protocol v2](wire-protocol-v2.md) documentation for subscriptions, WBIN encoding, and opcodes.

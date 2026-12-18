@@ -40,7 +40,6 @@ jobs:
               - 'include/**'
               - 'app/**'
               - 'tests/**'
-              - 'clients/**'
               - 'examples/**'
               - 'scripts/**'
               - 'CMakeLists.txt'
@@ -190,12 +189,7 @@ jobs:
         run: |
           cmake --build build/release --target whisk whiskdb whisk_bench -j$(nproc)
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-
-      - name: Verify Executables, Examples, TS Client E2E & Benchmark Smoke Tests
+      - name: Verify Executables, Examples & Benchmark Smoke Tests
         run: |
           ./build/release/whisk --version
           ./build/release/whiskdb --version
@@ -204,7 +198,6 @@ jobs:
           for f in examples/*.cpp; do
             ./build/release/whisk build "$f"
           done
-          node clients/ts/test_whiskdb_client.ts --whiskdb-bin ./build/release/whiskdb
           ./build/release/whisk_bench --quick
 
   clang-tidy:
