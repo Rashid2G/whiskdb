@@ -194,6 +194,9 @@ int main(int argc, char** argv) {
     opts.wasm_config.max_exec_ms = config.WasmMaxExecMs();
     opts.wasm_config.enable_fuel = config.WasmEnableFuel();
     opts.wasm_config.max_fuel = config.WasmMaxFuel();
+    opts.run_log_enabled = config.RunLogEnabled();
+    opts.run_log_ring_capacity = config.RunLogRingCapacity();
+    opts.run_log_file = config.RunLogFile();
     if (cli_admin_token.has_value()) {
         opts.admin_token = *cli_admin_token;
     } else if (const char* env_tok = std::getenv("WHISKDB_ADMIN_TOKEN");

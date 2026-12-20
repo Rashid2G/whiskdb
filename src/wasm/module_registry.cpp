@@ -383,7 +383,9 @@ Result<ModuleDetails> ModuleRegistry::GetDetails(std::string_view name, bool inc
 
 Result<ModuleDetails> ModuleRegistry::InstallPreparedWithOptions(Datastore& db,
                                                                  PreparedModule prepared,
-                                                                 const ModulePutOptions& opts) {
+                                                                 const ModulePutOptions& opts,
+                                                                 LifecycleHookRun* hook_run) {
+    if (hook_run) *hook_run = LifecycleHookRun{};
     if (prepared.name.empty()) {
         return MAKE_ERROR(ErrorCode::InvalidArgument, "Module name cannot be empty");
     }
@@ -442,8 +444,22 @@ Result<ModuleDetails> ModuleRegistry::InstallPreparedWithOptions(Datastore& db,
     // Run lifecycle hook (__init__ on first publish, __update__ on upgrade)
     const auto& hook = is_update ? mod->update_fn : mod->init_fn;
     if (hook) {
-        auto hook_res = CallZeroCopy(db, *mod, *hook, {});
-        if (!hook_res) return std::unexpected(hook_res.error());
+        if (hook_run) {
+            hook_run->ran = true;
+            hook_run->is_update = is_update;
+            hook_run->timestamp_us = NowEpochUs();
+            const auto t0 = std::chrono::steady_clock::now();
+            auto hook_res = CallZeroCopy(db, *mod, *hook, {});
+            const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+                                     std::chrono::steady_clock::now() - t0)
+                                     .count();
+            hook_run->exec_us = static_cast<uint64_t>(elapsed > 0 ? elapsed : 0);
+            hook_run->error_code = hook_res ? ErrorCode::Ok : hook_res.error().Code();
+            if (!hook_res) return std::unexpected(hook_res.error());
+        } else {
+            auto hook_res = CallZeroCopy(db, *mod, *hook, {});
+            if (!hook_res) return std::unexpected(hook_res.error());
+        }
     }
     if (is_update && prev_tick_ms > 0 && !mod->tick_fn.has_value() &&
         !mod->call_ctx->pending_tick_interval_ms.has_value()) {

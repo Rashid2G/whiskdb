@@ -32,6 +32,13 @@ struct SubscribeResult {
     lsn_t snapshot_lsn{0};
 };
 
+struct RunLogsReply {
+    bool enabled{false};
+    uint64_t total_recorded{0};
+    uint64_t dropped_count{0};
+    std::vector<RunLogEntry> entries;
+};
+
 /**
  * @brief High-level WhiskDB v2 binary TCP client.
  */
@@ -88,6 +95,7 @@ public:
     Result<void> DeleteModule(std::string_view name);
     Result<std::vector<FuncMeta>> GetModuleMeta(std::string_view module_name);
     Result<std::vector<ModuleLogEntry>> GetModuleLogs(std::string_view module_name, uint32_t limit = 0);
+    Result<RunLogsReply> GetRunLogs(std::string_view module_name = {}, uint32_t limit = 0);
 
     Result<SubscribeResult> Subscribe(TableId tid, bool send_initial_snapshot = true);
     Result<SubscribeResult> SubscribeByName(std::string_view table_name, bool send_initial_snapshot = true);

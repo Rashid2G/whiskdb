@@ -64,6 +64,9 @@ public:
     idx_t WasmMaxExecMs() const noexcept { return wasm_max_exec_ms_; }
     bool  WasmEnableFuel() const noexcept { return wasm_enable_fuel_; }
     idx_t WasmMaxFuel() const noexcept { return wasm_max_fuel_; }
+    bool  RunLogEnabled() const noexcept { return run_log_enabled_; }
+    uint32_t RunLogRingCapacity() const noexcept { return run_log_ring_capacity_; }
+    const std::string& RunLogFile() const noexcept { return run_log_file_; }
     const std::string& AdminToken() const noexcept { return admin_token_; }
 
 private:
@@ -77,6 +80,9 @@ private:
         wasm_max_exec_ms_ = 5000;
         wasm_enable_fuel_ = false;
         wasm_max_fuel_ = 100'000'000;
+        run_log_enabled_ = false;
+        run_log_ring_capacity_ = 4096;
+        run_log_file_.clear();
         admin_token_.clear();
         is_valid_ = true;
     }
@@ -133,6 +139,12 @@ private:
         else if (auto v2 = config_["wasm"]["max_exec_ms"].value<int64_t>()) wasm_max_exec_ms_ = static_cast<idx_t>(*v2);
         if (auto v = get_bool("wasm_enable_fuel")) wasm_enable_fuel_ = *v;
         if (auto v = get_int("wasm_max_fuel")) wasm_max_fuel_ = static_cast<idx_t>(*v);
+        if (auto v = get_bool("run_log_enabled")) run_log_enabled_ = *v;
+        else if (auto v2 = config_["run_log"]["enabled"].value<bool>()) run_log_enabled_ = *v2;
+        if (auto v = get_int("run_log_ring_capacity"); v && *v > 0) run_log_ring_capacity_ = static_cast<uint32_t>(*v);
+        else if (auto v2 = config_["run_log"]["ring_capacity"].value<int64_t>(); v2 && *v2 > 0) run_log_ring_capacity_ = static_cast<uint32_t>(*v2);
+        if (auto v = get_string("run_log_file")) run_log_file_ = *v;
+        else if (auto v2 = config_["run_log"]["file"].value<std::string>()) run_log_file_ = *v2;
         if (auto v = get_string("admin_token")) admin_token_ = *v;
     }
 
@@ -146,6 +158,9 @@ private:
     idx_t wasm_max_exec_ms_{5000};
     bool  wasm_enable_fuel_{false};
     idx_t wasm_max_fuel_{100'000'000};
+    bool  run_log_enabled_{false};
+    uint32_t run_log_ring_capacity_{4096};
+    std::string run_log_file_;
     std::string admin_token_;
     bool  is_valid_{true};
 };

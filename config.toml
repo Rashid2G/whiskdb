@@ -15,5 +15,10 @@ wasm_max_exec_ms = 5000
 wasm_enable_fuel = false
 wasm_max_fuel = 100000000
 
+# Optional module/function run logging (disabled by default; zero hot-path overhead when disabled)
+# run_log_enabled = false
+# run_log_ring_capacity = 4096
+# run_log_file = ""
+
 # Optional static admin token protecting destructive/admin operations (empty/unset disables auth)
 # admin_token = ""

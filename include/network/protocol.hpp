@@ -49,6 +49,7 @@ enum class Opcode : uint8_t {
     WhiskLogs       = 0x25,
     WhiskGet        = 0x26,
     WhiskPut        = 0x27,
+    WhiskRunLogs    = 0x28,
 
     // Real-Time Table Subscriptions
     Subscribe       = 0x30,
@@ -89,6 +90,7 @@ constexpr bool IsValidOpcode(uint8_t raw) noexcept {
         case Opcode::WhiskLogs:
         case Opcode::WhiskGet:
         case Opcode::WhiskPut:
+        case Opcode::WhiskRunLogs:
         case Opcode::Subscribe:
         case Opcode::Unsubscribe:
             return true;
@@ -125,6 +127,7 @@ constexpr std::string_view ToString(Opcode op) noexcept {
         case Opcode::WhiskLogs:       return "WhiskLogs";
         case Opcode::WhiskGet:        return "WhiskGet";
         case Opcode::WhiskPut:        return "WhiskPut";
+        case Opcode::WhiskRunLogs:    return "WhiskRunLogs";
         case Opcode::Subscribe:       return "Subscribe";
         case Opcode::Unsubscribe:     return "Unsubscribe";
     }

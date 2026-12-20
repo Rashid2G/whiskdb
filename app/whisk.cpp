@@ -1387,6 +1387,55 @@ bool PrintModuleLogs(WhiskClient& client,
     return true;
 }
 
+bool PrintRunLogs(WhiskClient& client,
+                  std::string_view mod_name,
+                  uint32_t limit,
+                  bool json_mode) {
+    auto r = client.GetRunLogs(mod_name, limit);
+    if (!r) {
+        std::println(stderr, "error: {}", r.error().Message());
+        return false;
+    }
+    if (json_mode) {
+        std::string out = std::format(
+            R"({{"enabled":{},"total_recorded":{},"dropped_count":{},"runs":[)",
+            r->enabled ? "true" : "false", r->total_recorded, r->dropped_count);
+        for (size_t i = 0; i < r->entries.size(); ++i) {
+            if (i > 0) out += ",";
+            const auto& e = r->entries[i];
+            out += std::format(
+                R"({{"timestamp_us":{},"module":{},"func":{},"trigger":{},"exec_us":{},"outcome":{},"error_code":{},"session_id":{},"committed_lsn":{}}})",
+                e.timestamp_us, JsonQuote(e.module_name), JsonQuote(e.func_name),
+                JsonQuote(ToString(e.trigger)), e.exec_us, JsonQuote(ToString(e.outcome)),
+                JsonQuote(ToString(e.error_code)), e.session_id, e.committed_lsn);
+        }
+        out += "]}";
+        std::println("{}", out);
+        return true;
+    }
+    if (!r->enabled) {
+        std::println("(run logging is disabled on server; set run_log_enabled = true in config.toml)");
+        return true;
+    }
+    if (r->entries.empty()) {
+        std::println("(no run logs{} | total={} dropped={})",
+                     mod_name.empty() ? "" : std::format(" for '{}'", mod_name),
+                     r->total_recorded, r->dropped_count);
+        return true;
+    }
+    for (const auto& e : r->entries) {
+        std::println("[{}] {}.{} [{}] {} ({}) {}us session={} lsn={}",
+                     FormatTimestampUtcMs(e.timestamp_us / 1000),
+                     e.module_name, e.func_name, ToString(e.trigger),
+                     ToString(e.outcome), ToString(e.error_code),
+                     e.exec_us, e.session_id, e.committed_lsn);
+    }
+    if (r->dropped_count > 0) {
+        std::println("(dropped={} total_recorded={})", r->dropped_count, r->total_recorded);
+    }
+    return true;
+}
+
 bool PrintModules(WhiskClient& client, bool json_mode) {
     auto r = client.ListModules();
     if (!r) {
@@ -2076,6 +2125,7 @@ void PrintReplHelp() {
     std::println("  .publish <name> <file.wasm>     Publish a compiled WASM module");
     std::println("  .call <mod> <fn> [args]         Invoke a WASM function (JSON, --hex <h>, or --bin <f>)");
     std::println("  .logs <mod> [limit]             Show recent log entries for a WASM module");
+    std::println("  .runs [mod] [limit]             Show recent module/function run metrics");
     std::println("  .delete <name>                  Delete a published WASM module");
     std::println("  .timing [on|off]                Toggle query execution timing display");
     std::println("  .mode [table|json]              Switch output format mode");
@@ -2234,6 +2284,26 @@ int RunRepl(WhiskClient& client, std::string_view host, uint16_t port, bool init
                     }
                     (void)PrintModuleLogs(client, toks[1], limit, json_mode);
                 }
+            } else if (cmd == ".runs") {
+                std::string_view mname;
+                uint32_t limit = 0;
+                if (toks.size() >= 2) {
+                    if (auto p = ParseUintInRange(toks[1], 0, std::numeric_limits<uint32_t>::max());
+                        p && toks.size() == 2) {
+                        limit = static_cast<uint32_t>(*p);
+                    } else {
+                        mname = toks[1];
+                        if (toks.size() >= 3) {
+                            auto p2 = ParseUintInRange(toks[2], 0, std::numeric_limits<uint32_t>::max());
+                            if (!p2) {
+                                std::println(stderr, "error: invalid limit '{}'", toks[2]);
+                                continue;
+                            }
+                            limit = static_cast<uint32_t>(*p2);
+                        }
+                    }
+                }
+                (void)PrintRunLogs(client, mname, limit, json_mode);
             } else if (cmd == ".call") {
                 (void)HandleReplCall(client, trimmed.substr(cmd.size()), json_mode, timing);
             } else if (cmd == ".timing") {
@@ -2380,6 +2450,7 @@ void PrintUsage(std::FILE* out = stdout) {
     std::println(out, "  fetch | pull <module> [out_path] [--meta] [--force]");
     std::println(out, "  call <mod> <fn> [args_json | --hex <hex> | --bin <file>]");
     std::println(out, "  logs <module> [--limit N]");
+    std::println(out, "  runs [module] [--limit N]");
     std::println(out, "  delete-module | delete <name>");
     std::println(out, "");
     std::println(out, "Server admin:");
@@ -2446,6 +2517,8 @@ void PrintSubcommandHelp(std::string_view cmd, std::FILE* out = stdout) {
         std::println(out, "  Invoke an exported WASM function with JSON args (via WHISK_EXPORT_META) or raw WBIN bytes.");
     } else if (cmd == "logs") {
         std::println(out, "usage: whisk logs <module> [--limit N] [--json]");
+    } else if (cmd == "runs") {
+        std::println(out, "usage: whisk runs [module] [--limit N] [--json]");
         std::println(out, "  Fetch recent in-memory log entries (last 1,000) emitted by a WASM module.");
     } else if (cmd == "ping") {
         std::println(out, "usage: whisk ping [--json]");
@@ -3092,7 +3165,7 @@ int main(int argc, char** argv) {
         cmd == "inspect" || cmd == "get" ||
         cmd == "fetch" || cmd == "pull" ||
         cmd == "delete-module" || cmd == "delete" ||
-        cmd == "call" || cmd == "logs" ||
+        cmd == "call" || cmd == "logs" || cmd == "runs" ||
         cmd == "ping" || cmd == "stats" || cmd == "snapshot";
 
     if (!known_server_cmd) {
@@ -3545,6 +3618,44 @@ int main(int argc, char** argv) {
             return 1;
         }
         return PrintModuleLogs(client, *mname, limit, json_mode) ? 0 : 1;
+    }
+
+    if (cmd == "runs") {
+        std::string_view mname;
+        bool has_mname = false;
+        uint32_t limit = 0;
+        for (; i < argc; ++i) {
+            std::string_view flag;
+            std::optional<std::string_view> inline_val;
+            SplitFlagEq(argv[i], flag, inline_val);
+
+            if (flag == "--json") { json_mode = true; continue; }
+            if (flag == "--limit") {
+                auto val = take_sub_val(i, flag, inline_val);
+                if (!val) return 2;
+                auto lim = ParseUintInRange(*val, 0, std::numeric_limits<uint32_t>::max());
+                if (!lim) {
+                    std::println(stderr, "error: invalid --limit '{}'", *val);
+                    return 2;
+                }
+                limit = static_cast<uint32_t>(*lim);
+                continue;
+            }
+            if (flag.starts_with("-")) {
+                std::println(stderr, "error: unknown option '{}' for runs", argv[i]);
+                return 2;
+            }
+            if (!has_mname) { mname = argv[i]; has_mname = true; }
+            else {
+                std::println(stderr, "error: unexpected argument '{}' for runs", argv[i]);
+                return 2;
+            }
+        }
+        WhiskClient client;
+        if (!ConnectAndAuth(client, host, port, token)) {
+            return 1;
+        }
+        return PrintRunLogs(client, mname, limit, json_mode) ? 0 : 1;
     }
 
     if (cmd == "call") {

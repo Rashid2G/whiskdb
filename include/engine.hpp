@@ -11,6 +11,7 @@
 #include "store/datastore.hpp"
 #include "subscription_hub.hpp"
 #include "wasm/module_registry.hpp"
+#include "wasm/run_log_service.hpp"
 #include "wasm/wasm_runtime.hpp"
 
 #ifndef WHISKDB_DISABLE_SQL
@@ -38,6 +39,9 @@ struct EngineOptions {
     idx_t checkpoint_wal_records{100'000}; // 0 disables auto-checkpoint
     WasmConfig wasm_config{};
     std::string admin_token{};
+    bool run_log_enabled{false};
+    uint32_t run_log_ring_capacity{4096};
+    std::string run_log_file{};
 };
 
 struct EngineStats {
@@ -130,7 +134,8 @@ public:
     Result<ModuleInfo> InstallPreparedModule(PreparedModule prepared,
                                              bool defer_strict_push = false,
                                              std::vector<SubscriptionHub::PendingPush>* deferred_pushes = nullptr,
-                                             lsn_t* out_wait_lsn = nullptr);
+                                             lsn_t* out_wait_lsn = nullptr,
+                                             SessionId session_id = 0);
 
     /// Actor-thread direct write/upsert of a PreparedModule with optional preconditions (`WhiskPut` / `_whisk_modules`).
     Result<ModuleDetails> PutPreparedModule(PreparedModule prepared,
@@ -153,6 +158,11 @@ public:
     std::vector<std::string> ListModuleTestFuncs(std::string_view module_name) const;
     Result<std::vector<FuncMeta>> GetModuleFuncMeta(std::string_view module_name) const;
     Result<std::vector<ModuleLogEntry>> GetModuleLogs(std::string_view module_name, uint32_t limit = 0) const;
+    bool RunLogEnabled() const noexcept { return run_log_ != nullptr; }
+    std::vector<RunLogEntry> GetRunLogs(std::string_view module_name = {}, uint32_t limit = 0);
+    RunLogStats GetRunLogStats() const noexcept;
+    uint64_t RunLogDroppedCount() const noexcept;
+    void FlushRunLogs();
     Result<void> DeleteModule(std::string_view name);
     std::vector<ModuleInfo> ListModules() const;
 
@@ -240,6 +250,9 @@ private:
     std::unique_ptr<WasmRuntime> wasm_runtime_;
     std::unique_ptr<ModuleRegistry> module_registry_;
     std::vector<PersistedModuleRecord> deferred_restored_modules_;
+
+    // Opt-in module/function run log service (nullptr when disabled -> zero thread / zero alloc)
+    std::unique_ptr<RunLogService> run_log_;
 
     std::unordered_set<SessionId> admin_sessions_;
     mutable std::mutex tick_cb_mu_;

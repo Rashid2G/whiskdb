@@ -99,6 +99,14 @@ struct PersistentModule {
     std::optional<wasmtime_func_t> result_len_fn;
 };
 
+struct LifecycleHookRun {
+    bool ran{false};
+    bool is_update{false};
+    int64_t timestamp_us{0};
+    uint64_t exec_us{0};
+    ErrorCode error_code{ErrorCode::Ok};
+};
+
 struct ModuleInfo {
     std::string name;
     int64_t version{1};
@@ -167,12 +175,15 @@ public:
     Result<PreparedModule> PreparePublish(std::string_view name, std::span<const uint8_t> wasm_bytes) const;
 
     /// Fast actor-thread installation of a PreparedModule: instantiates, runs __init__/__update__, and caches.
-    Result<ModuleInfo> InstallPrepared(Datastore& db, PreparedModule prepared);
+    Result<ModuleInfo> InstallPrepared(Datastore& db,
+                                       PreparedModule prepared,
+                                       LifecycleHookRun* hook_run = nullptr);
 
     /// Fast actor-thread installation with optional create/update/version precondition checks.
     Result<ModuleDetails> InstallPreparedWithOptions(Datastore& db,
                                                      PreparedModule prepared,
-                                                     const ModulePutOptions& opts);
+                                                     const ModulePutOptions& opts,
+                                                     LifecycleHookRun* hook_run = nullptr);
 
     /// Returns full details (metadata, func_metas, hooks, runtime stats, optional .wasm bytes) of a module.
     Result<ModuleDetails> GetDetails(std::string_view name, bool include_wasm = true) const;
