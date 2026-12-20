@@ -13,7 +13,7 @@ This walkthrough takes you from a fresh server start to scaffolding a presence-a
 
 ## 1. Start `whiskdb` with Admin Token Auth
 
-Start a server with an optional static admin token protecting destructive operations (`DropTable`, `TableClear`, `DropIndex`, `AlterTable`, `WhiskPublish`, `WhiskDelete`, `Snapshot`, and SQL `DROP TABLE` / `TRUNCATE` / `ALTER TABLE` / `DROP INDEX`):
+Start a server with an optional static admin token protecting destructive operations (`DropTable`, `TableClear`, `DropIndex`, `AlterTable`, `WhiskPublish`, `WhiskPut`, `WhiskDelete`, `Snapshot`, writes to `_whisk_modules`, and SQL `DROP TABLE` / `TRUNCATE` / `ALTER TABLE` / `DROP INDEX`):
 
 ```bash
 ./build/release/whiskdb \

@@ -19,7 +19,7 @@ whiskdb [--config <file>] [--data-dir <dir>] [--host <ip>] [--port <n>] [--durab
 | `--host <ip>` | `0.0.0.0` | TCP/WebSocket bind address. |
 | `--port <n>` | `8080` | Single-port TCP/WebSocket listen port (`0`–`65535`; `0` picks an ephemeral port). |
 | `--durability <mode>` | `relaxed` | Durability mode: `strict`, `relaxed`, or `ephemeral`. |
-| `--admin-token <tok>` | `WHISKDB_ADMIN_TOKEN` / unset | Optional static admin token protecting `DropTable`, `TableClear`, `DropIndex`, `AlterTable`, `WhiskPublish`, `WhiskDelete`, `Snapshot`, and SQL `DROP TABLE` / `TRUNCATE` / `ALTER TABLE` / `DROP INDEX`. |
+| `--admin-token <tok>` | `WHISKDB_ADMIN_TOKEN` / unset | Optional static admin token protecting `DropTable`, `TableClear`, `DropIndex`, `AlterTable`, `WhiskPublish`, `WhiskPut`, `WhiskDelete`, `Snapshot`, writes to `_whisk_modules`, and SQL `DROP TABLE` / `TRUNCATE` / `ALTER TABLE` / `DROP INDEX`. |
 | `-v`, `--version` | — | Print server version (`whiskdb 0.2.0`) and exit. |
 | `-h`, `--help` | — | Show usage information and exit. |
 
@@ -45,9 +45,25 @@ wasm_max_exec_ms = 5000
 wasm_enable_fuel = false
 wasm_max_fuel = 100000000
 
+# Optional module/function run logging (disabled by default; zero hot-path overhead when disabled)
+# run_log_enabled = false
+# run_log_ring_capacity = 4096
+# run_log_file = ""
+
 # Optional static admin token (empty/unset disables auth for backwards compatibility)
 # admin_token = "change-me"
 ```
+
+Alternatively, run logging may be configured via a `[run_log]` TOML subtable (`enabled`, `ring_capacity`, `file`).
+
+### Module Run Logging (`RunLogService`)
+
+WhiskDB includes an opt-in, zero-allocation, lock-free SPSC run logging service (`run_log_enabled = false` by default):
+
+- **Zero overhead when disabled**: When `run_log_enabled = false`, no ring buffer or background thread is created.
+- **Lock-free hot path**: When enabled, the Engine Actor writes fixed-size records into a pre-allocated power-of-2 SPSC ring buffer (`run_log_ring_capacity`, default `4096`) without locking, allocating, or performing I/O; a dedicated background consumer thread drains entries into an in-memory history ring and optionally appends JSONL lines to `run_log_file`.
+- **Recorded fields**: `timestamp_us`, `module`, `func`, `trigger` (`call`, `init`, `update`, `on_connect`, `on_disconnect`, `tick`, `test`), `exec_us`, `outcome` (`Success`, `Failed`, `Terminated`), `error_code`, `session_id`, and `committed_lsn`.
+- **Querying**: Inspect recent runs via `whisk runs [module] [--limit N] [--json]`, REPL `.runs [mod] [limit]`, wire opcode `WhiskRunLogs (0x28)`, `WhiskClient::GetRunLogs(...)`, or embedded `Engine::GetRunLogs` / `GetRunLogStats` / `RunLogDroppedCount` / `FlushRunLogs`.
 
 ### Durability Modes
 
@@ -140,6 +156,7 @@ The `whisk` CLI connects to `whiskdb` over binary TCP and also provides offline 
 | `fetch` *(alias `pull`)* | `whisk fetch <module> [out_path] [--meta] [--force]` | Download a published module's compiled `.wasm` binary (and optional `.meta.json`) locally. |
 | `call` | `whisk call <mod> <fn> [args_json \| --hex <hex> \| --bin <file>]` | Invoke an exported Whisk function with typed JSON args (via `WHISK_EXPORT_META`) or raw WBIN (`--hex` / `--bin`). |
 | `logs` | `whisk logs <module> [--limit N]` | Fetch recent log entries (`whisk::Log*`) from the module's 1,000-entry ring buffer. |
+| `runs` | `whisk runs [module] [--limit N] [--json]` | Fetch recent module/function run metrics from `RunLogService` (when `run_log_enabled = true`). |
 | `delete-module` *(alias `delete`)* | `whisk delete-module <name>` | Delete a published WASM module from the server. |
 
 ### Server Admin
@@ -189,6 +206,7 @@ SQL statements terminate with `;` (multi-line input continues with `-> `). Meta-
 | `.publish <name> <file.wasm>` | Publish a compiled WASM module. |
 | `.call <mod> <fn> [args]` | Invoke a WASM function (JSON, `--hex <h>`, or `--bin <f>`). |
 | `.logs <mod> [limit]` | Show recent in-memory log entries for a WASM module. |
+| `.runs [mod] [limit]` | Show recent module/function run metrics. |
 | `.delete <name>` | Delete a published WASM module. |
 | `.timing [on\|off]` | Toggle query execution timing display. |
 | `.mode [table\|json]` | Switch output format mode between ASCII table and JSON. |
@@ -221,6 +239,13 @@ w.WriteF32(4.0f);
 (void)db.RowInsert(schema->id, row);
 
 auto sql_res = db.ExecuteSql("SELECT * FROM drones;");
+
+// Optional module & observability helpers:
+// auto all_tables = db.ListSchema(/*include_system=*/true);
+// auto mod_detail = db.GetModule("my_mod", /*include_wasm=*/true);
+// auto put_detail = db.PutModule("my_mod", wasm_bytes, {.update_only = true});
+// auto run_logs   = db.GetRunLogs("my_mod", /*limit=*/50);
+
 db.Close();
 ```
 

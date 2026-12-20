@@ -124,7 +124,7 @@ Notation used throughout this spec:
 
 ## 3. Opcodes (`0x01..0x31`)
 
-### Summary Table (All 29 Opcodes)
+### Summary Table (All 30 Opcodes)
 
 #### Control, Schema & SQL (`0x01..0x0B`)
 
@@ -155,7 +155,7 @@ Notation used throughout this spec:
 | `RowsUpdateBatch` | `0x16` | `[u32 table_id][u32 index_id][bytes packed_rows]` | `[u32 updated_count]` |
 | `TableClear` | `0x17` | `[u32 table_id]` | *(empty)* *(requires admin auth when `admin_token` is set)* |
 
-#### WASM Modules (`0x20..0x27`)
+#### WASM Modules (`0x20..0x28`)
 
 | Opcode | Code | Request Payload (WBIN) | Reply Payload (WBIN) |
 | :--- | :---: | :--- | :--- |
@@ -167,12 +167,13 @@ Notation used throughout this spec:
 | `WhiskLogs` | `0x25` | `[str module_name][u32 limit (optional, 0 = all)]` | `[u32 count]([i64 timestamp_ms][u8 level][str message])*` *(see §4.6)* |
 | `WhiskGet` | `0x26` | `[str module_name][u8 flags (optional, default 0x01 = include wasm_bytes)]` | `[ModuleDetails]` *(see §4.7)* |
 | `WhiskPut` | `0x27` | `[str module_name][bytes wasm_bytes][u8 flags (optional)][i64 expected_version (if flags & 0x04)]` | `[ModuleDetails]` *(requires admin auth when `admin_token` is set; see §4.8)* |
+| `WhiskRunLogs` | `0x28` | `[str module_name (empty = all)][u32 limit (optional, 0 = all)]` | `[u8 enabled][u64 total_recorded][u64 dropped_count][u32 count][RunLogEntry * count]` *(see §4.9)* |
 
 #### Real-Time Subscriptions (`0x30..0x31`)
 
 | Opcode | Code | Request Payload (WBIN) | Reply Payload (WBIN) |
 | :--- | :---: | :--- | :--- |
-| `Subscribe` | `0x30` | `[u8 flags (bit0=snapshot)][u8 by_name][u32 table_id \| str table_name]` | `[u32 table_id][u64 snapshot_lsn]` *(followed by `TableSnapshot` push if bit0 set; see §4.7)* |
+| `Subscribe` | `0x30` | `[u8 flags (bit0=snapshot)][u8 by_name][u32 table_id \| str table_name]` | `[u32 table_id][u64 snapshot_lsn]` *(followed by `TableSnapshot` push if bit0 set; see §4.11)* |
 | `Unsubscribe` | `0x31` | `[u32 table_id]` | *(empty)* |
 
 ---
@@ -233,7 +234,7 @@ Notation used throughout this spec:
 
 ### 4.4 `Auth (0x0B)`
 
-Authenticates the current session against the server's configured `admin_token`. When `admin_token` is unset/empty, `Auth` succeeds immediately as a no-op; when set, `DropTable`, `TableClear`, `DropIndex`, `AlterTable`, `Snapshot`, `WhiskPublish`, `WhiskDelete`, and SQL `DROP TABLE` / `TRUNCATE` / `ALTER TABLE` / `DROP INDEX` return `ErrorCode::AccessDenied (19)` until the session authenticates with a matching token.
+Authenticates the current session against the server's configured `admin_token`. When `admin_token` is unset/empty, `Auth` succeeds immediately as a no-op; when set, `DropTable`, `TableClear`, `DropIndex`, `AlterTable`, `Snapshot`, `WhiskPublish`, `WhiskPut`, `WhiskDelete`, writes to `_whisk_modules`, and SQL `DROP TABLE` / `TRUNCATE` / `ALTER TABLE` / `DROP INDEX` return `ErrorCode::AccessDenied (19)` until the session authenticates with a matching token.
 
 **Request:**
 ```text
@@ -335,20 +336,50 @@ Direct write/upsert of a compiled WASM module with optional preconditions (`crea
 
 **Reply:** `[ModuleDetails]` (same layout as §4.7).
 
-### 4.9 Synced System Table: `_whisk_modules`
+### 4.9 `WhiskRunLogs (0x28)`
 
-For Studio GUIs and SQL clients, WhiskDB exposes a live, engine-managed system table named `_whisk_modules` (reserved `table_id = 0xFFFF0000`, primary key index `index_id = 0xFFFF0001` on `name`).
+Fetches recent module/function execution metrics captured by the opt-in lock-free `RunLogService` (disabled by default via `run_log_enabled = false`). When run logging is disabled, the reply succeeds with `enabled = 0`, `total_recorded = 0`, `dropped_count = 0`, and `count = 0`.
+
+**Request:**
+```text
+[str module_name]        // empty string returns runs across all modules
+[u32 LE limit]           // optional; 0 returns all buffered matching entries (chronological order)
+```
+
+**Reply:**
+```text
+[u8  enabled]            // 0 = disabled, 1 = enabled
+[u64 LE total_recorded]  // total run records drained since server start
+[u64 LE dropped_count]   // records dropped if the lock-free SPSC ring overflowed
+[u32 LE count]
+  for each entry in 0 .. count - 1:
+    [i64 LE timestamp_us]   // Unix epoch microseconds
+    [str module_name]
+    [str func_name]
+    [u8  trigger]           // 0=call, 1=init, 2=update, 3=on_connect, 4=on_disconnect, 5=tick, 6=test
+    [u64 LE exec_us]        // execution duration in microseconds
+    [u8  outcome]           // 0=Success, 1=Failed, 2=Terminated
+    [u16 LE error_code]     // ErrorCode numeric value (0 = Ok)
+    [u64 LE session_id]     // caller SessionId (0 for internal/tick/embedded runs)
+    [u64 LE committed_lsn]  // committed LSN (0 if no state mutation committed)
+```
+
+- `outcome = Terminated (2)` classifies execution terminations (`WasmTrap`, `Timeout`, `WasmFuelExhausted`, `WasmMemoryOutOfBounds`); `outcome = Failed (1)` classifies all other non-`Ok` errors.
+
+### 4.10 Synced System Table: `_whisk_modules`
+
+For Studio GUIs and SQL clients, WhiskDB exposes a live, engine-managed system table named `_whisk_modules` (reserved `table_id = 0xFFFF0000`, primary key index `index_id = 0xFFFF0001` on `name`). It is automatically synchronized on every module publish, put, update, delete, WAL/snapshot recovery, and tick-schedule update.
 
 - **Discovery**: Pass `[u8 0x01]` (`include_system`) to `ListSchema (0x03)` or run SQL `SHOW SYSTEM TABLES`. Omitting flags on `ListSchema` (and SQL `SHOW TABLES`) returns only user tables for full backwards compatibility.
 - **Schema** (12 non-nullable columns, 0 null-bitmap bytes):
   `name (String PK)`, `version (I64)`, `sha256 (String)`, `updated_at_us (I64)`, `wasm_size (U64)`, `linear_memory_bytes (U64)`, `tick_interval_ms (U64)`, `hook_flags (U32)`, `exported_funcs (String JSON)`, `test_funcs (String JSON)`, `func_metas (String JSON)`, `wasm_bytes (Bytes)`.
-- **Direct Reads & Subscriptions**: Supports `TableScan`, `Subscribe` / `SubscribeByName("_whisk_modules", true)` (receiving an initial `TableSnapshot` and live `TableDelta` pushes on every module publish, put, update, or delete), and SQL `SELECT` / `DESCRIBE` / `SHOW INDEXES` / `SHOW CREATE TABLE` / `EXPLAIN`.
+- **Direct Reads & Subscriptions**: Supports `TableScan`, `Subscribe` / `SubscribeByName("_whisk_modules", true)` (receiving an initial `TableSnapshot` and live `TableDelta` pushes on every module publish, put, update, delete, or tick-schedule change), and SQL `SELECT` / `DESCRIBE` / `SHOW INDEXES` / `SHOW CREATE TABLE` / `EXPLAIN`.
 - **Direct Writes** *(require admin auth when `admin_token` is configured)*:
   - Wire CRUD: `RowInsert` (create-only), `RowUpdate` (update-only via `pk__whisk_modules`), `RowDelete` (delete by `name`), `RowsInsertBatch`, and `RowsUpdateBatch` compile/install or remove the underlying module and persist to WAL.
   - SQL: `INSERT INTO _whisk_modules (name, wasm_bytes) VALUES ('mod', X'...')`, `UPDATE _whisk_modules SET wasm_bytes = X'...' WHERE name = 'mod'`, and `DELETE FROM _whisk_modules WHERE name = 'mod'`.
   - Schema DDL (`DROP TABLE`, `ALTER TABLE`, `TRUNCATE`, `CREATE/DROP INDEX`) on `_whisk_modules` is rejected with `AccessDenied`.
 
-### 4.10 `Subscribe (0x30)` & `Unsubscribe (0x31)`
+### 4.11 `Subscribe (0x30)` & `Unsubscribe (0x31)`
 
 **`Subscribe (0x30)` Request:**
 ```text
