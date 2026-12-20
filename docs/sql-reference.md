@@ -150,11 +150,25 @@ Supported in `SELECT` over an entire table (or filtered `WHERE` subset):
 
 | Statement | Output |
 |---|---|
-| `SHOW TABLES;` | Lists `id`, `name`, `rows`, `columns`, `indexes` for all tables. |
+| `SHOW TABLES;` | Lists `id`, `name`, `rows`, `columns`, `indexes` for all user tables. |
+| `SHOW SYSTEM TABLES;` | Lists engine-managed system tables (currently `_whisk_modules`). |
 | `SHOW INDEXES [FROM \| ON] table;` | Lists `id`, `name`, `column`, `kind` for a table's indexes. |
 | `SHOW CREATE TABLE table;` | Reconstructs the `CREATE TABLE` and secondary `CREATE INDEX` DDL. |
 | `DESCRIBE table;` / `DESC table;` | Lists `column`, `type`, `nullable`, `primary_key`, `auto_inc`. |
 | `EXPLAIN SELECT \| UPDATE \| DELETE ...;` | Shows the planner's access path (`FullTableScan`, `IndexPoint`, `IndexRange`), index predicate, residual filter, projection/aggregate, sort, and limit steps. |
+
+---
+
+## System Tables (`_whisk_modules`)
+
+WhiskDB exposes a live, engine-managed system table named `_whisk_modules` (`table_id = 0xFFFF0000`, primary key index `pk__whisk_modules` with `index_id = 0xFFFF0001` on `name`) that stays synchronized with published WASM modules across publish, put, update, delete, recovery, and tick-schedule changes.
+
+- **Read & Introspection**: `SHOW SYSTEM TABLES;`, `DESCRIBE _whisk_modules;`, `SHOW INDEXES FROM _whisk_modules;`, `SHOW CREATE TABLE _whisk_modules;`, `SELECT ... FROM _whisk_modules ...;`, and `EXPLAIN SELECT ... FROM _whisk_modules;`.
+- **DML Writes** *(require admin auth when `admin_token` is configured)*:
+  - `INSERT INTO _whisk_modules (name, wasm_bytes) VALUES ('mod', X'...');` (create-only)
+  - `UPDATE _whisk_modules SET wasm_bytes = X'...' WHERE name = 'mod';` (update-only)
+  - `DELETE FROM _whisk_modules WHERE name = 'mod';`
+- **DDL Protection**: `DROP TABLE`, `ALTER TABLE`, `TRUNCATE`, `CREATE INDEX`, and `DROP INDEX` on `_whisk_modules` are rejected with `AccessDenied`.
 
 ---
 

@@ -47,7 +47,7 @@ WhiskDB v2 runs a lean, lock-free single-writer actor model with zero SQLite dep
 ### Key Subsystems
 
 - **Paged State Engine (`include/store/`, `src/store/`)**: 64 KiB dual-growing `Page`s (fixed slots grow up, 64-byte varlen granules grow down), content-addressed `BlobStore`, `TypedIndex` (`UniqueDirect`, `UniqueHash`, `Hash`, `UniqueBTree`, `BTree`), and `TxDiff` physical deltas.
-- **Direct WASM Runtime (`include/wasm/`, `src/wasm/`, `include/sdk/`)**: `libwasmtime` Cranelift JIT (`OptLevel::Speed` + SIMD + bulk-memory) with `.cwasm` caching, persistent warm instances, epoch interruption, optional fuel metering, and direct zero-SQL host ABI imports (`whisk` module).
+- **Direct WASM Runtime (`include/wasm/`, `src/wasm/`, `include/sdk/`)**: `libwasmtime` Cranelift JIT (`OptLevel::Speed` + SIMD + bulk-memory) with `.cwasm` caching, persistent warm instances, epoch interruption, optional fuel metering, direct zero-SQL host ABI imports (`whisk` module), live-synced `_whisk_modules` system table, and an opt-in lock-free SPSC `RunLogService` (`Engine::GetRunLogs`, `GetRunLogStats`, `RunLogDroppedCount`, `FlushRunLogs`).
 - **Isolated SQL Frontend (`include/sql/`, `src/sql/`)**: Zero-dependency lexer, Pratt parser, index-aware planner, and executor on top of `Datastore` (zero SQLite3; omit at compile time with `-DWHISKDB_DISABLE_SQL`).
 - **Durability (`include/storage/`, `src/storage/`)**: CRC32-verified physical WAL segments and incremental 64 KiB page snapshots.
 - **Single-Port Server (`include/network/`, `src/network/`)**: Standalone Asio server auto-detecting raw Binary TCP and RFC 6455 Binary WebSockets on one port, with non-blocking `Strict` durability hold queue.

@@ -35,9 +35,9 @@ bash scripts/demo.sh
 
 - **[End-to-End Tutorial](tutorial.md)** — Start `whiskdb`, scaffold and live-reload a WASM module with `whisk dev`, stream live subscriptions, and connect from C++.
 - **[User Guide](user-guide.md)** — Running `whiskdb`, `config.toml`, admin token auth, `/health`, durability modes, Docker Compose, and full `whisk` CLI & REPL reference.
-- **[SQL Reference](sql-reference.md)** — Isolated SQL dialect: types, DDL (`ALTER TABLE`, `DROP INDEX`), DML, DQL (aggregates, `ORDER BY`, `LIMIT`/`OFFSET`, `DISTINCT`), `SHOW`/`DESCRIBE`/`EXPLAIN`, and intentional non-goals.
+- **[SQL Reference](sql-reference.md)** — Isolated SQL dialect: types, DDL (`ALTER TABLE`, `DROP INDEX`), DML, DQL (aggregates, `ORDER BY`, `LIMIT`/`OFFSET`, `DISTINCT`), `SHOW [SYSTEM] TABLES`/`DESCRIBE`/`EXPLAIN`, `_whisk_modules`, and intentional non-goals.
 - **[Guest SDK v2](guest-sdk-v2.md)** — Writing freestanding C++23 Whisk modules with `whisk_guest.hpp`, `whisk.toml` manifest schema, lifecycle/tick hooks, caller identity, Host ABI reference, and sandbox guarantees.
-- **[Wire Protocol v2](wire-protocol-v2.md)** — Single-port TCP/WebSocket framing, HTTP `/health`, WBIN primitives & packed rows, all 27 opcodes (`0x01`–`0x31`), push events, and error codes.
+- **[Wire Protocol v2](wire-protocol-v2.md)** — Single-port TCP/WebSocket framing, HTTP `/health`, WBIN primitives & packed rows, all 30 opcodes (`0x01`–`0x31`), `_whisk_modules`, push events, and error codes.
 - **[Development](development.md)** — v0.2.0 actor architecture, build & test commands, sanitizers, benchmarks, and repository layout.
 - **[Developer Guide](developer-guide.md)** — C++23 coding standards, `Result<T>` / `D_ASSERT` conventions, and contributing workflow.
 - **[Engineering Audit (v0.1.0 Archive)](engineering-audit.md)** — Historical v0.1.0 SQLite-era hardening audit (archived for reference).
