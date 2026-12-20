@@ -342,15 +342,82 @@ Result<PreparedModule> ModuleRegistry::PreparePublish(std::string_view name,
     };
 }
 
-Result<ModuleInfo> ModuleRegistry::InstallPrepared(Datastore& db, PreparedModule prepared) {
+ModuleDetails ModuleRegistry::BuildDetails(const PersistentModule& mod, bool include_wasm) {
+    uint8_t hooks = 0;
+    if (mod.init_fn.has_value())          hooks |= kHookInit;
+    if (mod.update_fn.has_value())        hooks |= kHookUpdate;
+    if (mod.on_connect_fn.has_value())    hooks |= kHookOnConnect;
+    if (mod.on_disconnect_fn.has_value()) hooks |= kHookOnDisconnect;
+    if (mod.tick_fn.has_value())          hooks |= kHookTick;
+    if (mod.has_direct_abi_ptrs)          hooks |= kAbiDirectPtrs;
+
+    uint64_t linear_mem = 0;
+    if (mod.instantiated && mod.call_ctx && mod.call_ctx->has_memory) {
+        linear_mem = mod.call_ctx->mem_size;
+    }
+
+    ModuleDetails details{
+        .name = mod.name,
+        .version = mod.version,
+        .sha256 = mod.sha256,
+        .updated_at_us = mod.updated_at_us,
+        .wasm_size = mod.wasm_bytes.size(),
+        .linear_memory_bytes = linear_mem,
+        .tick_interval_ms = mod.tick_interval_ms,
+        .hook_flags = hooks,
+        .exported_funcs = mod.exported_funcs,
+        .test_funcs = mod.test_funcs,
+        .func_metas = mod.func_metas,
+        .wasm_bytes = include_wasm ? mod.wasm_bytes : std::vector<uint8_t>{},
+    };
+    return details;
+}
+
+Result<ModuleDetails> ModuleRegistry::GetDetails(std::string_view name, bool include_wasm) const {
+    const PersistentModule* mod = Find(name);
+    if (!mod) {
+        return MAKE_ERROR(ErrorCode::NotFound, "Whisk module '{}' not found", name);
+    }
+    return BuildDetails(*mod, include_wasm);
+}
+
+Result<ModuleDetails> ModuleRegistry::InstallPreparedWithOptions(Datastore& db,
+                                                                 PreparedModule prepared,
+                                                                 const ModulePutOptions& opts) {
     if (prepared.name.empty()) {
         return MAKE_ERROR(ErrorCode::InvalidArgument, "Module name cannot be empty");
     }
     if (!prepared.compiled.module || !prepared.compiled.instance_pre) {
         return MAKE_ERROR(ErrorCode::InvalidArgument, "PreparedModule is empty or already moved");
     }
+    if (opts.create_only && opts.update_only) {
+        return MAKE_ERROR(ErrorCode::InvalidArgument,
+                          "ModulePutOptions cannot set both create_only and update_only");
+    }
 
     PersistentModule* existing = Find(prepared.name);
+    if (opts.create_only && existing != nullptr) {
+        return MAKE_ERROR(ErrorCode::AlreadyExists,
+                          "Whisk module '{}' already exists", prepared.name);
+    }
+    if (opts.update_only && existing == nullptr) {
+        return MAKE_ERROR(ErrorCode::NotFound,
+                          "Whisk module '{}' not found", prepared.name);
+    }
+    if (opts.expected_version.has_value()) {
+        if (existing == nullptr) {
+            if (*opts.expected_version != 0) {
+                return MAKE_ERROR(ErrorCode::NotFound,
+                                  "Whisk module '{}' not found (expected version {})",
+                                  prepared.name, *opts.expected_version);
+            }
+        } else if (existing->version != *opts.expected_version) {
+            return MAKE_ERROR(ErrorCode::AlreadyExists,
+                              "Version conflict for module '{}': expected v{}, actual v{}",
+                              prepared.name, *opts.expected_version, existing->version);
+        }
+    }
+
     const bool is_update = (existing != nullptr);
     const int64_t next_version = existing ? (existing->version + 1) : 1;
     const uint64_t prev_tick_ms = existing ? existing->tick_interval_ms : 0;
@@ -364,7 +431,7 @@ Result<ModuleInfo> ModuleRegistry::InstallPrepared(Datastore& db, PreparedModule
     mod->module = std::move(prepared.compiled.module);
     mod->instance_pre = std::move(prepared.compiled.instance_pre);
     if (existing) {
-        mod->logs = std::move(existing->logs);
+        mod->logs = existing->logs;
     }
 
     if (auto r = InstantiateInto(*mod); !r) return std::unexpected(r.error());
@@ -383,22 +450,28 @@ Result<ModuleInfo> ModuleRegistry::InstallPrepared(Datastore& db, PreparedModule
         mod->call_ctx->pending_tick_interval_ms = 0;
     }
 
-    ModuleInfo info{
-        .name = mod->name,
-        .version = mod->version,
-        .sha256 = mod->sha256,
-        .exported_funcs = mod->exported_funcs,
-        .updated_at_us = mod->updated_at_us,
-        .test_funcs = mod->test_funcs,
-        .func_metas = mod->func_metas,
-    };
-
-    if (auto* slot = modules_.Find(std::string_view(info.name))) {
+    ModuleDetails details = BuildDetails(*mod, opts.return_wasm);
+    const std::string key = mod->name;
+    if (auto* slot = modules_.Find(std::string_view(key))) {
         *slot = std::move(mod);
     } else {
-        modules_.Emplace(info.name, std::move(mod));
+        modules_.Emplace(key, std::move(mod));
     }
-    return info;
+    return details;
+}
+
+Result<ModuleInfo> ModuleRegistry::InstallPrepared(Datastore& db, PreparedModule prepared) {
+    auto details = InstallPreparedWithOptions(db, std::move(prepared), ModulePutOptions{});
+    if (!details) return std::unexpected(details.error());
+    return ModuleInfo{
+        .name = std::move(details->name),
+        .version = details->version,
+        .sha256 = std::move(details->sha256),
+        .exported_funcs = std::move(details->exported_funcs),
+        .updated_at_us = details->updated_at_us,
+        .test_funcs = std::move(details->test_funcs),
+        .func_metas = std::move(details->func_metas),
+    };
 }
 
 Result<ModuleInfo> ModuleRegistry::Publish(Datastore& db, std::string_view name,

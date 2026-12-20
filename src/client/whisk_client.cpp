@@ -130,8 +130,13 @@ Result<EngineStats> WhiskClient::Stats() {
     return st;
 }
 
-Result<std::vector<TableSchema>> WhiskClient::ListSchema() {
-    auto r = SendChecked(Opcode::ListSchema);
+Result<std::vector<TableSchema>> WhiskClient::ListSchema(bool include_system) {
+    std::vector<uint8_t> buf;
+    if (include_system) {
+        WbinWriter w(buf);
+        w.WriteU8(0x01);
+    }
+    auto r = SendChecked(Opcode::ListSchema, std::move(buf));
     if (!r) return std::unexpected(r.error());
     WbinReader rd(r->payload);
     uint32_t cnt = 0;
@@ -424,6 +429,115 @@ Result<ModuleInfo> WhiskClient::PublishModule(std::string_view name, std::span<c
         info.exported_funcs.emplace_back(fn);
     }
     return info;
+}
+
+namespace {
+
+Result<ModuleDetails> DecodeModuleDetailsPayload(std::span<const uint8_t> payload) {
+    WbinReader rd(payload);
+    ModuleDetails d;
+    std::string_view mn, sha;
+    uint32_t fcnt = 0, tcnt = 0, mcnt = 0;
+    if (!rd.ReadStringView(mn) || !rd.ReadI64(d.version) || !rd.ReadStringView(sha) ||
+        !rd.ReadI64(d.updated_at_us) || !rd.ReadU64(d.wasm_size) ||
+        !rd.ReadU64(d.linear_memory_bytes) || !rd.ReadU64(d.tick_interval_ms) ||
+        !rd.ReadU8(d.hook_flags) || !rd.ReadU32(fcnt)) {
+        return MAKE_ERROR(ErrorCode::ProtocolError, "Truncated ModuleDetails reply header");
+    }
+    d.name = std::string(mn);
+    d.sha256 = std::string(sha);
+    d.exported_funcs.reserve(fcnt);
+    for (uint32_t i = 0; i < fcnt; ++i) {
+        std::string_view fn;
+        if (!rd.ReadStringView(fn)) {
+            return MAKE_ERROR(ErrorCode::ProtocolError, "Truncated exported func in ModuleDetails");
+        }
+        d.exported_funcs.emplace_back(fn);
+    }
+    if (!rd.ReadU32(tcnt)) {
+        return MAKE_ERROR(ErrorCode::ProtocolError, "Truncated test func count in ModuleDetails");
+    }
+    d.test_funcs.reserve(tcnt);
+    for (uint32_t i = 0; i < tcnt; ++i) {
+        std::string_view fn;
+        if (!rd.ReadStringView(fn)) {
+            return MAKE_ERROR(ErrorCode::ProtocolError, "Truncated test func in ModuleDetails");
+        }
+        d.test_funcs.emplace_back(fn);
+    }
+    if (!rd.ReadU32(mcnt)) {
+        return MAKE_ERROR(ErrorCode::ProtocolError, "Truncated func_meta count in ModuleDetails");
+    }
+    d.func_metas.reserve(mcnt);
+    for (uint32_t i = 0; i < mcnt; ++i) {
+        std::string_view fname;
+        uint8_t nargs = 0;
+        if (!rd.ReadStringView(fname) || !rd.ReadU8(nargs)) {
+            return MAKE_ERROR(ErrorCode::ProtocolError, "Truncated FuncMeta entry in ModuleDetails");
+        }
+        FuncMeta fm;
+        fm.name = std::string(fname);
+        fm.args.reserve(nargs);
+        for (uint8_t a = 0; a < nargs; ++a) {
+            std::string_view aname;
+            uint8_t ctype = 0;
+            if (!rd.ReadStringView(aname) || !rd.ReadU8(ctype) || !IsValidColumnTypeU8(ctype)) {
+                return MAKE_ERROR(ErrorCode::ProtocolError, "Malformed FuncArgMeta in ModuleDetails");
+            }
+            fm.args.push_back(FuncArgMeta{std::string(aname), static_cast<ColumnType>(ctype)});
+        }
+        uint8_t has_ret = 0;
+        if (!rd.ReadU8(has_ret)) {
+            return MAKE_ERROR(ErrorCode::ProtocolError, "Truncated FuncMeta return flag in ModuleDetails");
+        }
+        if (has_ret != 0) {
+            uint8_t rtype = 0;
+            if (!rd.ReadU8(rtype) || !IsValidColumnTypeU8(rtype)) {
+                return MAKE_ERROR(ErrorCode::ProtocolError, "Malformed FuncMeta return type in ModuleDetails");
+            }
+            fm.return_type = static_cast<ColumnType>(rtype);
+        }
+        d.func_metas.push_back(std::move(fm));
+    }
+    std::span<const uint8_t> wasm_sp;
+    if (!rd.ReadBytesSpan(wasm_sp)) {
+        return MAKE_ERROR(ErrorCode::ProtocolError, "Truncated wasm_bytes in ModuleDetails");
+    }
+    d.wasm_bytes.assign(wasm_sp.begin(), wasm_sp.end());
+    return d;
+}
+
+} // namespace
+
+Result<ModuleDetails> WhiskClient::GetModule(std::string_view name, bool include_wasm) {
+    std::vector<uint8_t> buf;
+    WbinWriter w(buf);
+    w.WriteString(name);
+    w.WriteU8(include_wasm ? 0x01 : 0x00);
+    auto r = SendChecked(Opcode::WhiskGet, std::move(buf));
+    if (!r) return std::unexpected(r.error());
+    return DecodeModuleDetailsPayload(r->payload);
+}
+
+Result<ModuleDetails> WhiskClient::PutModule(std::string_view name,
+                                             std::span<const uint8_t> wasm_bytes,
+                                             ModulePutOptions opts) {
+    std::vector<uint8_t> buf;
+    WbinWriter w(buf);
+    w.WriteString(name);
+    w.WriteBytes(wasm_bytes);
+    uint8_t flags = 0;
+    if (opts.create_only) flags |= kPutCreateOnly;
+    if (opts.update_only) flags |= kPutUpdateOnly;
+    if (opts.expected_version.has_value()) flags |= kPutCheckVersion;
+    if (opts.return_wasm) flags |= kPutReturnWasm;
+    w.WriteU8(flags);
+    if (opts.expected_version.has_value()) {
+        w.WriteI64(*opts.expected_version);
+    }
+    auto r = SendChecked(Opcode::WhiskPut, std::move(buf));
+    if (!r) return std::unexpected(r.error());
+    return DecodeModuleDetailsPayload(r->payload);
 }
 
 Result<std::vector<uint8_t>> WhiskClient::CallWhisk(std::string_view module_name,

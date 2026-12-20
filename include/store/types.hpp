@@ -24,6 +24,26 @@ inline constexpr TableId kInvalidTableId = std::numeric_limits<TableId>::max();
 inline constexpr IndexId kInvalidIndexId = std::numeric_limits<IndexId>::max();
 inline constexpr ColId kInvalidColId = std::numeric_limits<ColId>::max();
 
+/// Reserved TableId / IndexId range for engine-managed system tables (e.g. `_whisk_modules`).
+inline constexpr TableId kSystemTableIdBase = 0xFFFF0000u;
+inline constexpr TableId kSystemModulesTableId = kSystemTableIdBase + 0u;
+inline constexpr IndexId kSystemModulesPkIndexId = 0xFFFF0001u;
+inline constexpr std::string_view kSystemModulesTableName = "_whisk_modules";
+
+constexpr bool IsSystemTableId(TableId id) noexcept {
+    return id >= kSystemTableIdBase && id != kInvalidTableId;
+}
+
+constexpr bool IsReservedSystemTableName(std::string_view name) noexcept {
+    if (name.size() != kSystemModulesTableName.size()) return false;
+    for (size_t i = 0; i < name.size(); ++i) {
+        char a = name[i];
+        if (a >= 'A' && a <= 'Z') a = static_cast<char>(a + ('a' - 'A'));
+        if (a != kSystemModulesTableName[i]) return false;
+    }
+    return true;
+}
+
 /// SquashedOffset differentiates committed state vs active transaction overlay.
 enum class SquashedOffset : uint8_t {
     TxState = 0,

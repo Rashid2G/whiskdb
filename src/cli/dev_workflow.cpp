@@ -980,12 +980,26 @@ Result<BuildResult> BuildProject(
         resolved_target = resolved_target.has_parent_path() ? resolved_target.parent_path() : std::filesystem::path(".");
     }
 
-    const bool is_single_cpp =
-        IsCppSourcePath(resolved_target) ||
+    const bool is_prebuilt_wasm =
+        resolved_target.extension() == ".wasm" ||
         (std::filesystem::is_regular_file(resolved_target, ec) &&
-         !std::filesystem::is_directory(resolved_target, ec));
+         resolved_target.extension() == ".wasm");
 
-    if (is_single_cpp) {
+    const bool is_single_cpp =
+        !is_prebuilt_wasm &&
+        (IsCppSourcePath(resolved_target) ||
+         (std::filesystem::is_regular_file(resolved_target, ec) &&
+          !std::filesystem::is_directory(resolved_target, ec)));
+
+    uint64_t compile_ms = 0;
+    if (is_prebuilt_wasm) {
+        if (!std::filesystem::exists(resolved_target, ec)) {
+            return MAKE_ERROR(ErrorCode::NotFound, "WASM file not found: {}", resolved_target.string());
+        }
+        entry_path = resolved_target;
+        output_path = resolved_target;
+        module_name = SanitizeModuleName(resolved_target.stem().string());
+    } else if (is_single_cpp) {
         if (!std::filesystem::exists(resolved_target, ec)) {
             return MAKE_ERROR(ErrorCode::NotFound, "Source file not found: {}", resolved_target.string());
         }
@@ -1011,50 +1025,54 @@ Result<BuildResult> BuildProject(
         }
     }
 
-    auto sdk_res = DiscoverSdkIncludeDir(sdk_include_override);
-    if (!sdk_res) {
-        return std::unexpected(sdk_res.error());
-    }
-
-    if (output_path.has_parent_path()) {
-        std::filesystem::create_directories(output_path.parent_path(), ec);
-        if (ec) {
-            return MAKE_ERROR(ErrorCode::IoError,
-                              "Failed to create output directory {}: {}",
-                              output_path.parent_path().string(),
-                              ec.message());
+    if (!is_prebuilt_wasm) {
+        auto sdk_res = DiscoverSdkIncludeDir(sdk_include_override);
+        if (!sdk_res) {
+            return std::unexpected(sdk_res.error());
         }
-    }
 
-    const std::string clangxx = LocateWasmClangxx();
-    std::vector<std::string> argv = {
-        clangxx,
-        "--target=wasm32",
-        "-std=c++23",
-    };
-    if (debug) {
-        argv.push_back("-O1");
-        argv.push_back("-g");
-    } else {
-        argv.push_back("-O3");
-    }
-    argv.push_back("-mbulk-memory");
-    argv.push_back("-msimd128");
-    argv.push_back("-nostdlib");
-    argv.push_back("-fno-exceptions");
-    argv.push_back("-fno-rtti");
-    argv.push_back("-Wl,--no-entry");
-    argv.push_back("-Wl,--export-dynamic");
-    argv.push_back("-I" + sdk_res->string());
-    argv.push_back(entry_path.string());
-    argv.push_back("-o");
-    argv.push_back(output_path.string());
+        if (output_path.has_parent_path()) {
+            std::filesystem::create_directories(output_path.parent_path(), ec);
+            if (ec) {
+                return MAKE_ERROR(ErrorCode::IoError,
+                                  "Failed to create output directory {}: {}",
+                                  output_path.parent_path().string(),
+                                  ec.message());
+            }
+        }
 
-    const auto t0 = std::chrono::steady_clock::now();
-    auto compile_res = RunCommandCapture(argv);
-    const auto t1 = std::chrono::steady_clock::now();
-    if (!compile_res) {
-        return std::unexpected(compile_res.error());
+        const std::string clangxx = LocateWasmClangxx();
+        std::vector<std::string> argv = {
+            clangxx,
+            "--target=wasm32",
+            "-std=c++23",
+        };
+        if (debug) {
+            argv.push_back("-O1");
+            argv.push_back("-g");
+        } else {
+            argv.push_back("-O3");
+        }
+        argv.push_back("-mbulk-memory");
+        argv.push_back("-msimd128");
+        argv.push_back("-nostdlib");
+        argv.push_back("-fno-exceptions");
+        argv.push_back("-fno-rtti");
+        argv.push_back("-Wl,--no-entry");
+        argv.push_back("-Wl,--export-dynamic");
+        argv.push_back("-I" + sdk_res->string());
+        argv.push_back(entry_path.string());
+        argv.push_back("-o");
+        argv.push_back(output_path.string());
+
+        const auto t0 = std::chrono::steady_clock::now();
+        auto compile_res = RunCommandCapture(argv);
+        const auto t1 = std::chrono::steady_clock::now();
+        if (!compile_res) {
+            return std::unexpected(compile_res.error());
+        }
+        compile_ms = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count());
     }
 
     auto wasm_bytes_res = ReadBinaryFile(output_path);
@@ -1097,8 +1115,7 @@ Result<BuildResult> BuildProject(
     result.entry_path = std::move(entry_path);
     result.output_path = std::move(output_path);
     result.binary_size = static_cast<idx_t>(wasm_bytes.size());
-    result.compile_ms = static_cast<uint64_t>(
-        std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count());
+    result.compile_ms = compile_ms;
     result.exported_funcs = mod->exported_funcs;
     result.test_funcs = mod->test_funcs;
     result.func_metas = mod->func_metas;

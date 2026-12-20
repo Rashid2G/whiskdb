@@ -49,7 +49,7 @@ public:
     Result<void> Ping();
     Result<void> Authenticate(std::string_view token);
     Result<EngineStats> Stats();
-    Result<std::vector<TableSchema>> ListSchema();
+    Result<std::vector<TableSchema>> ListSchema(bool include_system = false);
     Result<TableSchema> CreateTable(std::string_view name,
                                     const std::vector<ColumnDef>& cols,
                                     const std::vector<IndexDef>& extra_indexes = {});
@@ -77,6 +77,10 @@ public:
     Result<void> TableClear(TableId tid);
 
     Result<ModuleInfo> PublishModule(std::string_view name, std::span<const uint8_t> wasm_bytes);
+    Result<ModuleDetails> GetModule(std::string_view name, bool include_wasm = true);
+    Result<ModuleDetails> PutModule(std::string_view name,
+                                    std::span<const uint8_t> wasm_bytes,
+                                    ModulePutOptions opts = {});
     Result<std::vector<uint8_t>> CallWhisk(std::string_view module_name,
                                            std::string_view func_name,
                                            std::span<const uint8_t> args = {});

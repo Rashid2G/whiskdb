@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <unordered_map>
 #include <vector>
 
 namespace database {
@@ -31,7 +32,14 @@ public:
 
     /// O(1) check whether any client is subscribed to `table_id`.
     bool HasSubscribers(TableId table_id) const noexcept {
-        return table_id < table_subs_.size() && !table_subs_[table_id].empty();
+        if (table_id < table_subs_.size()) {
+            return !table_subs_[table_id].empty();
+        }
+        if (IsSystemTableId(table_id) && !sys_table_subs_.empty()) {
+            auto it = sys_table_subs_.find(table_id);
+            return it != sys_table_subs_.end() && !it->second.empty();
+        }
+        return false;
     }
 
     bool HasAnySubscribers() const noexcept { return total_subscriptions_ > 0; }
@@ -60,6 +68,9 @@ public:
     /// Fans out all modified subscribed tables in `diff` to their subscribers (1 encode per table).
     void BroadcastDiff(const TxDiff& diff) const;
 
+    /// Fans out a single `TableDelta` to subscribers of `delta.table_id`.
+    void BroadcastTableDelta(lsn_t lsn, const TableDelta& delta) const;
+
     /// Collects `(sink, push_body)` pairs without sending immediately (for `strict` confirmed reads).
     struct PendingPush {
         PushSink sink;
@@ -67,13 +78,19 @@ public:
     };
     void CollectDiffPushes(const TxDiff& diff, std::vector<PendingPush>& out) const;
 
+    /// Collects `(sink, push_body)` pairs for a single `TableDelta`.
+    void CollectTableDeltaPushes(lsn_t lsn, const TableDelta& delta, std::vector<PendingPush>& out) const;
+
 private:
     struct Entry {
         SessionId session_id{0};
         PushSink sink;
     };
 
+    const std::vector<Entry>* FindSubscribers(TableId table_id) const noexcept;
+
     std::vector<std::vector<Entry>> table_subs_;
+    std::unordered_map<TableId, std::vector<Entry>> sys_table_subs_;
     size_t total_subscriptions_{0};
 };
 

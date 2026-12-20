@@ -109,6 +109,48 @@ struct ModuleInfo {
     std::vector<FuncMeta> func_metas;
 };
 
+/// Bit flags describing lifecycle hooks & ABI capabilities exported by a WASM module.
+enum ModuleHookFlags : uint8_t {
+    kHookInit         = 0x01,
+    kHookUpdate       = 0x02,
+    kHookOnConnect    = 0x04,
+    kHookOnDisconnect = 0x08,
+    kHookTick         = 0x10,
+    kAbiDirectPtrs    = 0x20,
+};
+
+/// Bit flags controlling `WhiskPut` write semantics.
+enum ModulePutFlags : uint8_t {
+    kPutCreateOnly   = 0x01,
+    kPutUpdateOnly   = 0x02,
+    kPutCheckVersion = 0x04,
+    kPutReturnWasm   = 0x08,
+};
+
+/// Options for direct module writes (`Engine::PutModule` / `Opcode::WhiskPut`).
+struct ModulePutOptions {
+    bool create_only{false};
+    bool update_only{false};
+    std::optional<int64_t> expected_version{};
+    bool return_wasm{false};
+};
+
+/// Full runtime & binary details of a published WASM module (`WhiskGet` / `WhiskPut` / `_whisk_modules`).
+struct ModuleDetails {
+    std::string name;
+    int64_t version{1};
+    std::string sha256;
+    int64_t updated_at_us{0};
+    uint64_t wasm_size{0};
+    uint64_t linear_memory_bytes{0};
+    uint64_t tick_interval_ms{0};
+    uint8_t hook_flags{0};
+    std::vector<std::string> exported_funcs;
+    std::vector<std::string> test_funcs;
+    std::vector<FuncMeta> func_metas;
+    std::vector<uint8_t> wasm_bytes; // populated when include_wasm == true
+};
+
 /**
  * @brief Single-threaded Engine Actor registry of persistent warm WASM modules.
  */
@@ -126,6 +168,17 @@ public:
 
     /// Fast actor-thread installation of a PreparedModule: instantiates, runs __init__/__update__, and caches.
     Result<ModuleInfo> InstallPrepared(Datastore& db, PreparedModule prepared);
+
+    /// Fast actor-thread installation with optional create/update/version precondition checks.
+    Result<ModuleDetails> InstallPreparedWithOptions(Datastore& db,
+                                                     PreparedModule prepared,
+                                                     const ModulePutOptions& opts);
+
+    /// Returns full details (metadata, func_metas, hooks, runtime stats, optional .wasm bytes) of a module.
+    Result<ModuleDetails> GetDetails(std::string_view name, bool include_wasm = true) const;
+
+    /// Builds ModuleDetails directly from a PersistentModule.
+    static ModuleDetails BuildDetails(const PersistentModule& mod, bool include_wasm = true);
 
     /// Compiles, instantiates, runs __init__ / __update__ lifecycle hooks, and caches the warm module.
     Result<ModuleInfo> Publish(Datastore& db, std::string_view name, std::span<const uint8_t> wasm_bytes);
