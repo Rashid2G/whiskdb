@@ -869,7 +869,12 @@ private:
     Result<Statement> ParseShow() {
         Advance(); // SHOW
         if (Match(TokenKind::KwTables)) {
-            return Statement(ShowTablesStmt{});
+            return Statement(ShowTablesStmt{false});
+        }
+        if (Peek().kind == TokenKind::Ident && AsciiIEquals(Peek().text, "SYSTEM")) {
+            Advance();
+            if (auto r = Expect(TokenKind::KwTables, "TABLES"); !r) return std::unexpected(r.error());
+            return Statement(ShowTablesStmt{true});
         }
         if (Match(TokenKind::KwIndexes)) {
             (void)(Match(TokenKind::KwFrom) || Match(TokenKind::KwOn));

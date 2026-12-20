@@ -722,7 +722,7 @@ Result<SqlResult> ExecuteTruncate(Datastore& db, const TruncateStmt& stmt) {
 // -----------------------------------------------------------------------------
 // DML Executors
 // -----------------------------------------------------------------------------
-Result<SqlResult> ExecuteInsert(Datastore& db, const InsertStmt& stmt) {
+Result<SqlResult> ExecuteInsert(Datastore& db, const InsertStmt& stmt, const SqlExecuteOptions& opts) {
     auto tid = FindTableIdInsensitive(db, stmt.table_name);
     if (!tid) {
         return MAKE_ERROR(ErrorCode::TableDoesNotExist, "Table '{}' does not exist", stmt.table_name);
@@ -754,6 +754,58 @@ Result<SqlResult> ExecuteInsert(Datastore& db, const InsertStmt& stmt) {
             seen[*cid] = true;
             target_cols.push_back(*cid);
         }
+    }
+
+    if (*tid == kSystemModulesTableId) {
+        if (!opts.module_hooks || !opts.module_hooks->write_module) {
+            return MAKE_ERROR(ErrorCode::AccessDenied,
+                              "Direct SQL writes to system table '{}' require an engine context",
+                              kSystemModulesTableName);
+        }
+        const auto name_col = schema.FindColumn("name");
+        const auto wasm_col = schema.FindColumn("wasm_bytes");
+        if (!name_col || !wasm_col) {
+            return MAKE_ERROR(ErrorCode::Internal, "Malformed _whisk_modules schema");
+        }
+
+        EvalContext const_ctx;
+        uint64_t inserted = 0;
+        for (size_t ri = 0; ri < stmt.rows.size(); ++ri) {
+            const auto& expr_row = stmt.rows[ri];
+            if (expr_row.size() != target_cols.size()) {
+                return MAKE_ERROR(ErrorCode::InvalidArgument,
+                                  "INSERT row {} has {} values, expected {}",
+                                  ri + 1, expr_row.size(), target_cols.size());
+            }
+            std::optional<std::string> mod_name;
+            std::optional<Blob> wasm_bytes;
+            for (size_t i = 0; i < target_cols.size(); ++i) {
+                const ColId cid = target_cols[i];
+                const ColumnDef& col = schema.columns[cid];
+                auto val_res = EvalExpr(*expr_row[i], const_ctx);
+                if (!val_res) return std::unexpected(val_res.error());
+                auto coerced = CoerceValueForColumn(*val_res, col);
+                if (!coerced) return std::unexpected(coerced.error());
+                if (cid == *name_col) {
+                    if (const auto* s = std::get_if<std::string>(&*coerced)) mod_name = *s;
+                } else if (cid == *wasm_col) {
+                    if (const auto* b = std::get_if<Blob>(&*coerced)) wasm_bytes = *b;
+                }
+            }
+            if (!mod_name || mod_name->empty()) {
+                return MAKE_ERROR(ErrorCode::InvalidArgument,
+                                  "INSERT into '{}' requires non-empty 'name'", kSystemModulesTableName);
+            }
+            if (!wasm_bytes || wasm_bytes->empty()) {
+                return MAKE_ERROR(ErrorCode::InvalidArgument,
+                                  "INSERT into '{}' requires non-empty 'wasm_bytes'", kSystemModulesTableName);
+            }
+            if (auto wr = opts.module_hooks->write_module(*mod_name, *wasm_bytes, false); !wr) {
+                return std::unexpected(wr.error());
+            }
+            ++inserted;
+        }
+        return MakeAffectedResult(inserted, std::format("Inserted {} row(s)", inserted), inserted > 0);
     }
 
     EvalContext const_ctx;
@@ -813,7 +865,7 @@ Result<SqlResult> ExecuteInsert(Datastore& db, const InsertStmt& stmt) {
     return MakeAffectedResult(inserted, std::format("Inserted {} row(s)", inserted), inserted > 0);
 }
 
-Result<SqlResult> ExecuteUpdate(Datastore& db, const UpdateStmt& stmt) {
+Result<SqlResult> ExecuteUpdate(Datastore& db, const UpdateStmt& stmt, const SqlExecuteOptions& opts) {
     auto tid = FindTableIdInsensitive(db, stmt.table_name);
     if (!tid) {
         return MAKE_ERROR(ErrorCode::TableDoesNotExist, "Table '{}' does not exist", stmt.table_name);
@@ -824,6 +876,98 @@ Result<SqlResult> ExecuteUpdate(Datastore& db, const UpdateStmt& stmt) {
     }
     const TableSchema& schema = tbl->Schema();
     const std::string_view alias = stmt.alias ? std::string_view(*stmt.alias) : std::string_view{};
+
+    if (*tid == kSystemModulesTableId) {
+        if (!opts.module_hooks || !opts.module_hooks->write_module) {
+            return MAKE_ERROR(ErrorCode::AccessDenied,
+                              "Direct SQL writes to system table '{}' require an engine context",
+                              kSystemModulesTableName);
+        }
+        const auto name_col = schema.FindColumn("name");
+        const auto wasm_col = schema.FindColumn("wasm_bytes");
+        if (!name_col || !wasm_col) {
+            return MAKE_ERROR(ErrorCode::Internal, "Malformed _whisk_modules schema");
+        }
+        const Expr* wasm_expr = nullptr;
+        for (const auto& a : stmt.assignments) {
+            auto cid = FindColumnIdInsensitive(schema, a.column);
+            if (!cid) {
+                return MAKE_ERROR(ErrorCode::NotFound, "Column '{}' not found in table '{}'",
+                                  a.column, schema.name);
+            }
+            if (*cid != *wasm_col) {
+                return MAKE_ERROR(ErrorCode::InvalidArgument,
+                                  "Column '{}' on system table '{}' is read-only; only 'wasm_bytes' can be updated",
+                                  schema.columns[*cid].name, schema.name);
+            }
+            if (auto r = ValidateExpr(*a.value, &schema, alias, false, false); !r) {
+                return std::unexpected(r.error());
+            }
+            wasm_expr = a.value.get();
+        }
+        if (!wasm_expr) {
+            return MAKE_ERROR(ErrorCode::InvalidArgument, "UPDATE requires SET wasm_bytes = ...");
+        }
+        if (stmt.where) {
+            if (auto r = ValidateExpr(*stmt.where, &schema, alias, false, false); !r) {
+                return std::unexpected(r.error());
+            }
+        }
+
+        const QueryPlan plan = PlanQuery(*tbl, alias, stmt.where.get());
+        std::vector<std::pair<std::string, Blob>> pending;
+        std::vector<uint8_t> row_buf;
+        Result<void> scan_err{};
+
+        auto scan_res = ExecutePlannedScan(db, *tid, plan, [&](const Table& t, RowPointer ptr) {
+            const BlobStore& bs = db.BlobsForTable(t);
+            row_buf.clear();
+            t.ReadRowWbinAppend(ptr, bs, row_buf);
+            auto vals = DecodeWbinRowToValues(schema, row_buf);
+            if (!vals) {
+                scan_err = std::unexpected(vals.error());
+                return false;
+            }
+            EvalContext ctx{&schema, alias, *vals, nullptr, nullptr, false};
+            if (plan.HasResidualFilter()) {
+                auto match = EvalResidualFilter(plan, ctx);
+                if (!match) {
+                    scan_err = std::unexpected(match.error());
+                    return false;
+                }
+                if (!*match) return true;
+            }
+            auto v = EvalExpr(*wasm_expr, ctx);
+            if (!v) {
+                scan_err = std::unexpected(v.error());
+                return false;
+            }
+            auto coerced = CoerceValueForColumn(*v, schema.columns[*wasm_col]);
+            if (!coerced) {
+                scan_err = std::unexpected(coerced.error());
+                return false;
+            }
+            const auto* mod_name = std::get_if<std::string>(&(*vals)[*name_col]);
+            const auto* new_wasm = std::get_if<Blob>(&*coerced);
+            if (!mod_name || mod_name->empty() || !new_wasm || new_wasm->empty()) {
+                scan_err = MAKE_ERROR(ErrorCode::InvalidArgument, "Invalid module name or empty wasm_bytes");
+                return false;
+            }
+            pending.emplace_back(*mod_name, *new_wasm);
+            return true;
+        });
+        if (!scan_res) return std::unexpected(scan_res.error());
+        if (!scan_err) return std::unexpected(scan_err.error());
+
+        uint64_t updated = 0;
+        for (const auto& [mname, wbytes] : pending) {
+            if (auto wr = opts.module_hooks->write_module(mname, wbytes, true); !wr) {
+                return std::unexpected(wr.error());
+            }
+            ++updated;
+        }
+        return MakeAffectedResult(updated, std::format("Updated {} row(s)", updated), updated > 0);
+    }
 
     std::vector<std::pair<ColId, const Expr*>> assigns;
     assigns.reserve(stmt.assignments.size());
@@ -892,7 +1036,7 @@ Result<SqlResult> ExecuteUpdate(Datastore& db, const UpdateStmt& stmt) {
         Result<void> scan_err{};
 
         auto scan_res = ExecutePlannedScan(db, *tid, plan, [&](const Table& t, RowPointer ptr) {
-            const BlobStore& bs = (t.StateTag() == SquashedOffset::TxState) ? db.TxBlobs() : db.Blobs();
+            const BlobStore& bs = db.BlobsForTable(t);
             row_buf.clear();
             t.ReadRowWbinAppend(ptr, bs, row_buf);
 
@@ -991,7 +1135,7 @@ Result<SqlResult> ExecuteUpdate(Datastore& db, const UpdateStmt& stmt) {
     Result<void> scan_err{};
 
     auto scan_res = db.ScanTable(*tid, [&](const Table& t, RowPointer ptr) {
-        const BlobStore& bs = (t.StateTag() == SquashedOffset::TxState) ? db.TxBlobs() : db.Blobs();
+        const BlobStore& bs = db.BlobsForTable(t);
         row_buf.clear();
         t.ReadRowWbinAppend(ptr, bs, row_buf);
 
@@ -1055,7 +1199,7 @@ Result<SqlResult> ExecuteUpdate(Datastore& db, const UpdateStmt& stmt) {
     return MakeAffectedResult(affected, std::format("Updated {} row(s)", affected), true);
 }
 
-Result<SqlResult> ExecuteDelete(Datastore& db, const DeleteStmt& stmt) {
+Result<SqlResult> ExecuteDelete(Datastore& db, const DeleteStmt& stmt, const SqlExecuteOptions& opts) {
     auto tid = FindTableIdInsensitive(db, stmt.table_name);
     if (!tid) {
         return MAKE_ERROR(ErrorCode::TableDoesNotExist, "Table '{}' does not exist", stmt.table_name);
@@ -1066,6 +1210,61 @@ Result<SqlResult> ExecuteDelete(Datastore& db, const DeleteStmt& stmt) {
     }
     const TableSchema& schema = tbl->Schema();
     const std::string_view alias = stmt.alias ? std::string_view(*stmt.alias) : std::string_view{};
+
+    if (*tid == kSystemModulesTableId) {
+        if (!opts.module_hooks || !opts.module_hooks->delete_module) {
+            return MAKE_ERROR(ErrorCode::AccessDenied,
+                              "Direct SQL deletes on system table '{}' require an engine context",
+                              kSystemModulesTableName);
+        }
+        const auto name_col = schema.FindColumn("name");
+        if (!name_col) {
+            return MAKE_ERROR(ErrorCode::Internal, "Malformed _whisk_modules schema");
+        }
+        if (stmt.where) {
+            if (auto r = ValidateExpr(*stmt.where, &schema, alias, false, false); !r) {
+                return std::unexpected(r.error());
+            }
+        }
+        const QueryPlan plan = PlanQuery(*tbl, alias, stmt.where.get());
+        std::vector<std::string> names_to_delete;
+        std::vector<uint8_t> row_buf;
+        Result<void> scan_err{};
+
+        auto scan_res = ExecutePlannedScan(db, *tid, plan, [&](const Table& t, RowPointer ptr) {
+            const BlobStore& bs = db.BlobsForTable(t);
+            row_buf.clear();
+            t.ReadRowWbinAppend(ptr, bs, row_buf);
+            auto vals = DecodeWbinRowToValues(schema, row_buf);
+            if (!vals) {
+                scan_err = std::unexpected(vals.error());
+                return false;
+            }
+            if (plan.HasResidualFilter()) {
+                EvalContext ctx{&schema, alias, *vals, nullptr, nullptr, false};
+                auto match = EvalResidualFilter(plan, ctx);
+                if (!match) {
+                    scan_err = std::unexpected(match.error());
+                    return false;
+                }
+                if (!*match) return true;
+            }
+            if (const auto* mod_name = std::get_if<std::string>(&(*vals)[*name_col])) {
+                names_to_delete.push_back(*mod_name);
+            }
+            return true;
+        });
+        if (!scan_res) return std::unexpected(scan_res.error());
+        if (!scan_err) return std::unexpected(scan_err.error());
+
+        uint64_t deleted = 0;
+        for (const auto& mname : names_to_delete) {
+            auto dr = opts.module_hooks->delete_module(mname);
+            if (!dr) return std::unexpected(dr.error());
+            if (*dr) ++deleted;
+        }
+        return MakeAffectedResult(deleted, std::format("Deleted {} row(s)", deleted), deleted > 0);
+    }
 
     if (!stmt.where) {
         const uint64_t count = db.TableRowCount(*tid);
@@ -1120,7 +1319,7 @@ Result<SqlResult> ExecuteDelete(Datastore& db, const DeleteStmt& stmt) {
         Result<void> scan_err{};
 
         auto scan_res = ExecutePlannedScan(db, *tid, plan, [&](const Table& t, RowPointer ptr) {
-            const BlobStore& bs = (t.StateTag() == SquashedOffset::TxState) ? db.TxBlobs() : db.Blobs();
+            const BlobStore& bs = db.BlobsForTable(t);
             row_buf.clear();
             t.ReadRowWbinAppend(ptr, bs, row_buf);
 
@@ -1166,7 +1365,7 @@ Result<SqlResult> ExecuteDelete(Datastore& db, const DeleteStmt& stmt) {
     Result<void> scan_err{};
 
     auto scan_res = db.ScanTable(*tid, [&](const Table& t, RowPointer ptr) {
-        const BlobStore& bs = (t.StateTag() == SquashedOffset::TxState) ? db.TxBlobs() : db.Blobs();
+        const BlobStore& bs = db.BlobsForTable(t);
         row_buf.clear();
         t.ReadRowWbinAppend(ptr, bs, row_buf);
 
@@ -1399,7 +1598,7 @@ Result<SqlResult> ExecuteSelect(const Datastore& db, const SelectStmt& stmt) {
             Result<void> scan_err{};
 
             auto scan_res = ExecutePlannedScan(db, *tid, plan, [&](const Table& t, RowPointer ptr) {
-                const BlobStore& bs = (t.StateTag() == SquashedOffset::TxState) ? db.TxBlobs() : db.Blobs();
+                const BlobStore& bs = db.BlobsForTable(t);
                 row_buf.clear();
                 t.ReadRowWbinAppend(ptr, bs, row_buf);
 
@@ -1558,7 +1757,7 @@ Result<SqlResult> ExecuteSelect(const Datastore& db, const SelectStmt& stmt) {
     Result<void> scan_err{};
 
     auto scan_res = ExecutePlannedScan(db, *tid, plan, [&](const Table& t, RowPointer ptr) {
-        const BlobStore& bs = (t.StateTag() == SquashedOffset::TxState) ? db.TxBlobs() : db.Blobs();
+        const BlobStore& bs = db.BlobsForTable(t);
         row_buf.clear();
         t.ReadRowWbinAppend(ptr, bs, row_buf);
 
@@ -1697,7 +1896,7 @@ Result<SqlResult> ExecuteSelect(const Datastore& db, const SelectStmt& stmt) {
 // -----------------------------------------------------------------------------
 // Introspection & EXPLAIN Executors
 // -----------------------------------------------------------------------------
-SqlResult ExecuteShowTables(const Datastore& db) {
+SqlResult ExecuteShowTables(const Datastore& db, const ShowTablesStmt& stmt) {
     SqlResult res;
     res.kind = SqlResultKind::Rows;
     res.mutated = false;
@@ -1708,7 +1907,8 @@ SqlResult ExecuteShowTables(const Datastore& db) {
         {"columns", ColumnType::U32},
         {"indexes", ColumnType::U32},
     };
-    for (const TableSchema* s : db.ListSchemas()) {
+    const auto schemas = stmt.system_only ? db.ListSystemSchemas() : db.ListSchemas(false);
+    for (const TableSchema* s : schemas) {
         if (!s) continue;
         res.rows.push_back({
             Value{static_cast<uint32_t>(s->id)},
@@ -1975,7 +2175,7 @@ Result<SqlResult> ExecuteExplain(const Datastore& db, const ExplainStmt& stmt) {
     return MAKE_ERROR(ErrorCode::Internal, "Unhandled EXPLAIN target");
 }
 
-Result<SqlResult> ExecuteStatement(Datastore& db, const Statement& stmt) {
+Result<SqlResult> ExecuteStatement(Datastore& db, const Statement& stmt, const SqlExecuteOptions& opts) {
     return std::visit(
         [&](const auto& node) -> Result<SqlResult> {
             using T = std::decay_t<decltype(node)>;
@@ -1985,11 +2185,11 @@ Result<SqlResult> ExecuteStatement(Datastore& db, const Statement& stmt) {
             else if constexpr (std::is_same_v<T, CreateIndexStmt>) return ExecuteCreateIndex(db, node);
             else if constexpr (std::is_same_v<T, DropIndexStmt>)  return ExecuteDropIndex(db, node);
             else if constexpr (std::is_same_v<T, TruncateStmt>)   return ExecuteTruncate(db, node);
-            else if constexpr (std::is_same_v<T, InsertStmt>)     return ExecuteInsert(db, node);
-            else if constexpr (std::is_same_v<T, UpdateStmt>)     return ExecuteUpdate(db, node);
-            else if constexpr (std::is_same_v<T, DeleteStmt>)     return ExecuteDelete(db, node);
+            else if constexpr (std::is_same_v<T, InsertStmt>)     return ExecuteInsert(db, node, opts);
+            else if constexpr (std::is_same_v<T, UpdateStmt>)     return ExecuteUpdate(db, node, opts);
+            else if constexpr (std::is_same_v<T, DeleteStmt>)     return ExecuteDelete(db, node, opts);
             else if constexpr (std::is_same_v<T, SelectStmt>)     return ExecuteSelect(db, node);
-            else if constexpr (std::is_same_v<T, ShowTablesStmt>) return ExecuteShowTables(db);
+            else if constexpr (std::is_same_v<T, ShowTablesStmt>) return ExecuteShowTables(db, node);
             else if constexpr (std::is_same_v<T, DescribeStmt>)   return ExecuteDescribe(db, node);
             else if constexpr (std::is_same_v<T, ShowIndexesStmt>) return ExecuteShowIndexes(db, node);
             else if constexpr (std::is_same_v<T, ShowCreateTableStmt>) return ExecuteShowCreateTable(db, node);
@@ -2019,6 +2219,26 @@ Result<SqlResult> SqlFrontend::Execute(Datastore& db, std::string_view sql, SqlE
                 return MAKE_ERROR(ErrorCode::AccessDenied,
                                   "Admin authentication required for destructive DDL/TRUNCATE");
             }
+            if (!opts.allow_admin_ddl) {
+                if (const auto* ins = std::get_if<sql::InsertStmt>(&stmt.node);
+                    ins && IsReservedSystemTableName(ins->table_name)) {
+                    return MAKE_ERROR(ErrorCode::AccessDenied,
+                                      "Admin authentication required to write system table '{}'",
+                                      kSystemModulesTableName);
+                }
+                if (const auto* upd = std::get_if<sql::UpdateStmt>(&stmt.node);
+                    upd && IsReservedSystemTableName(upd->table_name)) {
+                    return MAKE_ERROR(ErrorCode::AccessDenied,
+                                      "Admin authentication required to update system table '{}'",
+                                      kSystemModulesTableName);
+                }
+                if (const auto* del = std::get_if<sql::DeleteStmt>(&stmt.node);
+                    del && IsReservedSystemTableName(del->table_name)) {
+                    return MAKE_ERROR(ErrorCode::AccessDenied,
+                                      "Admin authentication required to delete from system table '{}'",
+                                      kSystemModulesTableName);
+                }
+            }
         }
     }
 
@@ -2029,7 +2249,7 @@ Result<SqlResult> SqlFrontend::Execute(Datastore& db, std::string_view sql, SqlE
     bool any_mutated = false;
     SqlResult last;
     for (const auto& stmt : *stmts) {
-        auto res = ExecuteStatement(db, stmt);
+        auto res = ExecuteStatement(db, stmt, opts);
         if (!res) return std::unexpected(res.error());
         if (res->mutated) any_mutated = true;
         last = std::move(*res);

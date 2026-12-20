@@ -115,26 +115,29 @@ The `whisk` CLI connects to `whiskdb` over binary TCP and also provides offline 
 
 | Command | Usage | Description |
 |---|---|---|
-| `deploy` | `whisk deploy [dir] [--name <override>] [--debug] [--sdk-include <dir>]` | Build locally, then connect and publish the `.wasm` module to `whiskdb`. |
-| `dev` | `whisk dev [dir_or_cpp] [--name <override>] [--interval <ms>] [--debug] [--no-logs] [--sdk-include <dir>]` | Watch source files, rebuild and hot-reload on save, and stream new module logs. |
+| `deploy` | `whisk deploy [dir\|cpp\|wasm] [--name <override>] [--debug] [--sdk-include <dir>]` | Build/validate a local Whisk project, `.cpp`, or `.wasm` and publish it to `whiskdb`. |
+| `dev` | `whisk dev [dir\|cpp\|wasm] [--name <override>] [--interval <ms>] [--debug] [--no-logs] [--sdk-include <dir>]` | Watch source files or a `.wasm` file, rebuild/validate and hot-reload on save, and stream new module logs. |
 
 ### SQL & Data
 
 | Command | Usage | Description |
 |---|---|---|
 | `repl` | `whisk` or `whisk repl` | Open the interactive SQL & admin REPL (default when stdin is a TTY). |
-| `sql` | `whisk sql "<query>"` or `whisk sql -f <file.sql>` | Execute one or more semicolon-separated SQL statements. |
-| `tables` | `whisk tables` | List all user tables with row, column, and index counts. |
-| `schema` | `whisk schema [table]` | Show column definitions and indexes for all tables or one table. |
-| `scan` | `whisk scan <table> [--limit N]` | Scan a table directly over binary WBIN (`TableScan`, no SQL overhead). |
-| `subscribe` | `whisk subscribe <table> [--no-snapshot]` | Stream live `TableSnapshot` and `TableDelta` push events until `Ctrl-C`. |
+| `sql` | `whisk sql "<query>"` or `whisk sql -f <file.sql>` | Execute one or more semicolon-separated SQL statements (including `SHOW SYSTEM TABLES` and queries on `_whisk_modules`). |
+| `tables` | `whisk tables [--all]` | List user tables (pass `--all` to include system tables such as `_whisk_modules`). |
+| `schema` | `whisk schema [table] [--all]` | Show column definitions and indexes for all tables or one table (including `_whisk_modules`). |
+| `scan` | `whisk scan <table> [--limit N]` | Scan a table directly over binary WBIN (`TableScan`, no SQL overhead; supports `_whisk_modules`). |
+| `subscribe` | `whisk subscribe <table> [--no-snapshot]` | Stream live `TableSnapshot` and `TableDelta` push events until `Ctrl-C` (supports `_whisk_modules`). |
 
 ### WASM Modules
 
 | Command | Usage | Description |
 |---|---|---|
 | `publish` | `whisk publish <name> <file.wasm>` | Upload or hot-reload a compiled `.wasm` module (`__init__` / `__update__`). |
+| `put` | `whisk put <name> <file.wasm> [--create-only\|--update-only] [--expected-version N]` | Directly write/upsert a compiled `.wasm` module with optional preconditions and full detail output. |
 | `modules` *(alias `list`)* | `whisk modules` | List published modules, versions, SHA-256 digests, and exported functions. |
+| `inspect` *(alias `get`)* | `whisk inspect <module>` | Show full details, lifecycle hooks, memory stats, and typed function signatures for a module. |
+| `fetch` *(alias `pull`)* | `whisk fetch <module> [out_path] [--meta] [--force]` | Download a published module's compiled `.wasm` binary (and optional `.meta.json`) locally. |
 | `call` | `whisk call <mod> <fn> [args_json \| --hex <hex> \| --bin <file>]` | Invoke an exported Whisk function with typed JSON args (via `WHISK_EXPORT_META`) or raw WBIN (`--hex` / `--bin`). |
 | `logs` | `whisk logs <module> [--limit N]` | Fetch recent log entries (`whisk::Log*`) from the module's 1,000-entry ring buffer. |
 | `delete-module` *(alias `delete`)* | `whisk delete-module <name>` | Delete a published WASM module from the server. |
@@ -177,6 +180,9 @@ SQL statements terminate with `;` (multi-line input continues with `-> `). Meta-
 | `.schema [table]` | Show schema for all tables or one table. |
 | `.indexes <table>` | Show indexes on a table. |
 | `.modules` | List published WASM modules. |
+| `.inspect <name>` | Show full details, hooks, and typed signatures for a WASM module. |
+| `.fetch <name> [out.wasm]` | Download a compiled `.wasm` module (optionally `--meta`, `--force`). |
+| `.put <name> <file.wasm>` | Directly write/upsert a compiled `.wasm` module. |
 | `.stats` | Show server engine statistics. |
 | `.snapshot` | Trigger a database snapshot checkpoint. |
 | `.watch <table>` | Stream live decoded table updates (`Ctrl-C` to stop). |

@@ -151,13 +151,18 @@ public:
     std::optional<IndexId> FindIndexId(TableId table_id, std::string_view name) const noexcept;
 
     const Table* GetTable(TableId id) const noexcept {
-        return (id < tables_.size()) ? tables_[id].get() : nullptr;
+        if (id < tables_.size()) return tables_[id].get();
+        if (id == kSystemModulesTableId) return system_modules_table_.get();
+        return nullptr;
     }
     Table* GetTable(TableId id) noexcept {
-        return (id < tables_.size()) ? tables_[id].get() : nullptr;
+        if (id < tables_.size()) return tables_[id].get();
+        if (id == kSystemModulesTableId) return system_modules_table_.get();
+        return nullptr;
     }
 
-    std::vector<const TableSchema*> ListSchemas() const;
+    std::vector<const TableSchema*> ListSchemas(bool include_system = false) const;
+    std::vector<const TableSchema*> ListSystemSchemas() const;
     size_t TableCount() const noexcept { return live_table_count_; }
     lsn_t CurrentLsn() const noexcept { return current_lsn_; }
     void SetCurrentLsn(lsn_t lsn) noexcept { current_lsn_ = lsn; }
@@ -252,7 +257,22 @@ public:
 
     const BlobStore& Blobs() const noexcept { return blobs_; }
     const BlobStore& TxBlobs() const noexcept { return tx_blobs_; }
+    const BlobStore& SystemBlobs() const noexcept { return sys_blobs_; }
+    const BlobStore& BlobsForTable(const Table& t) const noexcept {
+        if (IsSystemTableId(t.Id())) return sys_blobs_;
+        return (t.StateTag() == SquashedOffset::TxState) ? tx_blobs_ : blobs_;
+    }
     BlobStore& MutableBlobs() noexcept { return blobs_; }
+
+    // -------------------------------------------------------------------------
+    // Engine-Managed System Table (`_whisk_modules`) Synchronization
+    // -------------------------------------------------------------------------
+    const Table* SystemModulesTable() const noexcept { return system_modules_table_.get(); }
+    Result<void> UpsertSystemModuleRow(std::span<const uint8_t> row_wbin,
+                                       std::vector<uint8_t>* out_old_row_wbin = nullptr);
+    Result<std::optional<std::vector<uint8_t>>> DeleteSystemModuleRow(std::string_view module_name);
+    std::optional<std::vector<uint8_t>> GetSystemModuleRow(std::string_view module_name) const;
+    void ClearSystemModuleRows();
     PagePool& Pool() noexcept { return page_pool_; }
     const PagePool& Pool() const noexcept { return page_pool_; }
     uint64_t AllocatedPageCount() const noexcept;
@@ -302,8 +322,13 @@ private:
     const TxTableOverlay* FindOverlay(TableId table_id) const noexcept;
     bool IsCommittedRowDeleted(TableId table_id, RowPointer ptr, uint16_t stride) const noexcept;
 
+    void InitSystemTables();
+
     PagePool page_pool_;
     BlobStore blobs_;
+    PagePool sys_page_pool_;
+    BlobStore sys_blobs_;
+    std::unique_ptr<Table> system_modules_table_;
 
     std::vector<std::unique_ptr<Table>> tables_;
     FlatHashMap<std::string, TableId> name_to_table_;

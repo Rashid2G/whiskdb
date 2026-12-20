@@ -554,7 +554,7 @@ void Server::DispatchClientRequest(SessionId session_id,
         if (auto s = session.lock()) s->MarkAuthAttempted();
     }
 
-    if (req.opcode == Opcode::WhiskPublish && compile_pool_) {
+    if ((req.opcode == Opcode::WhiskPublish || req.opcode == Opcode::WhiskPut) && compile_pool_) {
         auto s = session.lock();
         const bool allow_offload = !engine_.HasAdminToken() || (s && s->HasAuthAttempted());
         if (allow_offload) {
@@ -562,30 +562,56 @@ void Server::DispatchClientRequest(SessionId session_id,
             std::string_view mname;
             std::span<const uint8_t> wbytes;
             if (r.ReadStringView(mname) && r.ReadBytesSpan(wbytes)) {
-                const uint32_t req_id = req.req_id;
-                const auto t0 = std::chrono::steady_clock::now();
-                std::string name_copy(mname);
-                std::vector<uint8_t> wasm_copy(wbytes.begin(), wbytes.end());
-                asio::post(*compile_pool_, [this,
-                                            session_id,
-                                            weak_session = std::move(session),
-                                            req_id,
-                                            t0,
-                                            name = std::move(name_copy),
-                                            wasm = std::move(wasm_copy)]() mutable {
-                    if (!running_.load(std::memory_order_acquire)) return;
-                    auto prep = engine_.PreparePublishOffActor(name, wasm);
-                    if (!running_.load(std::memory_order_acquire)) return;
-                    ActorTask task;
-                    task.kind = ActorTask::Kind::InstallModule;
-                    task.session_id = session_id;
-                    task.session = std::move(weak_session);
-                    task.req_id = req_id;
-                    task.started_at = t0;
-                    task.prepared_module.emplace(std::move(prep));
-                    EnqueueActorTask(std::move(task));
-                });
-                return;
+                const bool is_put = (req.opcode == Opcode::WhiskPut);
+                ModulePutOptions put_opts{};
+                bool valid_put_tail = true;
+                if (is_put && r.Remaining() >= 1) {
+                    uint8_t flags = 0;
+                    if (!r.ReadU8(flags)) {
+                        valid_put_tail = false;
+                    } else {
+                        put_opts.create_only = (flags & kPutCreateOnly) != 0;
+                        put_opts.update_only = (flags & kPutUpdateOnly) != 0;
+                        put_opts.return_wasm = (flags & kPutReturnWasm) != 0;
+                        if ((flags & kPutCheckVersion) != 0) {
+                            int64_t exp_ver = 0;
+                            if (!r.ReadI64(exp_ver)) {
+                                valid_put_tail = false;
+                            } else {
+                                put_opts.expected_version = exp_ver;
+                            }
+                        }
+                    }
+                }
+                if (valid_put_tail) {
+                    const uint32_t req_id = req.req_id;
+                    const auto t0 = std::chrono::steady_clock::now();
+                    std::string name_copy(mname);
+                    std::vector<uint8_t> wasm_copy(wbytes.begin(), wbytes.end());
+                    asio::post(*compile_pool_, [this,
+                                                session_id,
+                                                weak_session = std::move(session),
+                                                req_id,
+                                                t0,
+                                                is_put,
+                                                put_opts,
+                                                name = std::move(name_copy),
+                                                wasm = std::move(wasm_copy)]() mutable {
+                        if (!running_.load(std::memory_order_acquire)) return;
+                        auto prep = engine_.PreparePublishOffActor(name, wasm);
+                        if (!running_.load(std::memory_order_acquire)) return;
+                        ActorTask task;
+                        task.kind = is_put ? ActorTask::Kind::PutModule : ActorTask::Kind::InstallModule;
+                        task.session_id = session_id;
+                        task.session = std::move(weak_session);
+                        task.req_id = req_id;
+                        task.started_at = t0;
+                        task.put_options = put_opts;
+                        task.prepared_module.emplace(std::move(prep));
+                        EnqueueActorTask(std::move(task));
+                    });
+                    return;
+                }
             }
         }
     }
@@ -663,6 +689,16 @@ void Server::ActorLoop() {
                 if (task.prepared_module.has_value()) {
                     HandledResult res = engine_.HandleInstallPreparedModule(
                         task.session_id, task.req_id, std::move(*task.prepared_module), task.started_at);
+                    DeliverOrHold(std::move(task.session), std::move(res));
+                }
+                continue;
+            }
+
+            if (task.kind == ActorTask::Kind::PutModule) {
+                if (task.prepared_module.has_value()) {
+                    HandledResult res = engine_.HandlePutPreparedModule(
+                        task.session_id, task.req_id, std::move(*task.prepared_module),
+                        task.put_options, task.started_at);
                     DeliverOrHold(std::move(task.session), std::move(res));
                 }
                 continue;

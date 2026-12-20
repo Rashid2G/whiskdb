@@ -132,7 +132,18 @@ public:
                                              std::vector<SubscriptionHub::PendingPush>* deferred_pushes = nullptr,
                                              lsn_t* out_wait_lsn = nullptr);
 
+    /// Actor-thread direct write/upsert of a PreparedModule with optional preconditions (`WhiskPut` / `_whisk_modules`).
+    Result<ModuleDetails> PutPreparedModule(PreparedModule prepared,
+                                            const ModulePutOptions& opts = {},
+                                            bool defer_strict_push = false,
+                                            std::vector<SubscriptionHub::PendingPush>* deferred_pushes = nullptr,
+                                            lsn_t* out_wait_lsn = nullptr);
+
     Result<ModuleInfo> PublishModule(std::string_view name, std::span<const uint8_t> wasm_bytes);
+    Result<ModuleDetails> PutModule(std::string_view name,
+                                    std::span<const uint8_t> wasm_bytes,
+                                    ModulePutOptions opts = {});
+    Result<ModuleDetails> GetModuleDetails(std::string_view name, bool include_wasm = true) const;
     Result<std::vector<uint8_t>> CallWhisk(std::string_view module_name,
                                            std::string_view func_name,
                                            std::span<const uint8_t> args = {},
@@ -170,6 +181,13 @@ public:
                                               Result<PreparedModule> prepared_res,
                                               std::chrono::steady_clock::time_point started_at);
 
+    /// Completes an off-actor WhiskPut compilation on the Engine Actor thread and encodes the wire reply.
+    HandledResult HandlePutPreparedModule(SessionId session_id,
+                                          uint32_t req_id,
+                                          Result<PreparedModule> prepared_res,
+                                          ModulePutOptions opts,
+                                          std::chrono::steady_clock::time_point started_at);
+
     HandledResult HandleSessionOpened(SessionId session_id);
     HandledResult HandleSessionClosed(SessionId session_id);
     HandledResult HandleScheduledTick(std::string_view module_name, uint64_t dt_ms);
@@ -196,6 +214,20 @@ private:
 
     std::vector<PersistedModuleRecord> CollectPersistedModules() const;
     bool NeedDiffForAnyTable() const noexcept;
+
+    /// Synchronizes `_whisk_modules` system table row and emits/collects `TableDelta` push.
+    void SyncSystemModuleRow(const PersistentModule& mod,
+                             lsn_t lsn,
+                             bool defer_strict_push,
+                             std::vector<SubscriptionHub::PendingPush>* deferred_pushes);
+    void RemoveSystemModuleRow(std::string_view name,
+                               lsn_t lsn,
+                               bool defer_strict_push,
+                               std::vector<SubscriptionHub::PendingPush>* deferred_pushes);
+    Result<bool> DeleteModuleInternal(std::string_view name,
+                                      bool defer_strict_push,
+                                      std::vector<SubscriptionHub::PendingPush>* deferred_pushes,
+                                      lsn_t* out_wait_lsn);
 
     EngineOptions opts_;
     Datastore store_;

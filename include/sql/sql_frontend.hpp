@@ -6,6 +6,7 @@
 #include "store/types.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -36,9 +37,15 @@ struct SqlResult {
     static Result<SqlResult> Decode(std::span<const uint8_t> bytes);
 };
 
+struct SqlSystemModuleHooks {
+    std::function<Result<void>(std::string_view name, std::span<const uint8_t> wasm_bytes, bool is_update)> write_module;
+    std::function<Result<bool>(std::string_view name)> delete_module;
+};
+
 struct SqlExecuteOptions {
     bool allow_drop_table{true};
     bool allow_admin_ddl{true};
+    const SqlSystemModuleHooks* module_hooks{nullptr};
 };
 
 class SqlFrontend {
