@@ -549,6 +549,46 @@ Result<std::vector<ModuleLogEntry>> WhiskClient::GetModuleLogs(std::string_view 
     return out;
 }
 
+Result<RunLogsReply> WhiskClient::GetRunLogs(std::string_view module_name, uint32_t limit) {
+    std::vector<uint8_t> buf;
+    WbinWriter w(buf);
+    w.WriteString(module_name);
+    w.WriteU32(limit);
+    auto r = SendChecked(Opcode::WhiskRunLogs, std::move(buf));
+    if (!r) return std::unexpected(r.error());
+
+    WbinReader rd(r->payload);
+    RunLogsReply reply;
+    uint8_t enabled_u8 = 0;
+    uint32_t count = 0;
+    if (!rd.ReadU8(enabled_u8) || !rd.ReadU64(reply.total_recorded) ||
+        !rd.ReadU64(reply.dropped_count) || !rd.ReadU32(count)) {
+        return MAKE_ERROR(ErrorCode::ProtocolError, "Truncated WhiskRunLogs reply");
+    }
+    reply.enabled = (enabled_u8 != 0);
+    reply.entries.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        RunLogEntry entry;
+        std::string_view mname, fname;
+        uint8_t trigger_u8 = 0, outcome_u8 = 0;
+        uint16_t err_u16 = 0;
+        if (!rd.ReadI64(entry.timestamp_us) || !rd.ReadStringView(mname) ||
+            !rd.ReadStringView(fname) || !rd.ReadU8(trigger_u8) ||
+            !rd.ReadU64(entry.exec_us) || !rd.ReadU8(outcome_u8) ||
+            !rd.ReadU16(err_u16) || !rd.ReadU64(entry.session_id) ||
+            !rd.ReadU64(entry.committed_lsn)) {
+            return MAKE_ERROR(ErrorCode::ProtocolError, "Truncated WhiskRunLogs entry");
+        }
+        entry.module_name.assign(mname);
+        entry.func_name.assign(fname);
+        entry.trigger = static_cast<RunTriggerKind>(trigger_u8);
+        entry.outcome = static_cast<RunOutcome>(outcome_u8);
+        entry.error_code = static_cast<ErrorCode>(err_u16);
+        reply.entries.push_back(std::move(entry));
+    }
+    return reply;
+}
+
 Result<SubscribeResult> WhiskClient::Subscribe(TableId tid, bool send_initial_snapshot) {
     std::vector<uint8_t> buf;
     WbinWriter w(buf);

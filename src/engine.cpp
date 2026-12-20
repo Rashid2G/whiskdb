@@ -30,6 +30,19 @@ inline uint32_t ElapsedUs(std::chrono::steady_clock::time_point t0) noexcept {
     return static_cast<uint32_t>(us > 0 ? us : 0);
 }
 
+inline uint64_t ElapsedUsU64(std::chrono::steady_clock::time_point t0) noexcept {
+    const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now() - t0)
+                        .count();
+    return static_cast<uint64_t>(us > 0 ? us : 0);
+}
+
+inline int64_t NowEpochUs() noexcept {
+    return std::chrono::duration_cast<std::chrono::microseconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
+
 void EncodeErrorPayload(std::vector<uint8_t>& out, const Error& err) {
     WbinWriter w(out);
     w.WriteString(err.Message());
@@ -136,6 +149,9 @@ Engine::Engine(EngineOptions opts) : opts_(std::move(opts)) {
 }
 
 Engine::~Engine() {
+    if (run_log_) {
+        run_log_->Stop();
+    }
     if (wal_) {
         (void)wal_->FlushAndSync();
     }
@@ -143,6 +159,14 @@ Engine::~Engine() {
 
 Result<std::unique_ptr<Engine>> Engine::Open(EngineOptions opts) {
     auto eng = std::unique_ptr<Engine>(new Engine(std::move(opts)));
+    if (eng->opts_.run_log_enabled) {
+        auto rl = RunLogService::Create(RunLogServiceOptions{
+            .ring_capacity = eng->opts_.run_log_ring_capacity,
+            .file_path = eng->opts_.run_log_file,
+        });
+        if (!rl) return std::unexpected(rl.error());
+        eng->run_log_ = std::move(*rl);
+    }
     if (auto r = eng->Recover(); !r) {
         return std::unexpected(r.error());
     }
@@ -159,6 +183,9 @@ Result<std::unique_ptr<Engine>> Engine::Open(const Config& cfg) {
     opts.wasm_config.enable_fuel = cfg.WasmEnableFuel();
     opts.wasm_config.max_fuel = cfg.WasmMaxFuel();
     opts.admin_token = cfg.AdminToken();
+    opts.run_log_enabled = cfg.RunLogEnabled();
+    opts.run_log_ring_capacity = cfg.RunLogRingCapacity();
+    opts.run_log_file = cfg.RunLogFile();
     return Open(std::move(opts));
 }
 
@@ -539,7 +566,8 @@ Result<ModuleInfo> Engine::InstallPreparedModule(
     PreparedModule prepared,
     bool defer_strict_push,
     std::vector<SubscriptionHub::PendingPush>* deferred_pushes,
-    lsn_t* out_wait_lsn) {
+    lsn_t* out_wait_lsn,
+    SessionId session_id) {
     if (out_wait_lsn) *out_wait_lsn = 0;
 
     auto reg_res = EnsureWasm();
@@ -550,18 +578,39 @@ Result<ModuleInfo> Engine::InstallPreparedModule(
     auto* push_target = defer_strict_push ? deferred_pushes : (strict ? &local_deferred : nullptr);
 
     const std::string mod_name = prepared.name;
+    LifecycleHookRun hook_run{};
     store_.BeginTx();
-    auto pub_res = (*reg_res)->InstallPrepared(store_, std::move(prepared));
+    auto pub_res = (*reg_res)->InstallPrepared(
+        store_, std::move(prepared), run_log_ ? &hook_run : nullptr);
     if (!pub_res) {
         store_.RollbackTx();
         (*reg_res)->DiscardPendingTickSchedule(mod_name);
+        if (run_log_ && hook_run.ran) [[unlikely]] {
+            const auto trigger = hook_run.is_update ? RunTriggerKind::Update : RunTriggerKind::Init;
+            const std::string_view fname = hook_run.is_update ? "__update__" : "__init__";
+            run_log_->Record(hook_run.timestamp_us, mod_name, fname, trigger,
+                             hook_run.exec_us, hook_run.error_code, session_id, 0);
+        }
         return pub_res;
     }
 
     auto lsn_res = FinishCommit(strict, push_target);
     if (!lsn_res) {
         (*reg_res)->DiscardPendingTickSchedule(mod_name);
+        if (run_log_ && hook_run.ran) [[unlikely]] {
+            const auto trigger = hook_run.is_update ? RunTriggerKind::Update : RunTriggerKind::Init;
+            const std::string_view fname = hook_run.is_update ? "__update__" : "__init__";
+            run_log_->Record(hook_run.timestamp_us, mod_name, fname, trigger,
+                             hook_run.exec_us, lsn_res.error().Code(), session_id, 0);
+        }
         return std::unexpected(lsn_res.error());
+    }
+
+    if (run_log_ && hook_run.ran) [[unlikely]] {
+        const auto trigger = hook_run.is_update ? RunTriggerKind::Update : RunTriggerKind::Init;
+        const std::string_view fname = hook_run.is_update ? "__update__" : "__init__";
+        run_log_->Record(hook_run.timestamp_us, mod_name, fname, trigger,
+                         hook_run.exec_us, ErrorCode::Ok, session_id, *lsn_res);
     }
 
     ApplyPendingTickSchedule(pub_res->name);
@@ -611,7 +660,32 @@ Result<std::vector<uint8_t>> Engine::CallWhisk(std::string_view module_name,
                                                std::string_view func_name,
                                                std::span<const uint8_t> args,
                                                SessionId session_id) {
+    if (!run_log_) [[likely]] {
+        if (!module_registry_) {
+            return MAKE_ERROR(ErrorCode::NotFound, "Whisk module '{}' not found", module_name);
+        }
+        std::vector<uint8_t> out;
+        store_.BeginTx();
+        auto call_res = module_registry_->Call(store_, module_name, func_name, args, out, session_id);
+        if (!call_res) {
+            store_.RollbackTx();
+            module_registry_->DiscardPendingTickSchedule(module_name);
+            return std::unexpected(call_res.error());
+        }
+        auto lsn_res = CommitEmbeddedTx();
+        if (!lsn_res) {
+            module_registry_->DiscardPendingTickSchedule(module_name);
+            return std::unexpected(lsn_res.error());
+        }
+        ApplyPendingTickSchedule(module_name);
+        return out;
+    }
+
+    const int64_t ts_us = NowEpochUs();
+    const auto t0 = std::chrono::steady_clock::now();
     if (!module_registry_) {
+        run_log_->Record(ts_us, module_name, func_name, RunTriggerKind::Call,
+                         ElapsedUsU64(t0), ErrorCode::NotFound, session_id, 0);
         return MAKE_ERROR(ErrorCode::NotFound, "Whisk module '{}' not found", module_name);
     }
     std::vector<uint8_t> out;
@@ -620,14 +694,20 @@ Result<std::vector<uint8_t>> Engine::CallWhisk(std::string_view module_name,
     if (!call_res) {
         store_.RollbackTx();
         module_registry_->DiscardPendingTickSchedule(module_name);
+        run_log_->Record(ts_us, module_name, func_name, RunTriggerKind::Call,
+                         ElapsedUsU64(t0), call_res.error().Code(), session_id, 0);
         return std::unexpected(call_res.error());
     }
     auto lsn_res = CommitEmbeddedTx();
     if (!lsn_res) {
         module_registry_->DiscardPendingTickSchedule(module_name);
+        run_log_->Record(ts_us, module_name, func_name, RunTriggerKind::Call,
+                         ElapsedUsU64(t0), lsn_res.error().Code(), session_id, 0);
         return std::unexpected(lsn_res.error());
     }
     ApplyPendingTickSchedule(module_name);
+    run_log_->Record(ts_us, module_name, func_name, RunTriggerKind::Call,
+                     ElapsedUsU64(t0), ErrorCode::Ok, session_id, *lsn_res);
     return out;
 }
 
@@ -637,6 +717,26 @@ Result<std::vector<ModuleLogEntry>> Engine::GetModuleLogs(std::string_view modul
         return MAKE_ERROR(ErrorCode::NotFound, "Whisk module '{}' not found", module_name);
     }
     return module_registry_->GetLogs(module_name, limit);
+}
+
+std::vector<RunLogEntry> Engine::GetRunLogs(std::string_view module_name, uint32_t limit) {
+    if (!run_log_) return {};
+    return run_log_->Recent(module_name, limit);
+}
+
+RunLogStats Engine::GetRunLogStats() const noexcept {
+    if (!run_log_) return RunLogStats{};
+    return run_log_->Stats();
+}
+
+uint64_t Engine::RunLogDroppedCount() const noexcept {
+    return run_log_ ? run_log_->DroppedCount() : 0;
+}
+
+void Engine::FlushRunLogs() {
+    if (run_log_) {
+        run_log_->Flush();
+    }
 }
 
 bool Engine::IsSessionAdmin(SessionId session_id) const noexcept {
@@ -679,7 +779,14 @@ void Engine::ApplyPendingTickSchedule(std::string_view module_name) {
 }
 
 Result<void> Engine::RunScheduledTick(std::string_view module_name, uint64_t dt_ms) {
+    const bool log_runs = (run_log_ != nullptr);
+    const int64_t ts_us = log_runs ? NowEpochUs() : 0;
+    const auto t0 = log_runs ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (!module_registry_) {
+        if (log_runs) {
+            run_log_->Record(ts_us, module_name, "__tick__", RunTriggerKind::Tick,
+                             ElapsedUsU64(t0), ErrorCode::NotFound, 0, 0);
+        }
         return MAKE_ERROR(ErrorCode::NotFound, "Whisk module '{}' not found", module_name);
     }
     store_.BeginTx();
@@ -687,20 +794,39 @@ Result<void> Engine::RunScheduledTick(std::string_view module_name, uint64_t dt_
     if (!r) {
         store_.RollbackTx();
         module_registry_->DiscardPendingTickSchedule(module_name);
+        if (log_runs) {
+            run_log_->Record(ts_us, module_name, "__tick__", RunTriggerKind::Tick,
+                             ElapsedUsU64(t0), r.error().Code(), 0, 0);
+        }
         return r;
     }
     auto lsn_res = CommitEmbeddedTx();
     if (!lsn_res) {
         module_registry_->DiscardPendingTickSchedule(module_name);
+        if (log_runs) {
+            run_log_->Record(ts_us, module_name, "__tick__", RunTriggerKind::Tick,
+                             ElapsedUsU64(t0), lsn_res.error().Code(), 0, 0);
+        }
         return std::unexpected(lsn_res.error());
     }
     ApplyPendingTickSchedule(module_name);
+    if (log_runs) {
+        run_log_->Record(ts_us, module_name, "__tick__", RunTriggerKind::Tick,
+                         ElapsedUsU64(t0), ErrorCode::Ok, 0, *lsn_res);
+    }
     return {};
 }
 
 Result<std::vector<uint8_t>> Engine::CallWhiskTest(std::string_view module_name,
                                                    std::string_view test_func_name) {
+    const bool log_runs = (run_log_ != nullptr);
+    const int64_t ts_us = log_runs ? NowEpochUs() : 0;
+    const auto t0 = log_runs ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (!module_registry_) {
+        if (log_runs) {
+            run_log_->Record(ts_us, module_name, test_func_name, RunTriggerKind::Test,
+                             ElapsedUsU64(t0), ErrorCode::NotFound, 0, 0);
+        }
         return MAKE_ERROR(ErrorCode::NotFound, "Whisk module '{}' not found", module_name);
     }
     std::vector<uint8_t> out;
@@ -708,7 +834,15 @@ Result<std::vector<uint8_t>> Engine::CallWhiskTest(std::string_view module_name,
     auto call_res = module_registry_->CallTest(store_, module_name, test_func_name, out);
     store_.RollbackTx();
     if (!call_res) {
+        if (log_runs) {
+            run_log_->Record(ts_us, module_name, test_func_name, RunTriggerKind::Test,
+                             ElapsedUsU64(t0), call_res.error().Code(), 0, 0);
+        }
         return std::unexpected(call_res.error());
+    }
+    if (log_runs) {
+        run_log_->Record(ts_us, module_name, test_func_name, RunTriggerKind::Test,
+                         ElapsedUsU64(t0), ErrorCode::Ok, 0, 0);
     }
     return out;
 }
@@ -823,23 +957,38 @@ HandledResult Engine::HandleSessionOpened(SessionId session_id) {
     HandledResult out;
     if (!module_registry_) return out;
 
+    const bool log_runs = (run_log_ != nullptr);
     for (const auto& mname : module_registry_->ModulesWithOnConnect()) {
+        const int64_t ts_us = log_runs ? NowEpochUs() : 0;
+        const auto t0 = log_runs ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         store_.BeginTx();
         auto r = module_registry_->CallOnConnect(store_, mname, session_id);
         if (!r) {
             store_.RollbackTx();
             module_registry_->DiscardPendingTickSchedule(mname);
+            if (log_runs) {
+                run_log_->Record(ts_us, mname, "__on_connect__", RunTriggerKind::OnConnect,
+                                 ElapsedUsU64(t0), r.error().Code(), session_id, 0);
+            }
             LOG_WARN("[whisk:{}] __on_connect__ failed: {}", mname, r.error().Message());
             continue;
         }
         auto lsn_res = FinishCommit(true, &out.pending_pushes);
         if (!lsn_res) {
             module_registry_->DiscardPendingTickSchedule(mname);
+            if (log_runs) {
+                run_log_->Record(ts_us, mname, "__on_connect__", RunTriggerKind::OnConnect,
+                                 ElapsedUsU64(t0), lsn_res.error().Code(), session_id, 0);
+            }
             LOG_WARN("[whisk:{}] __on_connect__ commit failed: {}", mname, lsn_res.error().Message());
             continue;
         }
         if (*lsn_res > out.wait_lsn) out.wait_lsn = *lsn_res;
         ApplyPendingTickSchedule(mname);
+        if (log_runs) {
+            run_log_->Record(ts_us, mname, "__on_connect__", RunTriggerKind::OnConnect,
+                             ElapsedUsU64(t0), ErrorCode::Ok, session_id, *lsn_res);
+        }
     }
     return out;
 }
@@ -851,23 +1000,38 @@ HandledResult Engine::HandleSessionClosed(SessionId session_id) {
     HandledResult out;
     if (!module_registry_) return out;
 
+    const bool log_runs = (run_log_ != nullptr);
     for (const auto& mname : module_registry_->ModulesWithOnDisconnect()) {
+        const int64_t ts_us = log_runs ? NowEpochUs() : 0;
+        const auto t0 = log_runs ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         store_.BeginTx();
         auto r = module_registry_->CallOnDisconnect(store_, mname, session_id);
         if (!r) {
             store_.RollbackTx();
             module_registry_->DiscardPendingTickSchedule(mname);
+            if (log_runs) {
+                run_log_->Record(ts_us, mname, "__on_disconnect__", RunTriggerKind::OnDisconnect,
+                                 ElapsedUsU64(t0), r.error().Code(), session_id, 0);
+            }
             LOG_WARN("[whisk:{}] __on_disconnect__ failed: {}", mname, r.error().Message());
             continue;
         }
         auto lsn_res = FinishCommit(true, &out.pending_pushes);
         if (!lsn_res) {
             module_registry_->DiscardPendingTickSchedule(mname);
+            if (log_runs) {
+                run_log_->Record(ts_us, mname, "__on_disconnect__", RunTriggerKind::OnDisconnect,
+                                 ElapsedUsU64(t0), lsn_res.error().Code(), session_id, 0);
+            }
             LOG_WARN("[whisk:{}] __on_disconnect__ commit failed: {}", mname, lsn_res.error().Message());
             continue;
         }
         if (*lsn_res > out.wait_lsn) out.wait_lsn = *lsn_res;
         ApplyPendingTickSchedule(mname);
+        if (log_runs) {
+            run_log_->Record(ts_us, mname, "__on_disconnect__", RunTriggerKind::OnDisconnect,
+                             ElapsedUsU64(t0), ErrorCode::Ok, session_id, *lsn_res);
+        }
     }
     return out;
 }
@@ -876,22 +1040,38 @@ HandledResult Engine::HandleScheduledTick(std::string_view module_name, uint64_t
     HandledResult out;
     if (!module_registry_) return out;
 
+    const bool log_runs = (run_log_ != nullptr);
+    const int64_t ts_us = log_runs ? NowEpochUs() : 0;
+    const auto t0 = log_runs ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+
     store_.BeginTx();
     auto r = module_registry_->CallTick(store_, module_name, dt_ms);
     if (!r) {
         store_.RollbackTx();
         module_registry_->DiscardPendingTickSchedule(module_name);
+        if (log_runs) {
+            run_log_->Record(ts_us, module_name, "__tick__", RunTriggerKind::Tick,
+                             ElapsedUsU64(t0), r.error().Code(), 0, 0);
+        }
         LOG_WARN("[whisk:{}] __tick__ failed: {}", module_name, r.error().Message());
         return out;
     }
     auto lsn_res = FinishCommit(true, &out.pending_pushes);
     if (!lsn_res) {
         module_registry_->DiscardPendingTickSchedule(module_name);
+        if (log_runs) {
+            run_log_->Record(ts_us, module_name, "__tick__", RunTriggerKind::Tick,
+                             ElapsedUsU64(t0), lsn_res.error().Code(), 0, 0);
+        }
         LOG_WARN("[whisk:{}] __tick__ commit failed: {}", module_name, lsn_res.error().Message());
         return out;
     }
     out.wait_lsn = *lsn_res;
     ApplyPendingTickSchedule(module_name);
+    if (log_runs) {
+        run_log_->Record(ts_us, module_name, "__tick__", RunTriggerKind::Tick,
+                         ElapsedUsU64(t0), ErrorCode::Ok, 0, *lsn_res);
+    }
     return out;
 }
 
@@ -934,7 +1114,7 @@ HandledResult Engine::HandleInstallPreparedModule(
     }
 
     lsn_t wait_lsn = 0;
-    auto pub_res = InstallPreparedModule(std::move(*prepared_res), true, &out.pending_pushes, &wait_lsn);
+    auto pub_res = InstallPreparedModule(std::move(*prepared_res), true, &out.pending_pushes, &wait_lsn, session_id);
     if (!pub_res) {
         return fail(pub_res.error());
     }
@@ -1460,7 +1640,12 @@ HandledResult Engine::HandleRequest(SessionId session_id, const Request& req, co
             if (!r.ReadStringView(mname) || !r.ReadStringView(fname) || !r.ReadBytesSpan(args)) {
                 return fail(Error(ErrorCode::ProtocolError, "Malformed WhiskCall payload"));
             }
+            const int64_t ts_us = run_log_ ? NowEpochUs() : 0;
             if (!module_registry_) {
+                if (run_log_) [[unlikely]] {
+                    run_log_->Record(ts_us, mname, fname, RunTriggerKind::Call,
+                                     ElapsedUsU64(t0), ErrorCode::NotFound, session_id, 0);
+                }
                 return fail(Error(ErrorCode::NotFound, "Module not found"));
             }
             store_.BeginTx();
@@ -1468,11 +1653,19 @@ HandledResult Engine::HandleRequest(SessionId session_id, const Request& req, co
             if (!call_res) {
                 store_.RollbackTx();
                 module_registry_->DiscardPendingTickSchedule(mname);
+                if (run_log_) [[unlikely]] {
+                    run_log_->Record(ts_us, mname, fname, RunTriggerKind::Call,
+                                     ElapsedUsU64(t0), call_res.error().Code(), session_id, 0);
+                }
                 return fail(call_res.error());
             }
             auto lsn_res = FinishCommit(true, &out.pending_pushes);
             if (!lsn_res) {
                 module_registry_->DiscardPendingTickSchedule(mname);
+                if (run_log_) [[unlikely]] {
+                    run_log_->Record(ts_us, mname, fname, RunTriggerKind::Call,
+                                     ElapsedUsU64(t0), lsn_res.error().Code(), session_id, 0);
+                }
                 return fail(lsn_res.error());
             }
             ApplyPendingTickSchedule(mname);
@@ -1482,6 +1675,10 @@ HandledResult Engine::HandleRequest(SessionId session_id, const Request& req, co
                 ApplyStrictReadWait(out);
             }
             out.response.exec_us = ElapsedUs(t0);
+            if (run_log_) [[unlikely]] {
+                run_log_->Record(ts_us, mname, fname, RunTriggerKind::Call,
+                                 out.response.exec_us, ErrorCode::Ok, session_id, *lsn_res);
+            }
             return out;
         }
 
@@ -1574,6 +1771,39 @@ HandledResult Engine::HandleRequest(SessionId session_id, const Request& req, co
                 w.WriteI64(entry.timestamp_ms);
                 w.WriteU8(entry.level);
                 w.WriteString(entry.message);
+            }
+            out.response.exec_us = ElapsedUs(t0);
+            return out;
+        }
+
+        case Opcode::WhiskRunLogs: {
+            std::string_view mname;
+            uint32_t limit = 0;
+            if (!r.ReadStringView(mname)) {
+                return fail(Error(ErrorCode::ProtocolError, "Malformed WhiskRunLogs payload"));
+            }
+            if (r.Remaining() >= 4) {
+                if (!r.ReadU32(limit)) {
+                    return fail(Error(ErrorCode::ProtocolError, "Malformed WhiskRunLogs limit"));
+                }
+            }
+            auto entries = GetRunLogs(mname, limit);
+            const RunLogStats st = GetRunLogStats();
+            WbinWriter w(out.response.payload);
+            w.WriteU8(st.enabled ? 1 : 0);
+            w.WriteU64(st.total_recorded);
+            w.WriteU64(st.dropped_count);
+            w.WriteU32(static_cast<uint32_t>(entries.size()));
+            for (const auto& e : entries) {
+                w.WriteI64(e.timestamp_us);
+                w.WriteString(e.module_name);
+                w.WriteString(e.func_name);
+                w.WriteU8(static_cast<uint8_t>(e.trigger));
+                w.WriteU64(e.exec_us);
+                w.WriteU8(static_cast<uint8_t>(e.outcome));
+                w.WriteU16(static_cast<uint16_t>(e.error_code));
+                w.WriteU64(e.session_id);
+                w.WriteU64(e.committed_lsn);
             }
             out.response.exec_us = ElapsedUs(t0);
             return out;
