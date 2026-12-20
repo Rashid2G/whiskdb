@@ -59,6 +59,151 @@ void EncodePublishReply(const ModuleInfo& info, std::vector<uint8_t>& out) {
     }
 }
 
+void EncodeModuleDetails(const ModuleDetails& d, std::vector<uint8_t>& out) {
+    WbinWriter w(out);
+    w.WriteString(d.name);
+    w.WriteI64(d.version);
+    w.WriteString(d.sha256);
+    w.WriteI64(d.updated_at_us);
+    w.WriteU64(d.wasm_size);
+    w.WriteU64(d.linear_memory_bytes);
+    w.WriteU64(d.tick_interval_ms);
+    w.WriteU8(d.hook_flags);
+    w.WriteU32(static_cast<uint32_t>(d.exported_funcs.size()));
+    for (const auto& fn : d.exported_funcs) {
+        w.WriteString(fn);
+    }
+    w.WriteU32(static_cast<uint32_t>(d.test_funcs.size()));
+    for (const auto& fn : d.test_funcs) {
+        w.WriteString(fn);
+    }
+    w.WriteU32(static_cast<uint32_t>(d.func_metas.size()));
+    for (const auto& fm : d.func_metas) {
+        w.WriteString(fm.name);
+        w.WriteU8(static_cast<uint8_t>(fm.args.size()));
+        for (const auto& a : fm.args) {
+            w.WriteString(a.name);
+            w.WriteU8(static_cast<uint8_t>(a.type));
+        }
+        if (fm.return_type.has_value()) {
+            w.WriteU8(1);
+            w.WriteU8(static_cast<uint8_t>(*fm.return_type));
+        } else {
+            w.WriteU8(0);
+        }
+    }
+    w.WriteBytes(d.wasm_bytes);
+}
+
+std::string JsonQuoteCompact(std::string_view s) {
+    std::string out;
+    out.reserve(s.size() + 2);
+    out.push_back('"');
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"':  out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    out += std::format("\\u{:04x}", static_cast<unsigned>(c));
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+                break;
+        }
+    }
+    out.push_back('"');
+    return out;
+}
+
+std::string EncodeStringArrayJson(const std::vector<std::string>& items) {
+    std::string out = "[";
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (i > 0) out.push_back(',');
+        out += JsonQuoteCompact(items[i]);
+    }
+    out.push_back(']');
+    return out;
+}
+
+std::string EncodeFuncMetasJson(const std::vector<FuncMeta>& metas) {
+    std::string out = "[";
+    for (size_t i = 0; i < metas.size(); ++i) {
+        if (i > 0) out.push_back(',');
+        const auto& fm = metas[i];
+        out += "{\"name\":";
+        out += JsonQuoteCompact(fm.name);
+        out += ",\"args\":[";
+        for (size_t a = 0; a < fm.args.size(); ++a) {
+            if (a > 0) out.push_back(',');
+            out += "{\"name\":";
+            out += JsonQuoteCompact(fm.args[a].name);
+            out += ",\"type\":";
+            out += JsonQuoteCompact(ColumnTypeName(fm.args[a].type));
+            out.push_back('}');
+        }
+        out += "],\"return_type\":";
+        out += fm.return_type ? JsonQuoteCompact(ColumnTypeName(*fm.return_type)) : "null";
+        out.push_back('}');
+    }
+    out.push_back(']');
+    return out;
+}
+
+void EncodeSystemModuleRow(const ModuleDetails& d, std::vector<uint8_t>& out) {
+    WbinWriter w(out);
+    w.WriteString(d.name);
+    w.WriteI64(d.version);
+    w.WriteString(d.sha256);
+    w.WriteI64(d.updated_at_us);
+    w.WriteU64(d.wasm_size);
+    w.WriteU64(d.linear_memory_bytes);
+    w.WriteU64(d.tick_interval_ms);
+    w.WriteU32(static_cast<uint32_t>(d.hook_flags));
+    w.WriteString(EncodeStringArrayJson(d.exported_funcs));
+    w.WriteString(EncodeStringArrayJson(d.test_funcs));
+    w.WriteString(EncodeFuncMetasJson(d.func_metas));
+    w.WriteBytes(d.wasm_bytes);
+}
+
+struct DecodedModuleWriteRow {
+    std::string name;
+    std::vector<uint8_t> wasm_bytes;
+    size_t consumed_bytes{0};
+};
+
+Result<DecodedModuleWriteRow> DecodeSystemModuleWriteRow(std::span<const uint8_t> bytes) {
+    WbinReader r(bytes);
+    std::string_view name, sha, exports_j, tests_j, metas_j;
+    int64_t version = 0, updated_at = 0;
+    uint64_t wasm_sz = 0, mem_bytes = 0, tick_ms = 0;
+    uint32_t hook_flags = 0;
+    std::span<const uint8_t> wasm;
+    if (!r.ReadStringView(name) || !r.ReadI64(version) || !r.ReadStringView(sha) ||
+        !r.ReadI64(updated_at) || !r.ReadU64(wasm_sz) || !r.ReadU64(mem_bytes) ||
+        !r.ReadU64(tick_ms) || !r.ReadU32(hook_flags) || !r.ReadStringView(exports_j) ||
+        !r.ReadStringView(tests_j) || !r.ReadStringView(metas_j) || !r.ReadBytesSpan(wasm)) {
+        return MAKE_ERROR(ErrorCode::InvalidArgument,
+                          "Malformed WBIN row for system table '{}'", kSystemModulesTableName);
+    }
+    if (name.empty()) {
+        return MAKE_ERROR(ErrorCode::InvalidArgument, "Module name cannot be empty");
+    }
+    if (wasm.empty()) {
+        return MAKE_ERROR(ErrorCode::InvalidArgument, "Module '{}' wasm_bytes cannot be empty", name);
+    }
+    return DecodedModuleWriteRow{
+        .name = std::string(name),
+        .wasm_bytes = std::vector<uint8_t>(wasm.begin(), wasm.end()),
+        .consumed_bytes = r.Offset(),
+    };
+}
+
 bool IsValidColumnTypeU8(uint8_t v) noexcept {
     return v >= static_cast<uint8_t>(ColumnType::Bool) &&
            v <= static_cast<uint8_t>(ColumnType::Bytes);
@@ -252,10 +397,14 @@ Result<void> Engine::Recover() {
         auto reg_res = EnsureWasm();
         if (!reg_res) return std::unexpected(reg_res.error());
         for (auto& [_, rec] : recovered_mods) {
+            const std::string mname = rec.name;
             if (auto rr = (*reg_res)->RestoreModule(rec.name, rec.version, rec.sha256,
                                                     std::move(rec.wasm_bytes), rec.updated_at_us);
                 !rr) {
                 return rr;
+            }
+            if (const PersistentModule* restored = (*reg_res)->Find(mname)) {
+                SyncSystemModuleRow(*restored, recovered_lsn, false, nullptr);
             }
         }
     }
@@ -457,14 +606,126 @@ Result<void> Engine::AlterTableRenameColumn(TableId table_id, ColId col_id, std:
 
 #ifndef WHISKDB_DISABLE_SQL
 Result<SqlResult> Engine::ExecuteSql(std::string_view sql) {
+    struct PendingModWal {
+        bool is_delete{false};
+        std::string name;
+        std::optional<std::vector<uint8_t>> old_row;
+    };
+    std::vector<PendingModWal> pending_mods;
+
+    SqlSystemModuleHooks hooks;
+    hooks.write_module = [&](std::string_view name, std::span<const uint8_t> wasm_bytes, bool is_update) -> Result<void> {
+        auto prep = PreparePublishOffActor(name, wasm_bytes);
+        if (!prep) return std::unexpected(prep.error());
+        auto reg_res = EnsureWasm();
+        if (!reg_res) return std::unexpected(reg_res.error());
+        std::optional<std::vector<uint8_t>> old_row = store_.GetSystemModuleRow(name);
+        ModulePutOptions opts{};
+        opts.create_only = !is_update;
+        opts.update_only = is_update;
+        auto det = (*reg_res)->InstallPreparedWithOptions(store_, std::move(*prep), opts);
+        if (!det) return std::unexpected(det.error());
+        if (const PersistentModule* installed = (*reg_res)->Find(det->name)) {
+            std::vector<uint8_t> row_wbin;
+            EncodeSystemModuleRow(ModuleRegistry::BuildDetails(*installed, true), row_wbin);
+            (void)store_.UpsertSystemModuleRow(row_wbin);
+        }
+        pending_mods.push_back(PendingModWal{false, det->name, std::move(old_row)});
+        return {};
+    };
+    hooks.delete_module = [&](std::string_view name) -> Result<bool> {
+        if (!module_registry_ || !module_registry_->Remove(name)) {
+            return false;
+        }
+        NotifyTickSchedule(std::string(name), 0);
+        auto old_res = store_.DeleteSystemModuleRow(name);
+        std::optional<std::vector<uint8_t>> old_row = old_res ? std::move(*old_res) : std::nullopt;
+        pending_mods.push_back(PendingModWal{true, std::string(name), std::move(old_row)});
+        return true;
+    };
+
     store_.BeginTx();
-    auto res = SqlFrontend::Execute(store_, sql);
+    auto res = SqlFrontend::Execute(store_, sql, SqlExecuteOptions{true, true, &hooks});
     if (!res) {
         store_.RollbackTx();
         return res;
     }
-    auto lsn_res = CommitEmbeddedTx();
+
+    std::vector<SubscriptionHub::PendingPush> deferred;
+    const bool strict = (opts_.durability == DurabilityMode::Strict && wal_ != nullptr);
+    auto lsn_res = FinishCommit(strict, strict ? &deferred : nullptr);
     if (!lsn_res) return std::unexpected(lsn_res.error());
+    lsn_t final_lsn = *lsn_res;
+
+    for (auto& pm : pending_mods) {
+        if (!pm.is_delete) {
+            ApplyPendingTickSchedule(pm.name);
+            const PersistentModule* installed = module_registry_ ? module_registry_->Find(pm.name) : nullptr;
+            if (installed) {
+                std::vector<uint8_t> new_row;
+                EncodeSystemModuleRow(ModuleRegistry::BuildDetails(*installed, true), new_row);
+                (void)store_.UpsertSystemModuleRow(new_row);
+                if (opts_.durability != DurabilityMode::Ephemeral && wal_) {
+                    const lsn_t mod_lsn = store_.CurrentLsn() + 1;
+                    store_.SetCurrentLsn(mod_lsn);
+                    PersistedModuleRecord rec{
+                        .name = installed->name,
+                        .version = installed->version,
+                        .sha256 = installed->sha256,
+                        .wasm_bytes = installed->wasm_bytes,
+                        .updated_at_us = installed->updated_at_us,
+                    };
+                    std::vector<uint8_t> payload;
+                    EncodeModulePublishWal(rec, payload);
+                    if (auto wr = wal_->AppendRaw(mod_lsn, WalRecordType::ModulePublish, std::move(payload)); !wr) {
+                        return std::unexpected(wr.error());
+                    }
+                    final_lsn = mod_lsn;
+                }
+                if (sub_hub_.HasSubscribers(kSystemModulesTableId)) {
+                    TableDelta td;
+                    td.table_id = kSystemModulesTableId;
+                    td.inserted_count = 1;
+                    td.inserted_rows = std::move(new_row);
+                    if (pm.old_row && !pm.old_row->empty()) {
+                        td.deleted_count = 1;
+                        td.deleted_rows = std::move(*pm.old_row);
+                    }
+                    if (strict) sub_hub_.CollectTableDeltaPushes(final_lsn, td, deferred);
+                    else sub_hub_.BroadcastTableDelta(final_lsn, td);
+                }
+            }
+        } else {
+            if (opts_.durability != DurabilityMode::Ephemeral && wal_) {
+                const lsn_t del_lsn = store_.CurrentLsn() + 1;
+                store_.SetCurrentLsn(del_lsn);
+                std::vector<uint8_t> payload;
+                WbinWriter w(payload);
+                w.WriteString(pm.name);
+                if (auto wr = wal_->AppendRaw(del_lsn, WalRecordType::ModuleDelete, std::move(payload)); !wr) {
+                    return std::unexpected(wr.error());
+                }
+                final_lsn = del_lsn;
+            }
+            if (sub_hub_.HasSubscribers(kSystemModulesTableId) && pm.old_row && !pm.old_row->empty()) {
+                TableDelta td;
+                td.table_id = kSystemModulesTableId;
+                td.deleted_count = 1;
+                td.deleted_rows = std::move(*pm.old_row);
+                if (strict) sub_hub_.CollectTableDeltaPushes(final_lsn, td, deferred);
+                else sub_hub_.BroadcastTableDelta(final_lsn, td);
+            }
+        }
+    }
+
+    if (strict && final_lsn > 0) {
+        if (auto wr = wal_->WaitDurable(final_lsn); !wr) {
+            return std::unexpected(wr.error());
+        }
+        for (auto& p : deferred) {
+            if (p.sink) p.sink(std::move(p.body));
+        }
+    }
     return *res;
 }
 #endif
@@ -562,8 +823,56 @@ Result<PreparedModule> Engine::PreparePublishOffActor(std::string_view name,
     };
 }
 
-Result<ModuleInfo> Engine::InstallPreparedModule(
+void Engine::SyncSystemModuleRow(const PersistentModule& mod,
+                                 lsn_t lsn,
+                                 bool defer_strict_push,
+                                 std::vector<SubscriptionHub::PendingPush>* deferred_pushes) {
+    std::vector<uint8_t> new_row;
+    EncodeSystemModuleRow(ModuleRegistry::BuildDetails(mod, true), new_row);
+    std::vector<uint8_t> old_row;
+    if (auto r = store_.UpsertSystemModuleRow(new_row, &old_row); !r) {
+        LOG_WARN("Failed to sync _whisk_modules row for '{}': {}", mod.name, r.error().Message());
+        return;
+    }
+    if (sub_hub_.HasSubscribers(kSystemModulesTableId)) {
+        TableDelta td;
+        td.table_id = kSystemModulesTableId;
+        td.inserted_count = 1;
+        td.inserted_rows = std::move(new_row);
+        if (!old_row.empty()) {
+            td.deleted_count = 1;
+            td.deleted_rows = std::move(old_row);
+        }
+        if (defer_strict_push && opts_.durability == DurabilityMode::Strict && deferred_pushes) {
+            sub_hub_.CollectTableDeltaPushes(lsn, td, *deferred_pushes);
+        } else {
+            sub_hub_.BroadcastTableDelta(lsn, td);
+        }
+    }
+}
+
+void Engine::RemoveSystemModuleRow(std::string_view name,
+                                   lsn_t lsn,
+                                   bool defer_strict_push,
+                                   std::vector<SubscriptionHub::PendingPush>* deferred_pushes) {
+    auto old_res = store_.DeleteSystemModuleRow(name);
+    if (!old_res || !old_res->has_value() || (*old_res)->empty()) return;
+    if (sub_hub_.HasSubscribers(kSystemModulesTableId)) {
+        TableDelta td;
+        td.table_id = kSystemModulesTableId;
+        td.deleted_count = 1;
+        td.deleted_rows = std::move(**old_res);
+        if (defer_strict_push && opts_.durability == DurabilityMode::Strict && deferred_pushes) {
+            sub_hub_.CollectTableDeltaPushes(lsn, td, *deferred_pushes);
+        } else {
+            sub_hub_.BroadcastTableDelta(lsn, td);
+        }
+    }
+}
+
+Result<ModuleDetails> Engine::PutPreparedModule(
     PreparedModule prepared,
+    const ModulePutOptions& opts,
     bool defer_strict_push,
     std::vector<SubscriptionHub::PendingPush>* deferred_pushes,
     lsn_t* out_wait_lsn,
@@ -580,8 +889,8 @@ Result<ModuleInfo> Engine::InstallPreparedModule(
     const std::string mod_name = prepared.name;
     LifecycleHookRun hook_run{};
     store_.BeginTx();
-    auto pub_res = (*reg_res)->InstallPrepared(
-        store_, std::move(prepared), run_log_ ? &hook_run : nullptr);
+    auto pub_res = (*reg_res)->InstallPreparedWithOptions(
+        store_, std::move(prepared), opts, run_log_ ? &hook_run : nullptr);
     if (!pub_res) {
         store_.RollbackTx();
         (*reg_res)->DiscardPendingTickSchedule(mod_name);
@@ -616,9 +925,9 @@ Result<ModuleInfo> Engine::InstallPreparedModule(
     ApplyPendingTickSchedule(pub_res->name);
 
     lsn_t final_lsn = *lsn_res;
+    const PersistentModule* installed = (*reg_res)->Find(pub_res->name);
 
     if (opts_.durability != DurabilityMode::Ephemeral && wal_) {
-        const PersistentModule* installed = (*reg_res)->Find(pub_res->name);
         const lsn_t mod_lsn = store_.CurrentLsn() + 1;
         store_.SetCurrentLsn(mod_lsn);
         PersistedModuleRecord rec{
@@ -636,6 +945,11 @@ Result<ModuleInfo> Engine::InstallPreparedModule(
         final_lsn = mod_lsn;
     }
 
+    if (installed) {
+        SyncSystemModuleRow(*installed, final_lsn > 0 ? final_lsn : store_.CurrentLsn(), strict, push_target);
+        pub_res = ModuleRegistry::BuildDetails(*installed, opts.return_wasm);
+    }
+
     if (defer_strict_push) {
         if (out_wait_lsn) *out_wait_lsn = final_lsn;
     } else if (strict && final_lsn > 0) {
@@ -650,10 +964,44 @@ Result<ModuleInfo> Engine::InstallPreparedModule(
     return *pub_res;
 }
 
+Result<ModuleInfo> Engine::InstallPreparedModule(
+    PreparedModule prepared,
+    bool defer_strict_push,
+    std::vector<SubscriptionHub::PendingPush>* deferred_pushes,
+    lsn_t* out_wait_lsn) {
+    auto details = PutPreparedModule(std::move(prepared), ModulePutOptions{},
+                                     defer_strict_push, deferred_pushes, out_wait_lsn);
+    if (!details) return std::unexpected(details.error());
+    return ModuleInfo{
+        .name = std::move(details->name),
+        .version = details->version,
+        .sha256 = std::move(details->sha256),
+        .exported_funcs = std::move(details->exported_funcs),
+        .updated_at_us = details->updated_at_us,
+        .test_funcs = std::move(details->test_funcs),
+        .func_metas = std::move(details->func_metas),
+    };
+}
+
 Result<ModuleInfo> Engine::PublishModule(std::string_view name, std::span<const uint8_t> wasm_bytes) {
     auto prep = PreparePublishOffActor(name, wasm_bytes);
     if (!prep) return std::unexpected(prep.error());
     return InstallPreparedModule(std::move(*prep), false, nullptr, nullptr);
+}
+
+Result<ModuleDetails> Engine::PutModule(std::string_view name,
+                                        std::span<const uint8_t> wasm_bytes,
+                                        ModulePutOptions opts) {
+    auto prep = PreparePublishOffActor(name, wasm_bytes);
+    if (!prep) return std::unexpected(prep.error());
+    return PutPreparedModule(std::move(*prep), opts, false, nullptr, nullptr);
+}
+
+Result<ModuleDetails> Engine::GetModuleDetails(std::string_view name, bool include_wasm) const {
+    if (!module_registry_) {
+        return MAKE_ERROR(ErrorCode::NotFound, "Whisk module '{}' not found", name);
+    }
+    return module_registry_->GetDetails(name, include_wasm);
 }
 
 Result<std::vector<uint8_t>> Engine::CallWhisk(std::string_view module_name,
@@ -775,6 +1123,11 @@ void Engine::ApplyPendingTickSchedule(std::string_view module_name) {
     if (!module_registry_) return;
     if (auto next = module_registry_->CommitPendingTickSchedule(module_name)) {
         NotifyTickSchedule(std::string(module_name), *next);
+        if (const PersistentModule* mod = module_registry_->Find(module_name)) {
+            std::vector<uint8_t> row_wbin;
+            EncodeSystemModuleRow(ModuleRegistry::BuildDetails(*mod, true), row_wbin);
+            (void)store_.UpsertSystemModuleRow(row_wbin);
+        }
     }
 }
 
@@ -863,23 +1216,52 @@ Result<std::vector<FuncMeta>> Engine::GetModuleFuncMeta(std::string_view module_
     return mod->func_metas;
 }
 
-Result<void> Engine::DeleteModule(std::string_view name) {
+Result<bool> Engine::DeleteModuleInternal(std::string_view name,
+                                          bool defer_strict_push,
+                                          std::vector<SubscriptionHub::PendingPush>* deferred_pushes,
+                                          lsn_t* out_wait_lsn) {
+    if (out_wait_lsn) *out_wait_lsn = 0;
     if (!module_registry_ || !module_registry_->Remove(name)) {
-        return MAKE_ERROR(ErrorCode::NotFound, "Whisk module '{}' not found", name);
+        return false;
     }
     NotifyTickSchedule(std::string(name), 0);
+
+    const bool strict = (opts_.durability == DurabilityMode::Strict && wal_ != nullptr);
+    std::vector<SubscriptionHub::PendingPush> local_deferred;
+    auto* push_target = defer_strict_push ? deferred_pushes : (strict ? &local_deferred : nullptr);
+
+    lsn_t del_lsn = store_.CurrentLsn();
     if (opts_.durability != DurabilityMode::Ephemeral && wal_) {
-        const lsn_t del_lsn = store_.CurrentLsn() + 1;
+        del_lsn = store_.CurrentLsn() + 1;
         store_.SetCurrentLsn(del_lsn);
         std::vector<uint8_t> payload;
         WbinWriter w(payload);
         w.WriteString(name);
         if (auto wr = wal_->AppendRaw(del_lsn, WalRecordType::ModuleDelete, std::move(payload)); !wr) {
-            return wr;
+            return std::unexpected(wr.error());
         }
-        if (opts_.durability == DurabilityMode::Strict) {
-            return wal_->WaitDurable(del_lsn);
+    }
+
+    RemoveSystemModuleRow(name, del_lsn, strict, push_target);
+
+    if (defer_strict_push) {
+        if (out_wait_lsn) *out_wait_lsn = del_lsn;
+    } else if (strict && del_lsn > 0) {
+        if (auto dr = wal_->WaitDurable(del_lsn); !dr) {
+            return std::unexpected(dr.error());
         }
+        for (auto& p : local_deferred) {
+            if (p.sink) p.sink(std::move(p.body));
+        }
+    }
+    return true;
+}
+
+Result<void> Engine::DeleteModule(std::string_view name) {
+    auto r = DeleteModuleInternal(name, false, nullptr, nullptr);
+    if (!r) return std::unexpected(r.error());
+    if (!*r) {
+        return MAKE_ERROR(ErrorCode::NotFound, "Whisk module '{}' not found", name);
     }
     return {};
 }
@@ -1129,6 +1511,48 @@ HandledResult Engine::HandleInstallPreparedModule(
     return out;
 }
 
+HandledResult Engine::HandlePutPreparedModule(
+    SessionId session_id,
+    uint32_t req_id,
+    Result<PreparedModule> prepared_res,
+    ModulePutOptions opts,
+    std::chrono::steady_clock::time_point started_at) {
+    HandledResult out;
+    out.response.req_id = req_id;
+    out.response.status = ErrorCode::Ok;
+
+    auto fail = [&](const Error& err) -> HandledResult {
+        out.response.status = err.Code();
+        out.response.exec_us = ElapsedUs(started_at);
+        out.response.payload.clear();
+        EncodeErrorPayload(out.response.payload, err);
+        return out;
+    };
+
+    if (!IsSessionAdmin(session_id)) {
+        return fail(Error(ErrorCode::AccessDenied, "Admin authentication required"));
+    }
+
+    if (!prepared_res) {
+        return fail(prepared_res.error());
+    }
+
+    lsn_t wait_lsn = 0;
+    auto put_res = PutPreparedModule(std::move(*prepared_res), opts, true, &out.pending_pushes, &wait_lsn);
+    if (!put_res) {
+        return fail(put_res.error());
+    }
+    if (wait_lsn > 0) {
+        out.wait_lsn = wait_lsn;
+    } else {
+        ApplyStrictReadWait(out);
+    }
+
+    EncodeModuleDetails(*put_res, out.response.payload);
+    out.response.exec_us = ElapsedUs(started_at);
+    return out;
+}
+
 HandledResult Engine::HandleRequest(SessionId session_id, const Request& req, const PushSink& session_sink) {
     const auto t0 = std::chrono::steady_clock::now();
     HandledResult out;
@@ -1172,7 +1596,15 @@ HandledResult Engine::HandleRequest(SessionId session_id, const Request& req, co
         }
 
         case Opcode::ListSchema: {
-            auto schemas = store_.ListSchemas();
+            bool include_system = false;
+            if (r.Remaining() >= 1) {
+                uint8_t flags = 0;
+                if (!r.ReadU8(flags)) {
+                    return fail(Error(ErrorCode::ProtocolError, "Malformed ListSchema flags"));
+                }
+                include_system = (flags & 0x01) != 0;
+            }
+            auto schemas = store_.ListSchemas(include_system);
             WbinWriter w(out.response.payload);
             w.WriteU32(static_cast<uint32_t>(schemas.size()));
             for (const TableSchema* s : schemas) {
@@ -1427,19 +1859,125 @@ HandledResult Engine::HandleRequest(SessionId session_id, const Request& req, co
             if (!r.ReadStringView(sql)) {
                 return fail(Error(ErrorCode::ProtocolError, "Malformed SqlQuery payload"));
             }
+
+            struct PendingModWal {
+                bool is_delete{false};
+                std::string name;
+                std::optional<std::vector<uint8_t>> old_row;
+            };
+            std::vector<PendingModWal> pending_mods;
+
+            SqlSystemModuleHooks hooks;
+            hooks.write_module = [&](std::string_view name, std::span<const uint8_t> wasm_bytes, bool is_update) -> Result<void> {
+                auto prep = PreparePublishOffActor(name, wasm_bytes);
+                if (!prep) return std::unexpected(prep.error());
+                auto reg_res = EnsureWasm();
+                if (!reg_res) return std::unexpected(reg_res.error());
+                std::optional<std::vector<uint8_t>> old_row = store_.GetSystemModuleRow(name);
+                ModulePutOptions opts{};
+                opts.create_only = !is_update;
+                opts.update_only = is_update;
+                auto det = (*reg_res)->InstallPreparedWithOptions(store_, std::move(*prep), opts);
+                if (!det) return std::unexpected(det.error());
+                if (const PersistentModule* installed = (*reg_res)->Find(det->name)) {
+                    std::vector<uint8_t> row_wbin;
+                    EncodeSystemModuleRow(ModuleRegistry::BuildDetails(*installed, true), row_wbin);
+                    (void)store_.UpsertSystemModuleRow(row_wbin);
+                }
+                pending_mods.push_back(PendingModWal{false, det->name, std::move(old_row)});
+                return {};
+            };
+            hooks.delete_module = [&](std::string_view name) -> Result<bool> {
+                if (!module_registry_ || !module_registry_->Remove(name)) {
+                    return false;
+                }
+                NotifyTickSchedule(std::string(name), 0);
+                auto old_res = store_.DeleteSystemModuleRow(name);
+                std::optional<std::vector<uint8_t>> old_row = old_res ? std::move(*old_res) : std::nullopt;
+                pending_mods.push_back(PendingModWal{true, std::string(name), std::move(old_row)});
+                return true;
+            };
+
             store_.BeginTx();
             auto res = SqlFrontend::Execute(
                 store_, sql,
                 SqlExecuteOptions{.allow_drop_table = IsSessionAdmin(session_id),
-                                  .allow_admin_ddl = IsSessionAdmin(session_id)});
+                                  .allow_admin_ddl = IsSessionAdmin(session_id),
+                                  .module_hooks = &hooks});
             if (!res) {
                 store_.RollbackTx();
                 return fail(res.error());
             }
             auto lsn_res = FinishCommit(true, &out.pending_pushes);
             if (!lsn_res) return fail(lsn_res.error());
-            if (*lsn_res > 0) {
-                out.wait_lsn = *lsn_res;
+            lsn_t final_lsn = *lsn_res;
+
+            const bool strict = (opts_.durability == DurabilityMode::Strict && wal_ != nullptr);
+            for (auto& pm : pending_mods) {
+                if (!pm.is_delete) {
+                    ApplyPendingTickSchedule(pm.name);
+                    const PersistentModule* installed = module_registry_ ? module_registry_->Find(pm.name) : nullptr;
+                    if (installed) {
+                        std::vector<uint8_t> new_row;
+                        EncodeSystemModuleRow(ModuleRegistry::BuildDetails(*installed, true), new_row);
+                        (void)store_.UpsertSystemModuleRow(new_row);
+                        if (opts_.durability != DurabilityMode::Ephemeral && wal_) {
+                            const lsn_t mod_lsn = store_.CurrentLsn() + 1;
+                            store_.SetCurrentLsn(mod_lsn);
+                            PersistedModuleRecord rec{
+                                .name = installed->name,
+                                .version = installed->version,
+                                .sha256 = installed->sha256,
+                                .wasm_bytes = installed->wasm_bytes,
+                                .updated_at_us = installed->updated_at_us,
+                            };
+                            std::vector<uint8_t> payload;
+                            EncodeModulePublishWal(rec, payload);
+                            if (auto wr = wal_->AppendRaw(mod_lsn, WalRecordType::ModulePublish, std::move(payload)); !wr) {
+                                return fail(wr.error());
+                            }
+                            final_lsn = mod_lsn;
+                        }
+                        if (sub_hub_.HasSubscribers(kSystemModulesTableId)) {
+                            TableDelta td;
+                            td.table_id = kSystemModulesTableId;
+                            td.inserted_count = 1;
+                            td.inserted_rows = std::move(new_row);
+                            if (pm.old_row && !pm.old_row->empty()) {
+                                td.deleted_count = 1;
+                                td.deleted_rows = std::move(*pm.old_row);
+                            }
+                            const lsn_t push_lsn = final_lsn > 0 ? final_lsn : store_.CurrentLsn();
+                            if (strict) sub_hub_.CollectTableDeltaPushes(push_lsn, td, out.pending_pushes);
+                            else sub_hub_.BroadcastTableDelta(push_lsn, td);
+                        }
+                    }
+                } else {
+                    if (opts_.durability != DurabilityMode::Ephemeral && wal_) {
+                        const lsn_t del_lsn = store_.CurrentLsn() + 1;
+                        store_.SetCurrentLsn(del_lsn);
+                        std::vector<uint8_t> payload;
+                        WbinWriter w(payload);
+                        w.WriteString(pm.name);
+                        if (auto wr = wal_->AppendRaw(del_lsn, WalRecordType::ModuleDelete, std::move(payload)); !wr) {
+                            return fail(wr.error());
+                        }
+                        final_lsn = del_lsn;
+                    }
+                    if (sub_hub_.HasSubscribers(kSystemModulesTableId) && pm.old_row && !pm.old_row->empty()) {
+                        TableDelta td;
+                        td.table_id = kSystemModulesTableId;
+                        td.deleted_count = 1;
+                        td.deleted_rows = std::move(*pm.old_row);
+                        const lsn_t push_lsn = final_lsn > 0 ? final_lsn : store_.CurrentLsn();
+                        if (strict) sub_hub_.CollectTableDeltaPushes(push_lsn, td, out.pending_pushes);
+                        else sub_hub_.BroadcastTableDelta(push_lsn, td);
+                    }
+                }
+            }
+
+            if (final_lsn > 0) {
+                out.wait_lsn = final_lsn;
             } else {
                 ApplyStrictReadWait(out);
             }
@@ -1491,6 +2029,29 @@ HandledResult Engine::HandleRequest(SessionId session_id, const Request& req, co
             if (!r.ReadU32(tid) || !r.ReadBytesSpan(row_bytes)) {
                 return fail(Error(ErrorCode::ProtocolError, "Malformed RowInsert payload"));
             }
+            if (tid == kSystemModulesTableId) {
+                if (!IsSessionAdmin(session_id)) {
+                    return fail(Error(ErrorCode::AccessDenied, "Admin authentication required"));
+                }
+                auto dec = DecodeSystemModuleWriteRow(row_bytes);
+                if (!dec) return fail(dec.error());
+                auto prep = PreparePublishOffActor(dec->name, dec->wasm_bytes);
+                if (!prep) return fail(prep.error());
+                ModulePutOptions popts{};
+                popts.create_only = true;
+                popts.return_wasm = true;
+                lsn_t wait_lsn = 0;
+                auto put_res = PutPreparedModule(std::move(*prep), popts, true, &out.pending_pushes, &wait_lsn);
+                if (!put_res) return fail(put_res.error());
+                if (wait_lsn > 0) out.wait_lsn = wait_lsn;
+                else ApplyStrictReadWait(out);
+                std::vector<uint8_t> canonical_row;
+                EncodeSystemModuleRow(*put_res, canonical_row);
+                WbinWriter w(out.response.payload);
+                w.WriteBytes(canonical_row);
+                out.response.exec_us = ElapsedUs(t0);
+                return out;
+            }
             std::vector<uint8_t> row_mut(row_bytes.begin(), row_bytes.end());
             store_.BeginTx();
             auto res = store_.InsertRowMut(tid, row_mut);
@@ -1510,6 +2071,36 @@ HandledResult Engine::HandleRequest(SessionId session_id, const Request& req, co
             std::span<const uint8_t> row_bytes;
             if (!r.ReadU32(tid) || !r.ReadU32(iid) || !r.ReadBytesSpan(row_bytes)) {
                 return fail(Error(ErrorCode::ProtocolError, "Malformed RowUpdate payload"));
+            }
+            if (tid == kSystemModulesTableId) {
+                if (!IsSessionAdmin(session_id)) {
+                    return fail(Error(ErrorCode::AccessDenied, "Admin authentication required"));
+                }
+                if (iid != kSystemModulesPkIndexId) {
+                    return fail(Error(ErrorCode::NotFound, "Index not found on system table '_whisk_modules'"));
+                }
+                auto dec = DecodeSystemModuleWriteRow(row_bytes);
+                if (!dec) return fail(dec.error());
+                if (!module_registry_ || !module_registry_->Find(dec->name)) {
+                    ApplyStrictReadWait(out);
+                    WbinWriter w(out.response.payload);
+                    w.WriteBool(false);
+                    out.response.exec_us = ElapsedUs(t0);
+                    return out;
+                }
+                auto prep = PreparePublishOffActor(dec->name, dec->wasm_bytes);
+                if (!prep) return fail(prep.error());
+                ModulePutOptions popts{};
+                popts.update_only = true;
+                lsn_t wait_lsn = 0;
+                auto put_res = PutPreparedModule(std::move(*prep), popts, true, &out.pending_pushes, &wait_lsn);
+                if (!put_res) return fail(put_res.error());
+                if (wait_lsn > 0) out.wait_lsn = wait_lsn;
+                else ApplyStrictReadWait(out);
+                WbinWriter w(out.response.payload);
+                w.WriteBool(true);
+                out.response.exec_us = ElapsedUs(t0);
+                return out;
             }
             store_.BeginTx();
             auto res = store_.UpdateByUniqueIndex(tid, iid, row_bytes);
@@ -1533,6 +2124,25 @@ HandledResult Engine::HandleRequest(SessionId session_id, const Request& req, co
             std::span<const uint8_t> key_bytes;
             if (!r.ReadU32(tid) || !r.ReadU32(iid) || !r.ReadBytesSpan(key_bytes)) {
                 return fail(Error(ErrorCode::ProtocolError, "Malformed RowDelete payload"));
+            }
+            if (tid == kSystemModulesTableId) {
+                if (!IsSessionAdmin(session_id)) {
+                    return fail(Error(ErrorCode::AccessDenied, "Admin authentication required"));
+                }
+                if (iid != kSystemModulesPkIndexId) {
+                    return fail(Error(ErrorCode::NotFound, "Index not found on system table '_whisk_modules'"));
+                }
+                auto kr = DecodeWbinKey(ColumnType::String, key_bytes);
+                if (!kr) return fail(kr.error());
+                lsn_t wait_lsn = 0;
+                auto del_res = DeleteModuleInternal(kr->bytes, true, &out.pending_pushes, &wait_lsn);
+                if (!del_res) return fail(del_res.error());
+                if (wait_lsn > 0) out.wait_lsn = wait_lsn;
+                else ApplyStrictReadWait(out);
+                WbinWriter w(out.response.payload);
+                w.WriteU32(*del_res ? 1U : 0U);
+                out.response.exec_us = ElapsedUs(t0);
+                return out;
             }
             const Table* tbl = store_.GetTable(tid);
             if (!tbl) return fail(Error(ErrorCode::TableDoesNotExist, "Table not found"));
@@ -1562,6 +2172,34 @@ HandledResult Engine::HandleRequest(SessionId session_id, const Request& req, co
             if (!r.ReadU32(tid) || !r.ReadBytesSpan(batch)) {
                 return fail(Error(ErrorCode::ProtocolError, "Malformed RowsInsertBatch payload"));
             }
+            if (tid == kSystemModulesTableId) {
+                if (!IsSessionAdmin(session_id)) {
+                    return fail(Error(ErrorCode::AccessDenied, "Admin authentication required"));
+                }
+                uint32_t inserted = 0;
+                size_t pos = 0;
+                lsn_t max_lsn = 0;
+                while (pos < batch.size()) {
+                    auto dec = DecodeSystemModuleWriteRow(batch.subspan(pos));
+                    if (!dec) return fail(dec.error());
+                    auto prep = PreparePublishOffActor(dec->name, dec->wasm_bytes);
+                    if (!prep) return fail(prep.error());
+                    ModulePutOptions popts{};
+                    popts.create_only = true;
+                    lsn_t wait_lsn = 0;
+                    auto put_res = PutPreparedModule(std::move(*prep), popts, true, &out.pending_pushes, &wait_lsn);
+                    if (!put_res) return fail(put_res.error());
+                    if (wait_lsn > max_lsn) max_lsn = wait_lsn;
+                    pos += dec->consumed_bytes;
+                    ++inserted;
+                }
+                if (max_lsn > 0) out.wait_lsn = max_lsn;
+                else ApplyStrictReadWait(out);
+                WbinWriter w(out.response.payload);
+                w.WriteU32(inserted);
+                out.response.exec_us = ElapsedUs(t0);
+                return out;
+            }
             store_.BeginTx();
             auto res = store_.InsertBatch(tid, batch);
             if (!res) { store_.RollbackTx(); return fail(res.error()); }
@@ -1584,6 +2222,40 @@ HandledResult Engine::HandleRequest(SessionId session_id, const Request& req, co
             std::span<const uint8_t> batch;
             if (!r.ReadU32(tid) || !r.ReadU32(iid) || !r.ReadBytesSpan(batch)) {
                 return fail(Error(ErrorCode::ProtocolError, "Malformed RowsUpdateBatch payload"));
+            }
+            if (tid == kSystemModulesTableId) {
+                if (!IsSessionAdmin(session_id)) {
+                    return fail(Error(ErrorCode::AccessDenied, "Admin authentication required"));
+                }
+                if (iid != kSystemModulesPkIndexId) {
+                    return fail(Error(ErrorCode::NotFound, "Index not found on system table '_whisk_modules'"));
+                }
+                uint32_t updated = 0;
+                size_t pos = 0;
+                lsn_t max_lsn = 0;
+                while (pos < batch.size()) {
+                    auto dec = DecodeSystemModuleWriteRow(batch.subspan(pos));
+                    if (!dec) return fail(dec.error());
+                    pos += dec->consumed_bytes;
+                    if (!module_registry_ || !module_registry_->Find(dec->name)) {
+                        continue;
+                    }
+                    auto prep = PreparePublishOffActor(dec->name, dec->wasm_bytes);
+                    if (!prep) return fail(prep.error());
+                    ModulePutOptions popts{};
+                    popts.update_only = true;
+                    lsn_t wait_lsn = 0;
+                    auto put_res = PutPreparedModule(std::move(*prep), popts, true, &out.pending_pushes, &wait_lsn);
+                    if (!put_res) return fail(put_res.error());
+                    if (wait_lsn > max_lsn) max_lsn = wait_lsn;
+                    ++updated;
+                }
+                if (max_lsn > 0) out.wait_lsn = max_lsn;
+                else ApplyStrictReadWait(out);
+                WbinWriter w(out.response.payload);
+                w.WriteU32(updated);
+                out.response.exec_us = ElapsedUs(t0);
+                return out;
             }
             store_.BeginTx();
             auto res = store_.UpdateBatchByUniqueIndex(tid, iid, batch);
@@ -1705,21 +2377,14 @@ HandledResult Engine::HandleRequest(SessionId session_id, const Request& req, co
             }
             std::string_view mname;
             if (!r.ReadStringView(mname)) return fail(Error(ErrorCode::ProtocolError, "Missing module name"));
-            if (!module_registry_ || !module_registry_->Remove(mname)) {
+            lsn_t wait_lsn = 0;
+            auto del_res = DeleteModuleInternal(mname, true, &out.pending_pushes, &wait_lsn);
+            if (!del_res) return fail(del_res.error());
+            if (!*del_res) {
                 return fail(Error(ErrorCode::NotFound, std::format("Whisk module '{}' not found", mname)));
             }
-            NotifyTickSchedule(std::string(mname), 0);
-            if (opts_.durability != DurabilityMode::Ephemeral && wal_) {
-                const lsn_t del_lsn = store_.CurrentLsn() + 1;
-                store_.SetCurrentLsn(del_lsn);
-                std::vector<uint8_t> payload;
-                WbinWriter w(payload);
-                w.WriteString(mname);
-                if (auto wr = wal_->AppendRaw(del_lsn, WalRecordType::ModuleDelete, std::move(payload)); !wr) {
-                    return fail(wr.error());
-                }
-                out.wait_lsn = del_lsn;
-            }
+            if (wait_lsn > 0) out.wait_lsn = wait_lsn;
+            else ApplyStrictReadWait(out);
             out.response.exec_us = ElapsedUs(t0);
             return out;
         }
@@ -1809,6 +2474,55 @@ HandledResult Engine::HandleRequest(SessionId session_id, const Request& req, co
             return out;
         }
 
+        case Opcode::WhiskGet: {
+            std::string_view mname;
+            if (!r.ReadStringView(mname)) {
+                return fail(Error(ErrorCode::ProtocolError, "Missing module name"));
+            }
+            uint8_t flags = 0x01; // default: include wasm_bytes
+            if (r.Remaining() >= 1) {
+                if (!r.ReadU8(flags)) {
+                    return fail(Error(ErrorCode::ProtocolError, "Malformed WhiskGet flags"));
+                }
+            }
+            const bool include_wasm = (flags & 0x01) != 0;
+            auto det_res = GetModuleDetails(mname, include_wasm);
+            if (!det_res) return fail(det_res.error());
+            EncodeModuleDetails(*det_res, out.response.payload);
+            ApplyStrictReadWait(out);
+            out.response.exec_us = ElapsedUs(t0);
+            return out;
+        }
+
+        case Opcode::WhiskPut: {
+            if (!IsSessionAdmin(session_id)) {
+                return fail(Error(ErrorCode::AccessDenied, "Admin authentication required"));
+            }
+            std::string_view mname;
+            std::span<const uint8_t> wbytes;
+            if (!r.ReadStringView(mname) || !r.ReadBytesSpan(wbytes)) {
+                return fail(Error(ErrorCode::ProtocolError, "Malformed WhiskPut payload"));
+            }
+            ModulePutOptions popts{};
+            if (r.Remaining() >= 1) {
+                uint8_t flags = 0;
+                if (!r.ReadU8(flags)) {
+                    return fail(Error(ErrorCode::ProtocolError, "Malformed WhiskPut flags"));
+                }
+                popts.create_only = (flags & kPutCreateOnly) != 0;
+                popts.update_only = (flags & kPutUpdateOnly) != 0;
+                popts.return_wasm = (flags & kPutReturnWasm) != 0;
+                if ((flags & kPutCheckVersion) != 0) {
+                    int64_t exp_ver = 0;
+                    if (!r.ReadI64(exp_ver)) {
+                        return fail(Error(ErrorCode::ProtocolError, "Missing expected_version in WhiskPut"));
+                    }
+                    popts.expected_version = exp_ver;
+                }
+            }
+            auto prep = PreparePublishOffActor(mname, wbytes);
+            return HandlePutPreparedModule(session_id, req.req_id, std::move(prep), popts, t0);
+        }
         case Opcode::Subscribe: {
             uint8_t flags = 0, by_name = 0;
             if (!r.ReadU8(flags) || !r.ReadU8(by_name)) {

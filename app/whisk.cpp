@@ -1108,8 +1108,8 @@ bool RunSqlStatements(WhiskClient& client,
 #endif
 }
 
-bool PrintTables(WhiskClient& client, bool json_mode) {
-    auto r = client.ListSchema();
+bool PrintTables(WhiskClient& client, bool json_mode, bool include_system = false) {
+    auto r = client.ListSchema(include_system);
     if (!r) {
         std::println(stderr, "error: {}", r.error().Message());
         return false;
@@ -1153,8 +1153,13 @@ bool PrintTables(WhiskClient& client, bool json_mode) {
     return true;
 }
 
-bool PrintSchema(WhiskClient& client, std::optional<std::string_view> filter_table, bool json_mode) {
-    auto r = client.ListSchema();
+bool PrintSchema(WhiskClient& client,
+                 std::optional<std::string_view> filter_table,
+                 bool json_mode,
+                 bool include_system = false) {
+    const bool want_system = include_system ||
+                             (filter_table.has_value() && IsReservedSystemTableName(*filter_table));
+    auto r = client.ListSchema(want_system);
     if (!r) {
         std::println(stderr, "error: {}", r.error().Message());
         return false;
@@ -1231,7 +1236,7 @@ bool PrintSchema(WhiskClient& client, std::optional<std::string_view> filter_tab
 }
 
 bool PrintIndexes(WhiskClient& client, std::string_view table_name, bool json_mode) {
-    auto r = client.ListSchema();
+    auto r = client.ListSchema(IsReservedSystemTableName(table_name));
     if (!r) {
         std::println(stderr, "error: {}", r.error().Message());
         return false;
@@ -1515,6 +1520,239 @@ bool RunPublish(WhiskClient& client,
     return true;
 }
 
+std::vector<std::string> FormatHookNames(uint8_t hook_flags) {
+    std::vector<std::string> hooks;
+    if (hook_flags & kHookInit)         hooks.emplace_back("__init__");
+    if (hook_flags & kHookUpdate)       hooks.emplace_back("__update__");
+    if (hook_flags & kHookOnConnect)    hooks.emplace_back("__on_connect__");
+    if (hook_flags & kHookOnDisconnect) hooks.emplace_back("__on_disconnect__");
+    if (hook_flags & kHookTick)         hooks.emplace_back("__tick__");
+    return hooks;
+}
+
+std::string FormatModuleDetailsJson(const ModuleDetails& d) {
+    const auto hooks = FormatHookNames(d.hook_flags);
+    std::string out = std::format(
+        R"({{"name":{},"version":{},"sha256":{},"updated_at_us":{},"wasm_size":{},"linear_memory_bytes":{},"tick_interval_ms":{},"direct_abi":{},"hooks":[)",
+        JsonQuote(d.name), d.version, JsonQuote(d.sha256), d.updated_at_us,
+        d.wasm_size, d.linear_memory_bytes, d.tick_interval_ms,
+        (d.hook_flags & kAbiDirectPtrs) ? "true" : "false");
+    for (size_t i = 0; i < hooks.size(); ++i) {
+        if (i > 0) out += ",";
+        out += JsonQuote(hooks[i]);
+    }
+    out += R"(],"exported_funcs":[)";
+    for (size_t i = 0; i < d.exported_funcs.size(); ++i) {
+        if (i > 0) out += ",";
+        out += JsonQuote(d.exported_funcs[i]);
+    }
+    out += R"(],"test_funcs":[)";
+    for (size_t i = 0; i < d.test_funcs.size(); ++i) {
+        if (i > 0) out += ",";
+        out += JsonQuote(d.test_funcs[i]);
+    }
+    out += R"(],"func_metas":[)";
+    for (size_t i = 0; i < d.func_metas.size(); ++i) {
+        const auto& fm = d.func_metas[i];
+        if (i > 0) out += ",";
+        out += std::format(R"({{"name":{},"args":[)", JsonQuote(fm.name));
+        for (size_t a = 0; a < fm.args.size(); ++a) {
+            if (a > 0) out += ",";
+            out += std::format(R"({{"name":{},"type":{}}})",
+                               JsonQuote(fm.args[a].name), JsonQuote(ColumnTypeName(fm.args[a].type)));
+        }
+        out += R"(],"return_type":)";
+        out += fm.return_type ? JsonQuote(ColumnTypeName(*fm.return_type)) : "null";
+        out += "}";
+    }
+    out += "]}";
+    return out;
+}
+
+void PrintModuleDetailsHuman(const ModuleDetails& d) {
+    const auto hooks = FormatHookNames(d.hook_flags);
+    std::string hooks_str;
+    for (size_t i = 0; i < hooks.size(); ++i) {
+        if (i > 0) hooks_str += ", ";
+        hooks_str += hooks[i];
+    }
+
+    std::println("Module '{}' (v{})", d.name, d.version);
+    std::println("  sha256:        {}", d.sha256);
+    std::println("  updated_at:    {}", FormatTimestampUtcMs(d.updated_at_us / 1000));
+    std::println("  wasm_size:     {} bytes", d.wasm_size);
+    std::println("  linear_memory: {} bytes", d.linear_memory_bytes);
+    std::println("  direct_abi:    {}", (d.hook_flags & kAbiDirectPtrs) ? "yes" : "no");
+    std::println("  hooks:         {}", hooks_str.empty() ? "-" : hooks_str);
+    if (d.tick_interval_ms > 0) {
+        std::println("  tick_interval: {} ms", d.tick_interval_ms);
+    }
+
+    if (!d.func_metas.empty()) {
+        std::println("  functions ({}):", d.exported_funcs.size());
+        for (const auto& fn : d.exported_funcs) {
+            const FuncMeta* meta = nullptr;
+            for (const auto& fm : d.func_metas) {
+                if (fm.name == fn) { meta = &fm; break; }
+            }
+            if (meta) {
+                std::println("    {}", FormatFuncSignature(*meta));
+            } else {
+                std::println("    {}", fn);
+            }
+        }
+    } else if (!d.exported_funcs.empty()) {
+        std::println("  functions ({}):", d.exported_funcs.size());
+        for (const auto& fn : d.exported_funcs) {
+            std::println("    {}", fn);
+        }
+    } else {
+        std::println("  functions:     (none)");
+    }
+
+    if (!d.test_funcs.empty()) {
+        std::print("  tests ({}):     ", d.test_funcs.size());
+        for (size_t i = 0; i < d.test_funcs.size(); ++i) {
+            if (i > 0) std::print(", ");
+            std::print("{}", d.test_funcs[i]);
+        }
+        std::println("");
+    }
+}
+
+bool RunInspectModule(WhiskClient& client, std::string_view mod_name, bool json_mode) {
+    auto r = client.GetModule(mod_name, false);
+    if (!r) {
+        std::println(stderr, "error: {}", r.error().Message());
+        return false;
+    }
+    if (json_mode) {
+        std::println("{}", FormatModuleDetailsJson(*r));
+    } else {
+        PrintModuleDetailsHuman(*r);
+    }
+    return true;
+}
+
+bool RunFetchModule(WhiskClient& client,
+                    std::string_view mod_name,
+                    const std::optional<std::filesystem::path>& out_opt,
+                    bool write_meta,
+                    bool force,
+                    bool json_mode) {
+    auto r = client.GetModule(mod_name, true);
+    if (!r) {
+        std::println(stderr, "error: {}", r.error().Message());
+        return false;
+    }
+
+    std::error_code ec;
+    std::filesystem::path out_path;
+    if (!out_opt) {
+        out_path = std::filesystem::path(std::string(r->name) + ".wasm");
+    } else if (std::filesystem::is_directory(*out_opt, ec) ||
+               (!out_opt->empty() && out_opt->string().back() == '/')) {
+        out_path = *out_opt / (std::string(r->name) + ".wasm");
+    } else {
+        out_path = *out_opt;
+    }
+
+    if (std::filesystem::exists(out_path, ec) && !force) {
+        std::println(stderr, "error: output file '{}' already exists (pass --force to overwrite)",
+                     out_path.string());
+        return false;
+    }
+
+    if (out_path.has_parent_path()) {
+        std::filesystem::create_directories(out_path.parent_path(), ec);
+        if (ec) {
+            std::println(stderr, "error: failed to create directory '{}': {}",
+                         out_path.parent_path().string(), ec.message());
+            return false;
+        }
+    }
+
+    {
+        std::ofstream ofs(out_path, std::ios::binary | std::ios::trunc);
+        if (!ofs) {
+            std::println(stderr, "error: cannot write '{}'", out_path.string());
+            return false;
+        }
+        if (!r->wasm_bytes.empty()) {
+            ofs.write(reinterpret_cast<const char*>(r->wasm_bytes.data()),
+                      static_cast<std::streamsize>(r->wasm_bytes.size()));
+        }
+        if (!ofs.good()) {
+            std::println(stderr, "error: failed flushing '{}'", out_path.string());
+            return false;
+        }
+    }
+
+    std::optional<std::filesystem::path> meta_path;
+    if (write_meta) {
+        std::filesystem::path mp = out_path;
+        mp += ".meta.json";
+        if (std::filesystem::exists(mp, ec) && !force) {
+            std::println(stderr, "error: metadata file '{}' already exists (pass --force to overwrite)",
+                         mp.string());
+            return false;
+        }
+        std::ofstream mfs(mp, std::ios::trunc);
+        if (!mfs) {
+            std::println(stderr, "error: cannot write '{}'", mp.string());
+            return false;
+        }
+        mfs << FormatModuleDetailsJson(*r) << '\n';
+        if (!mfs.good()) {
+            std::println(stderr, "error: failed flushing '{}'", mp.string());
+            return false;
+        }
+        meta_path = mp;
+    }
+
+    if (json_mode) {
+        std::string meta_json = meta_path ? JsonQuote(meta_path->string()) : "null";
+        std::println(R"({{"ok":true,"output":{},"meta_file":{},"module":{}}})",
+                     JsonQuote(out_path.string()), meta_json, FormatModuleDetailsJson(*r));
+    } else {
+        const std::string short_sha = r->sha256.size() > 12 ? r->sha256.substr(0, 12) : r->sha256;
+        std::println("Fetched '{}' v{} [{}] -> {} ({} bytes)",
+                     r->name, r->version, short_sha, out_path.string(), r->wasm_bytes.size());
+        if (meta_path) {
+            std::println("  metadata: {}", meta_path->string());
+        }
+        std::println("Next steps:");
+        std::println("  whisk dev {} --name {}", out_path.string(), r->name);
+        std::println("  whisk deploy {} --name {}", out_path.string(), r->name);
+    }
+    return true;
+}
+
+bool RunPutModule(WhiskClient& client,
+                  std::string_view mod_name,
+                  const std::filesystem::path& wasm_path,
+                  const ModulePutOptions& opts,
+                  bool json_mode) {
+    auto bytes = ReadFileBytes(wasm_path);
+    if (!bytes) {
+        std::println(stderr, "error: {}", bytes.error().Message());
+        return false;
+    }
+    auto r = client.PutModule(mod_name, *bytes, opts);
+    if (!r) {
+        std::println(stderr, "error: {}", r.error().Message());
+        return false;
+    }
+    if (json_mode) {
+        std::println(R"({{"ok":true,"module":{}}})", FormatModuleDetailsJson(*r));
+    } else {
+        const std::string short_sha = r->sha256.size() > 12 ? r->sha256.substr(0, 12) : r->sha256;
+        std::println("Wrote '{}' v{} [{}] ({} bytes, {} exports)",
+                     r->name, r->version, short_sha, r->wasm_size, r->exported_funcs.size());
+    }
+    return true;
+}
+
 bool RunDeleteModule(WhiskClient& client, std::string_view mod_name, bool json_mode) {
     auto r = client.DeleteModule(mod_name);
     if (!r) {
@@ -1548,7 +1786,7 @@ bool RunScan(WhiskClient& client,
              std::string_view table_name,
              std::optional<size_t> limit,
              bool json_mode) {
-    auto schemas = client.ListSchema();
+    auto schemas = client.ListSchema(IsReservedSystemTableName(table_name));
     if (!schemas) {
         std::println(stderr, "error: {}", schemas.error().Message());
         return false;
@@ -1712,7 +1950,7 @@ bool RunSubscribeStream(WhiskClient& client,
                         std::string_view table_name,
                         bool send_snapshot,
                         bool json_mode) {
-    auto schemas = client.ListSchema();
+    auto schemas = client.ListSchema(IsReservedSystemTableName(table_name));
     if (!schemas) {
         std::println(stderr, "error: {}", schemas.error().Message());
         return false;
@@ -1878,6 +2116,9 @@ void PrintReplHelp() {
     std::println("  .schema [table]                 Show schema for all tables or one table");
     std::println("  .indexes <table>                Show indexes on a table");
     std::println("  .modules                        List published WASM modules");
+    std::println("  .inspect <name>                 Show full details, hooks, and typed signatures for a module");
+    std::println("  .fetch <name> [out.wasm]        Download a compiled .wasm module to disk");
+    std::println("  .put <name> <file.wasm>         Directly write/upsert a compiled .wasm module");
     std::println("  .stats                          Show server engine statistics");
     std::println("  .snapshot                       Trigger a database snapshot checkpoint");
     std::println("  .watch <table>                  Stream live decoded table updates (Ctrl-C to stop)");
@@ -1995,6 +2236,26 @@ int RunRepl(WhiskClient& client, std::string_view host, uint16_t port, bool init
                 else (void)PrintIndexes(client, toks[1], json_mode);
             } else if (cmd == ".modules") {
                 (void)PrintModules(client, json_mode);
+            } else if (cmd == ".inspect" || cmd == ".get") {
+                if (toks.size() < 2) std::println(stderr, "usage: {} <module>", cmd);
+                else (void)RunInspectModule(client, toks[1], json_mode);
+            } else if (cmd == ".fetch" || cmd == ".pull") {
+                if (toks.size() < 2) {
+                    std::println(stderr, "usage: {} <module> [output.wasm] [--meta] [--force]", cmd);
+                } else {
+                    std::optional<std::filesystem::path> out_p;
+                    bool write_meta = false;
+                    bool force = false;
+                    for (size_t ti = 2; ti < toks.size(); ++ti) {
+                        if (toks[ti] == "--meta") write_meta = true;
+                        else if (toks[ti] == "--force") force = true;
+                        else if (!out_p) out_p = std::filesystem::path(toks[ti]);
+                    }
+                    (void)RunFetchModule(client, toks[1], out_p, write_meta, force, json_mode);
+                }
+            } else if (cmd == ".put") {
+                if (toks.size() < 3) std::println(stderr, "usage: .put <name> <file.wasm>");
+                else (void)RunPutModule(client, toks[1], toks[2], ModulePutOptions{}, json_mode);
             } else if (cmd == ".stats") {
                 (void)PrintStats(client, json_mode);
             } else if (cmd == ".snapshot") {
@@ -2169,21 +2430,24 @@ void PrintUsage(std::FILE* out = stdout) {
     std::println(out, "  test [dir] [--sdk-include <dir>]");
     std::println(out, "");
     std::println(out, "Build & deploy:");
-    std::println(out, "  deploy [dir] [--name <override>] [--debug] [--sdk-include <dir>]");
-    std::println(out, "  dev [dir_or_cpp] [--name <override>] [--interval <ms>] [--debug] [--no-logs] [--sdk-include <dir>]");
+    std::println(out, "  deploy [dir|cpp|wasm] [--name <override>] [--debug] [--sdk-include <dir>]");
+    std::println(out, "  dev [dir|cpp|wasm] [--name <override>] [--interval <ms>] [--debug] [--no-logs] [--sdk-include <dir>]");
     std::println(out, "");
     std::println(out, "SQL & data:");
     std::println(out, "  repl                 Interactive SQL & admin REPL (default on TTY)");
     std::println(out, "  sql \"<query>\"        Execute SQL query");
     std::println(out, "  sql -f <file.sql>    Execute SQL script file");
-    std::println(out, "  tables               List tables");
-    std::println(out, "  schema [table]       Show table schema and indexes");
+    std::println(out, "  tables [--all]       List tables (pass --all to include system tables like _whisk_modules)");
+    std::println(out, "  schema [table] [--all]");
     std::println(out, "  scan <table> [--limit N]");
     std::println(out, "  subscribe <table> [--no-snapshot]");
     std::println(out, "");
     std::println(out, "WASM modules:");
     std::println(out, "  publish <name> <file.wasm>");
+    std::println(out, "  put <name> <file.wasm> [--create-only|--update-only] [--expected-version N]");
     std::println(out, "  modules | list");
+    std::println(out, "  inspect | get <module>");
+    std::println(out, "  fetch | pull <module> [out_path] [--meta] [--force]");
     std::println(out, "  call <mod> <fn> [args_json | --hex <hex> | --bin <file>]");
     std::println(out, "  logs <module> [--limit N]");
     std::println(out, "  runs [module] [--limit N]");
@@ -2206,11 +2470,11 @@ void PrintSubcommandHelp(std::string_view cmd, std::FILE* out = stdout) {
         std::println(out, "usage: whisk test [dir] [--sdk-include <dir>] [--json]");
         std::println(out, "  Build and run every WHISK_TEST function inside an isolated ephemeral engine.");
     } else if (cmd == "deploy") {
-        std::println(out, "usage: whisk deploy [dir] [--name <override>] [--debug] [--sdk-include <dir>] [--json]");
-        std::println(out, "  Build a local Whisk module project and publish it to the running whiskdb server.");
+        std::println(out, "usage: whisk deploy [dir|cpp|wasm] [--name <override>] [--debug] [--sdk-include <dir>] [--json]");
+        std::println(out, "  Build/validate a local Whisk module project, .cpp, or .wasm and publish it to whiskdb.");
     } else if (cmd == "dev") {
-        std::println(out, "usage: whisk dev [dir_or_cpp] [--name <override>] [--interval <ms>] [--debug] [--no-logs] [--sdk-include <dir>] [--json]");
-        std::println(out, "  Watch module source files, rebuild & hot-reload on save, and stream module logs.");
+        std::println(out, "usage: whisk dev [dir|cpp|wasm] [--name <override>] [--interval <ms>] [--debug] [--no-logs] [--sdk-include <dir>] [--json]");
+        std::println(out, "  Watch module source or .wasm file, rebuild/validate & hot-reload on save, and stream module logs.");
     } else if (cmd == "repl") {
         std::println(out, "usage: whisk repl [--json]");
         std::println(out, "  Start the interactive SQL and admin REPL connected to whiskdb.");
@@ -2233,9 +2497,18 @@ void PrintSubcommandHelp(std::string_view cmd, std::FILE* out = stdout) {
     } else if (cmd == "publish") {
         std::println(out, "usage: whisk publish <module_name> <file.wasm> [--json]");
         std::println(out, "  Publish or hot-reload a compiled .wasm module (requires admin auth if enabled).");
+    } else if (cmd == "put") {
+        std::println(out, "usage: whisk put <module_name> <file.wasm> [--create-only|--update-only] [--expected-version N] [--json]");
+        std::println(out, "  Directly write/upsert a compiled .wasm module with optional preconditions and full detail reply.");
     } else if (cmd == "modules" || cmd == "list") {
         std::println(out, "usage: whisk {} [--json]", cmd);
         std::println(out, "  List all published WASM modules, versions, SHA-256 digests, and exports.");
+    } else if (cmd == "inspect" || cmd == "get") {
+        std::println(out, "usage: whisk {} <module_name> [--json]", cmd);
+        std::println(out, "  Display full details, lifecycle hooks, memory stats, and typed function signatures for a module.");
+    } else if (cmd == "fetch" || cmd == "pull") {
+        std::println(out, "usage: whisk {} <module_name> [out_path] [--meta] [--force] [--json]", cmd);
+        std::println(out, "  Download a published module's compiled .wasm binary (and optional .meta.json) to disk.");
     } else if (cmd == "delete-module" || cmd == "delete") {
         std::println(out, "usage: whisk {} <module_name> [--json]", cmd);
         std::println(out, "  Delete a published WASM module from the server (requires admin auth if enabled).");
@@ -2887,8 +3160,10 @@ int main(int argc, char** argv) {
     // -------------------------------------------------------------------------
     const bool known_server_cmd =
         cmd == "repl" || cmd == "sql" || cmd == "tables" || cmd == "schema" ||
-        cmd == "scan" || cmd == "subscribe" || cmd == "publish" ||
+        cmd == "scan" || cmd == "subscribe" || cmd == "publish" || cmd == "put" ||
         cmd == "modules" || cmd == "list" ||
+        cmd == "inspect" || cmd == "get" ||
+        cmd == "fetch" || cmd == "pull" ||
         cmd == "delete-module" || cmd == "delete" ||
         cmd == "call" || cmd == "logs" || cmd == "runs" ||
         cmd == "ping" || cmd == "stats" || cmd == "snapshot";
@@ -2957,8 +3232,11 @@ int main(int argc, char** argv) {
     }
 
     if (cmd == "tables") {
+        bool include_system = false;
         for (; i < argc; ++i) {
-            if (std::string_view(argv[i]) == "--json") { json_mode = true; continue; }
+            const std::string_view a = argv[i];
+            if (a == "--json") { json_mode = true; continue; }
+            if (a == "--all" || a == "--system") { include_system = true; continue; }
             std::println(stderr, "error: unexpected argument '{}' for tables", argv[i]);
             return 2;
         }
@@ -2966,15 +3244,18 @@ int main(int argc, char** argv) {
         if (!ConnectAndAuth(client, host, port, token)) {
             return 1;
         }
-        return PrintTables(client, json_mode) ? 0 : 1;
+        return PrintTables(client, json_mode, include_system) ? 0 : 1;
     }
 
     if (cmd == "schema") {
         std::optional<std::string_view> tname;
+        bool include_system = false;
         for (; i < argc; ++i) {
-            if (std::string_view(argv[i]) == "--json") { json_mode = true; continue; }
-            if (!tname && !std::string_view(argv[i]).starts_with("-")) {
-                tname = argv[i];
+            const std::string_view a = argv[i];
+            if (a == "--json") { json_mode = true; continue; }
+            if (a == "--all" || a == "--system") { include_system = true; continue; }
+            if (!tname && !a.starts_with("-")) {
+                tname = a;
                 continue;
             }
             std::println(stderr, "error: unexpected argument '{}' for schema", argv[i]);
@@ -2984,7 +3265,7 @@ int main(int argc, char** argv) {
         if (!ConnectAndAuth(client, host, port, token)) {
             return 1;
         }
-        return PrintSchema(client, tname, json_mode) ? 0 : 1;
+        return PrintSchema(client, tname, json_mode, include_system) ? 0 : 1;
     }
 
     if (cmd == "scan") {
@@ -3136,6 +3417,118 @@ int main(int argc, char** argv) {
             return 1;
         }
         return PrintModules(client, json_mode) ? 0 : 1;
+    }
+
+    if (cmd == "inspect" || cmd == "get") {
+        std::optional<std::string_view> mname;
+        for (; i < argc; ++i) {
+            const std::string_view a = argv[i];
+            if (a == "--json") { json_mode = true; continue; }
+            if (a.starts_with("-")) {
+                std::println(stderr, "error: unknown option '{}' for {}", a, cmd);
+                return 2;
+            }
+            if (!mname) mname = a;
+            else {
+                std::println(stderr, "error: unexpected argument '{}' for {}", a, cmd);
+                return 2;
+            }
+        }
+        if (!mname) {
+            std::println(stderr, "usage: whisk {} <module_name> [--json]", cmd);
+            return 2;
+        }
+        WhiskClient client;
+        if (!ConnectAndAuth(client, host, port, token)) {
+            return 1;
+        }
+        return RunInspectModule(client, *mname, json_mode) ? 0 : 1;
+    }
+
+    if (cmd == "fetch" || cmd == "pull") {
+        std::optional<std::string_view> mname;
+        std::optional<std::filesystem::path> out_path;
+        bool write_meta = false;
+        bool force = false;
+        for (; i < argc; ++i) {
+            std::string_view flag;
+            std::optional<std::string_view> inline_val;
+            SplitFlagEq(argv[i], flag, inline_val);
+
+            if (flag == "--json") { json_mode = true; continue; }
+            if (flag == "--meta") { write_meta = true; continue; }
+            if (flag == "--force" || flag == "-f") { force = true; continue; }
+            if (flag == "-o" || flag == "--out" || flag == "--output") {
+                auto val = take_sub_val(i, flag, inline_val);
+                if (!val) return 2;
+                out_path = std::filesystem::path(*val);
+                continue;
+            }
+            if (flag.starts_with("-")) {
+                std::println(stderr, "error: unknown option '{}' for {}", argv[i], cmd);
+                return 2;
+            }
+            if (!mname) {
+                mname = argv[i];
+            } else if (!out_path) {
+                out_path = std::filesystem::path(argv[i]);
+            } else {
+                std::println(stderr, "error: unexpected argument '{}' for {}", argv[i], cmd);
+                return 2;
+            }
+        }
+        if (!mname) {
+            std::println(stderr, "usage: whisk {} <module_name> [out_path] [--meta] [--force] [--json]", cmd);
+            return 2;
+        }
+        WhiskClient client;
+        if (!ConnectAndAuth(client, host, port, token)) {
+            return 1;
+        }
+        return RunFetchModule(client, *mname, out_path, write_meta, force, json_mode) ? 0 : 1;
+    }
+
+    if (cmd == "put") {
+        std::vector<std::string_view> pos;
+        ModulePutOptions popts{};
+        for (; i < argc; ++i) {
+            std::string_view flag;
+            std::optional<std::string_view> inline_val;
+            SplitFlagEq(argv[i], flag, inline_val);
+
+            if (flag == "--json") { json_mode = true; continue; }
+            if (flag == "--create-only") { popts.create_only = true; continue; }
+            if (flag == "--update-only") { popts.update_only = true; continue; }
+            if (flag == "--expected-version") {
+                auto val = take_sub_val(i, flag, inline_val);
+                if (!val) return 2;
+                auto ver = ParseUintInRange(*val, 0, static_cast<uint64_t>(std::numeric_limits<int64_t>::max()));
+                if (!ver) {
+                    std::println(stderr, "error: invalid --expected-version '{}'", *val);
+                    return 2;
+                }
+                popts.expected_version = static_cast<int64_t>(*ver);
+                continue;
+            }
+            if (flag.starts_with("-")) {
+                std::println(stderr, "error: unknown option '{}' for put", argv[i]);
+                return 2;
+            }
+            pos.push_back(argv[i]);
+        }
+        if (pos.size() != 2) {
+            std::println(stderr, "usage: whisk put <module_name> <file.wasm> [--create-only|--update-only] [--expected-version N]");
+            return 2;
+        }
+        if (popts.create_only && popts.update_only) {
+            std::println(stderr, "error: cannot combine --create-only and --update-only");
+            return 2;
+        }
+        WhiskClient client;
+        if (!ConnectAndAuth(client, host, port, token)) {
+            return 1;
+        }
+        return RunPutModule(client, pos[0], pos[1], popts, json_mode) ? 0 : 1;
     }
 
     if (cmd == "publish") {

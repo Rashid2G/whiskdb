@@ -40,7 +40,7 @@ inline bool IsValidIndexKindU8(uint8_t v) noexcept {
 
 inline bool AppendRowBounded(const Table& t, RowPointer p, const Datastore& db,
                              RowIterState& it, size_t max_bytes) {
-    const BlobStore& bs = (t.StateTag() == SquashedOffset::TxState) ? db.TxBlobs() : db.Blobs();
+    const BlobStore& bs = db.BlobsForTable(t);
     const size_t row_sz = t.RowWbinByteSize(p, bs);
     if (row_sz > max_bytes || it.data.size() > max_bytes - row_sz) {
         return false;
@@ -510,7 +510,7 @@ wasm_trap_t* AbiIterAdvance(void*, wasmtime_caller_t* caller, wasmtime_val_raw_t
             return nullptr;
         }
         const auto& pages = tbl->Pages();
-        const BlobStore& bs = ctx->db->Blobs();
+        const BlobStore& bs = ctx->db->BlobsForTable(*tbl);
         const auto& sch = tbl->Schema();
         const uint16_t stride = sch.fixed_row_size;
         const bool fast_fixed = sch.static_layout.has_value() &&

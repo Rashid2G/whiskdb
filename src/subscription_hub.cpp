@@ -5,28 +5,53 @@
 
 namespace database {
 
-void SubscriptionHub::Subscribe(SessionId session_id, TableId table_id, PushSink sink) {
-    if (table_id >= table_subs_.size()) {
-        table_subs_.resize(table_id + 1);
+const std::vector<SubscriptionHub::Entry>* SubscriptionHub::FindSubscribers(TableId table_id) const noexcept {
+    if (table_id < table_subs_.size()) {
+        return table_subs_[table_id].empty() ? nullptr : &table_subs_[table_id];
     }
-    auto& subs = table_subs_[table_id];
-    for (auto& e : subs) {
+    if (IsSystemTableId(table_id) && !sys_table_subs_.empty()) {
+        auto it = sys_table_subs_.find(table_id);
+        if (it != sys_table_subs_.end() && !it->second.empty()) {
+            return &it->second;
+        }
+    }
+    return nullptr;
+}
+
+void SubscriptionHub::Subscribe(SessionId session_id, TableId table_id, PushSink sink) {
+    std::vector<Entry>* subs = nullptr;
+    if (IsSystemTableId(table_id)) {
+        subs = &sys_table_subs_[table_id];
+    } else {
+        if (table_id >= table_subs_.size()) {
+            table_subs_.resize(table_id + 1);
+        }
+        subs = &table_subs_[table_id];
+    }
+    for (auto& e : *subs) {
         if (e.session_id == session_id) {
             e.sink = std::move(sink);
             return;
         }
     }
-    subs.push_back(Entry{session_id, std::move(sink)});
+    subs->push_back(Entry{session_id, std::move(sink)});
     ++total_subscriptions_;
 }
 
 bool SubscriptionHub::Unsubscribe(SessionId session_id, TableId table_id) {
-    if (table_id >= table_subs_.size()) return false;
-    auto& subs = table_subs_[table_id];
-    for (size_t i = 0; i < subs.size(); ++i) {
-        if (subs[i].session_id == session_id) {
-            subs[i] = std::move(subs.back());
-            subs.pop_back();
+    std::vector<Entry>* subs = nullptr;
+    if (IsSystemTableId(table_id)) {
+        auto it = sys_table_subs_.find(table_id);
+        if (it == sys_table_subs_.end()) return false;
+        subs = &it->second;
+    } else {
+        if (table_id >= table_subs_.size()) return false;
+        subs = &table_subs_[table_id];
+    }
+    for (size_t i = 0; i < subs->size(); ++i) {
+        if ((*subs)[i].session_id == session_id) {
+            (*subs)[i] = std::move(subs->back());
+            subs->pop_back();
             --total_subscriptions_;
             return true;
         }
@@ -35,7 +60,7 @@ bool SubscriptionHub::Unsubscribe(SessionId session_id, TableId table_id) {
 }
 
 void SubscriptionHub::UnsubscribeSession(SessionId session_id) {
-    for (auto& subs : table_subs_) {
+    auto erase_from = [&](std::vector<Entry>& subs) {
         for (size_t i = 0; i < subs.size();) {
             if (subs[i].session_id == session_id) {
                 subs[i] = std::move(subs.back());
@@ -45,10 +70,20 @@ void SubscriptionHub::UnsubscribeSession(SessionId session_id) {
                 ++i;
             }
         }
-    }
+    };
+    for (auto& subs : table_subs_) erase_from(subs);
+    for (auto& [_, subs] : sys_table_subs_) erase_from(subs);
 }
 
 void SubscriptionHub::RemoveTable(TableId table_id) noexcept {
+    if (IsSystemTableId(table_id)) {
+        auto it = sys_table_subs_.find(table_id);
+        if (it != sys_table_subs_.end()) {
+            total_subscriptions_ -= it->second.size();
+            sys_table_subs_.erase(it);
+        }
+        return;
+    }
     if (table_id >= table_subs_.size()) return;
     auto& subs = table_subs_[table_id];
     if (!subs.empty()) {
@@ -97,22 +132,34 @@ SharedPayload SubscriptionHub::BuildDeltaPushBody(lsn_t lsn, const TableDelta& d
 void SubscriptionHub::BroadcastDiff(const TxDiff& diff) const {
     if (total_subscriptions_ == 0 || diff.tables.empty()) return;
     for (const auto& delta : diff.tables) {
-        if (!HasSubscribers(delta.table_id)) continue;
-        SharedPayload body = BuildDeltaPushBody(diff.lsn, delta);
-        for (const auto& sub : table_subs_[delta.table_id]) {
-            if (sub.sink) sub.sink(body);
-        }
+        BroadcastTableDelta(diff.lsn, delta);
+    }
+}
+
+void SubscriptionHub::BroadcastTableDelta(lsn_t lsn, const TableDelta& delta) const {
+    const auto* subs = FindSubscribers(delta.table_id);
+    if (!subs) return;
+    SharedPayload body = BuildDeltaPushBody(lsn, delta);
+    for (const auto& sub : *subs) {
+        if (sub.sink) sub.sink(body);
     }
 }
 
 void SubscriptionHub::CollectDiffPushes(const TxDiff& diff, std::vector<PendingPush>& out) const {
     if (total_subscriptions_ == 0 || diff.tables.empty()) return;
     for (const auto& delta : diff.tables) {
-        if (!HasSubscribers(delta.table_id)) continue;
-        SharedPayload body = BuildDeltaPushBody(diff.lsn, delta);
-        for (const auto& sub : table_subs_[delta.table_id]) {
-            if (sub.sink) out.push_back(PendingPush{sub.sink, body});
-        }
+        CollectTableDeltaPushes(diff.lsn, delta, out);
+    }
+}
+
+void SubscriptionHub::CollectTableDeltaPushes(lsn_t lsn,
+                                              const TableDelta& delta,
+                                              std::vector<PendingPush>& out) const {
+    const auto* subs = FindSubscribers(delta.table_id);
+    if (!subs) return;
+    SharedPayload body = BuildDeltaPushBody(lsn, delta);
+    for (const auto& sub : *subs) {
+        if (sub.sink) out.push_back(PendingPush{sub.sink, body});
     }
 }
 

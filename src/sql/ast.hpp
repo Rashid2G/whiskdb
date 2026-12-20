@@ -274,7 +274,9 @@ struct SelectStmt {
     std::optional<uint64_t> offset;
 };
 
-struct ShowTablesStmt {};
+struct ShowTablesStmt {
+    bool system_only{false};
+};
 
 struct DescribeStmt {
     std::string table_name;

@@ -53,7 +53,7 @@ public:
 
 private:
     struct ActorTask {
-        enum class Kind : uint8_t { Request, InstallModule, SessionOpened, SessionClosed, ModuleTick, HttpHealth };
+        enum class Kind : uint8_t { Request, InstallModule, PutModule, SessionOpened, SessionClosed, ModuleTick, HttpHealth };
         Kind kind{Kind::Request};
         SessionId session_id{0};
         std::weak_ptr<ClientSession> session;
@@ -61,6 +61,7 @@ private:
         uint32_t req_id{0};
         std::chrono::steady_clock::time_point started_at{};
         std::optional<Result<PreparedModule>> prepared_module;
+        ModulePutOptions put_options{};
         std::string module_name;
         uint64_t tick_dt_ms{0};
     };

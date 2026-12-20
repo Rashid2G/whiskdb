@@ -378,13 +378,115 @@ Result<TxDiff> TxDiff::Decode(std::span<const uint8_t> bytes) {
 // -----------------------------------------------------------------------------
 // Datastore Implementation
 // -----------------------------------------------------------------------------
-Datastore::Datastore() = default;
+Datastore::Datastore() {
+    InitSystemTables();
+}
 Datastore::~Datastore() = default;
+
+void Datastore::InitSystemTables() {
+    std::vector<ColumnDef> cols = {
+        {"name",                ColumnType::String, false, true,  false},
+        {"version",             ColumnType::I64,    false, false, false},
+        {"sha256",              ColumnType::String, false, false, false},
+        {"updated_at_us",       ColumnType::I64,    false, false, false},
+        {"wasm_size",           ColumnType::U64,    false, false, false},
+        {"linear_memory_bytes", ColumnType::U64,    false, false, false},
+        {"tick_interval_ms",    ColumnType::U64,    false, false, false},
+        {"hook_flags",          ColumnType::U32,    false, false, false},
+        {"exported_funcs",      ColumnType::String, false, false, false},
+        {"test_funcs",          ColumnType::String, false, false, false},
+        {"func_metas",          ColumnType::String, false, false, false},
+        {"wasm_bytes",          ColumnType::Bytes,  false, false, false},
+    };
+    std::vector<IndexDef> idxs = {
+        IndexDef{
+            .id = kSystemModulesPkIndexId,
+            .name = "pk__whisk_modules",
+            .col_id = 0,
+            .kind = IndexKind::UniqueHash,
+        },
+    };
+    auto schema_res = TableSchema::Build(
+        kSystemModulesTableId, std::string(kSystemModulesTableName), std::move(cols), std::move(idxs));
+    D_ASSERT(schema_res.has_value());
+    system_modules_table_ = std::make_unique<Table>(
+        std::move(*schema_res), SquashedOffset::CommittedState, &sys_page_pool_);
+}
+
+Result<void> Datastore::UpsertSystemModuleRow(std::span<const uint8_t> row_wbin,
+                                              std::vector<uint8_t>* out_old_row_wbin) {
+    if (out_old_row_wbin) out_old_row_wbin->clear();
+    if (!system_modules_table_) InitSystemTables();
+
+    const TableSchema& schema = system_modules_table_->Schema();
+    auto val_res = ValidateWbinRow(schema, row_wbin);
+    if (!val_res) return std::unexpected(val_res.error());
+    auto row = row_wbin.subspan(0, *val_res);
+
+    const TypedIndex* pk_idx = system_modules_table_->PrimaryKeyIndex();
+    if (!pk_idx) return MAKE_ERROR(ErrorCode::Internal, "_whisk_modules missing primary key index");
+
+    const KeyView key = ExtractKeyFromWbin(schema, 0, row);
+    const RowPointer existing = pk_idx->FindUnique(key);
+    if (!existing.IsNull()) {
+        if (out_old_row_wbin) {
+            system_modules_table_->ReadRowWbinAppend(existing, sys_blobs_, *out_old_row_wbin);
+        }
+        system_modules_table_->DeleteByPtr(existing, sys_blobs_, true);
+    }
+    auto ins = system_modules_table_->InsertWbin(row, sys_blobs_, true);
+    if (!ins) return std::unexpected(ins.error());
+    return {};
+}
+
+Result<std::optional<std::vector<uint8_t>>> Datastore::DeleteSystemModuleRow(std::string_view module_name) {
+    if (!system_modules_table_) return std::nullopt;
+    const TypedIndex* pk_idx = system_modules_table_->PrimaryKeyIndex();
+    if (!pk_idx) return MAKE_ERROR(ErrorCode::Internal, "_whisk_modules missing primary key index");
+
+    const KeyView key = KeyView::FromString(module_name);
+    const RowPointer existing = pk_idx->FindUnique(key);
+    if (existing.IsNull()) return std::nullopt;
+
+    std::vector<uint8_t> old_row;
+    system_modules_table_->ReadRowWbinAppend(existing, sys_blobs_, old_row);
+    system_modules_table_->DeleteByPtr(existing, sys_blobs_, true);
+    return old_row;
+}
+
+std::optional<std::vector<uint8_t>> Datastore::GetSystemModuleRow(std::string_view module_name) const {
+    if (!system_modules_table_) return std::nullopt;
+    const TypedIndex* pk_idx = system_modules_table_->PrimaryKeyIndex();
+    if (!pk_idx) return std::nullopt;
+
+    const KeyView key = KeyView::FromString(module_name);
+    const RowPointer existing = pk_idx->FindUnique(key);
+    if (existing.IsNull()) return std::nullopt;
+
+    std::vector<uint8_t> row;
+    system_modules_table_->ReadRowWbinAppend(existing, sys_blobs_, row);
+    return row;
+}
+
+void Datastore::ClearSystemModuleRows() {
+    if (system_modules_table_) {
+        system_modules_table_->Clear(sys_blobs_);
+    }
+    sys_blobs_.Clear();
+}
 
 Result<TableId> Datastore::CreateTable(std::string name,
                                        std::vector<ColumnDef> columns,
                                        std::vector<IndexDef> extra_indexes,
                                        std::optional<TableId> explicit_id) {
+    if (IsReservedSystemTableName(name)) {
+        return MAKE_ERROR(ErrorCode::AccessDenied,
+                          "Table name '{}' is reserved for the WhiskDB system catalog", name);
+    }
+    if (explicit_id.has_value() && IsSystemTableId(*explicit_id)) {
+        return MAKE_ERROR(ErrorCode::AccessDenied,
+                          "Table id {} is reserved for the WhiskDB system catalog", *explicit_id);
+    }
     if (name_to_table_.Find(std::string_view(name)) != nullptr) {
         return MAKE_ERROR(ErrorCode::AlreadyExists, "Table '{}' already exists", name);
     }
@@ -460,6 +562,9 @@ Result<TableId> Datastore::CreateTable(std::string name,
 }
 
 Result<void> Datastore::DropTable(TableId table_id) {
+    if (IsSystemTableId(table_id)) {
+        return MAKE_ERROR(ErrorCode::AccessDenied, "Cannot drop system table '{}'", kSystemModulesTableName);
+    }
     if (table_id >= tables_.size() || !tables_[table_id]) {
         return MAKE_ERROR(ErrorCode::TableDoesNotExist, "Table id {} does not exist", table_id);
     }
@@ -497,6 +602,9 @@ Result<void> Datastore::DropTable(TableId table_id) {
 }
 
 Result<IndexId> Datastore::CreateIndex(TableId table_id, std::string name, ColId col_id, IndexKind kind) {
+    if (IsSystemTableId(table_id)) {
+        return MAKE_ERROR(ErrorCode::AccessDenied, "Cannot create index on system table '{}'", kSystemModulesTableName);
+    }
     Table* tbl = GetTable(table_id);
     if (!tbl) {
         return MAKE_ERROR(ErrorCode::TableDoesNotExist, "Table id {} does not exist", table_id);
@@ -569,6 +677,9 @@ Result<IndexId> Datastore::CreateIndex(TableId table_id, std::string name, ColId
 }
 
 Result<void> Datastore::DropIndex(TableId table_id, IndexId index_id) {
+    if (IsSystemTableId(table_id)) {
+        return MAKE_ERROR(ErrorCode::AccessDenied, "Cannot drop index on system table '{}'", kSystemModulesTableName);
+    }
     Table* tbl = GetTable(table_id);
     if (!tbl) {
         return MAKE_ERROR(ErrorCode::TableDoesNotExist, "Table id {} does not exist", table_id);
@@ -631,6 +742,9 @@ Result<void> Datastore::AlterTableRenameColumn(TableId table_id, ColId col_id, s
 
 Result<void> Datastore::AlterTableAddColumnImpl(TableId table_id, ColumnDef col, Value default_val,
                                                 bool update_indexes, bool record_tx) {
+    if (IsSystemTableId(table_id)) {
+        return MAKE_ERROR(ErrorCode::AccessDenied, "Cannot alter system table '{}'", kSystemModulesTableName);
+    }
     Table* tbl = GetTable(table_id);
     if (!tbl) {
         return MAKE_ERROR(ErrorCode::TableDoesNotExist, "Table id {} does not exist", table_id);
@@ -720,6 +834,9 @@ Result<void> Datastore::AlterTableAddColumnImpl(TableId table_id, ColumnDef col,
 
 Result<void> Datastore::AlterTableDropColumnImpl(TableId table_id, ColId col_id,
                                                  bool update_indexes, bool record_tx) {
+    if (IsSystemTableId(table_id)) {
+        return MAKE_ERROR(ErrorCode::AccessDenied, "Cannot alter system table '{}'", kSystemModulesTableName);
+    }
     Table* tbl = GetTable(table_id);
     if (!tbl) {
         return MAKE_ERROR(ErrorCode::TableDoesNotExist, "Table id {} does not exist", table_id);
@@ -821,6 +938,13 @@ Result<void> Datastore::AlterTableDropColumnImpl(TableId table_id, ColId col_id,
 }
 
 Result<void> Datastore::AlterTableRenameTableImpl(TableId table_id, std::string new_name, bool record_tx) {
+    if (IsSystemTableId(table_id)) {
+        return MAKE_ERROR(ErrorCode::AccessDenied, "Cannot rename system table '{}'", kSystemModulesTableName);
+    }
+    if (IsReservedSystemTableName(new_name)) {
+        return MAKE_ERROR(ErrorCode::AccessDenied,
+                          "Table name '{}' is reserved for the WhiskDB system catalog", new_name);
+    }
     Table* tbl = GetTable(table_id);
     if (!tbl) {
         return MAKE_ERROR(ErrorCode::TableDoesNotExist, "Table id {} does not exist", table_id);
@@ -862,6 +986,9 @@ Result<void> Datastore::AlterTableRenameTableImpl(TableId table_id, std::string 
 
 Result<void> Datastore::AlterTableRenameColumnImpl(TableId table_id, ColId col_id,
                                                    std::string new_name, bool record_tx) {
+    if (IsSystemTableId(table_id)) {
+        return MAKE_ERROR(ErrorCode::AccessDenied, "Cannot alter system table '{}'", kSystemModulesTableName);
+    }
     Table* tbl = GetTable(table_id);
     if (!tbl) {
         return MAKE_ERROR(ErrorCode::TableDoesNotExist, "Table id {} does not exist", table_id);
@@ -909,7 +1036,11 @@ Result<void> Datastore::AlterTableRenameColumnImpl(TableId table_id, ColId col_i
 
 std::optional<TableId> Datastore::FindTableId(std::string_view name) const noexcept {
     const TableId* p = name_to_table_.Find(name);
-    return p ? std::optional<TableId>(*p) : std::nullopt;
+    if (p) return *p;
+    if (name == kSystemModulesTableName && system_modules_table_) {
+        return kSystemModulesTableId;
+    }
+    return std::nullopt;
 }
 
 std::optional<IndexId> Datastore::FindIndexId(TableId table_id, std::string_view name) const noexcept {
@@ -920,11 +1051,22 @@ std::optional<IndexId> Datastore::FindIndexId(TableId table_id, std::string_view
     return tbl->Schema().indexes[*slot].id;
 }
 
-std::vector<const TableSchema*> Datastore::ListSchemas() const {
+std::vector<const TableSchema*> Datastore::ListSchemas(bool include_system) const {
     std::vector<const TableSchema*> out;
-    out.reserve(live_table_count_);
+    out.reserve(live_table_count_ + (include_system ? 1 : 0));
     for (const auto& t : tables_) {
         if (t) out.push_back(&t->Schema());
+    }
+    if (include_system && system_modules_table_) {
+        out.push_back(&system_modules_table_->Schema());
+    }
+    return out;
+}
+
+std::vector<const TableSchema*> Datastore::ListSystemSchemas() const {
+    std::vector<const TableSchema*> out;
+    if (system_modules_table_) {
+        out.push_back(&system_modules_table_->Schema());
     }
     return out;
 }
@@ -1255,6 +1397,10 @@ Result<TxDiff> Datastore::CommitTx(bool emit_all_diffs,
 }
 
 Result<RowPointer> Datastore::InsertRowMut(TableId table_id, std::span<uint8_t> wbin_mut) {
+    if (IsSystemTableId(table_id)) {
+        return MAKE_ERROR(ErrorCode::AccessDenied,
+                          "Direct datastore mutation of system table '{}' is not allowed", kSystemModulesTableName);
+    }
     Table* committed = GetTable(table_id);
     if (!committed) {
         return MAKE_ERROR(ErrorCode::TableDoesNotExist, "Table id {} does not exist", table_id);
@@ -1404,6 +1550,10 @@ Result<RowPointer> Datastore::InsertRow(TableId table_id, std::span<const uint8_
 }
 
 Result<uint32_t> Datastore::InsertBatch(TableId table_id, std::span<const uint8_t> packed_wbin) {
+    if (IsSystemTableId(table_id)) {
+        return MAKE_ERROR(ErrorCode::AccessDenied,
+                          "Direct datastore mutation of system table '{}' is not allowed", kSystemModulesTableName);
+    }
     Table* committed = GetTable(table_id);
     if (!committed) {
         return MAKE_ERROR(ErrorCode::TableDoesNotExist, "Table id {} does not exist", table_id);
@@ -1467,6 +1617,10 @@ Result<uint32_t> Datastore::InsertBatch(TableId table_id, std::span<const uint8_
 
 Result<bool> Datastore::UpdateByUniqueIndex(TableId table_id, IndexId index_id,
                                             std::span<const uint8_t> wbin_row) {
+    if (IsSystemTableId(table_id)) {
+        return MAKE_ERROR(ErrorCode::AccessDenied,
+                          "Direct datastore mutation of system table '{}' is not allowed", kSystemModulesTableName);
+    }
     Table* committed = GetTable(table_id);
     if (!committed) {
         return MAKE_ERROR(ErrorCode::TableDoesNotExist, "Table id {} does not exist", table_id);
@@ -1599,6 +1753,10 @@ Result<bool> Datastore::UpdateByUniqueIndex(TableId table_id, IndexId index_id,
 
 Result<uint32_t> Datastore::UpdateBatchByUniqueIndex(TableId table_id, IndexId index_id,
                                                      std::span<const uint8_t> packed_wbin) {
+    if (IsSystemTableId(table_id)) {
+        return MAKE_ERROR(ErrorCode::AccessDenied,
+                          "Direct datastore mutation of system table '{}' is not allowed", kSystemModulesTableName);
+    }
     Table* committed = GetTable(table_id);
     if (!committed) {
         return MAKE_ERROR(ErrorCode::TableDoesNotExist, "Table id {} does not exist", table_id);
@@ -1743,6 +1901,10 @@ Result<uint32_t> Datastore::UpdateBatchByUniqueIndex(TableId table_id, IndexId i
 }
 
 Result<uint32_t> Datastore::DeleteByIndexPoint(TableId table_id, IndexId index_id, const KeyView& key) {
+    if (IsSystemTableId(table_id)) {
+        return MAKE_ERROR(ErrorCode::AccessDenied,
+                          "Direct datastore mutation of system table '{}' is not allowed", kSystemModulesTableName);
+    }
     Table* committed = GetTable(table_id);
     if (!committed) {
         return MAKE_ERROR(ErrorCode::TableDoesNotExist, "Table id {} does not exist", table_id);
@@ -1791,6 +1953,10 @@ Result<uint32_t> Datastore::DeleteByIndexPoint(TableId table_id, IndexId index_i
 Result<uint32_t> Datastore::DeleteByIndexRange(TableId table_id, IndexId index_id,
                                                const KeyView* lo, bool lo_inc,
                                                const KeyView* hi, bool hi_inc) {
+    if (IsSystemTableId(table_id)) {
+        return MAKE_ERROR(ErrorCode::AccessDenied,
+                          "Direct datastore mutation of system table '{}' is not allowed", kSystemModulesTableName);
+    }
     Table* committed = GetTable(table_id);
     if (!committed) {
         return MAKE_ERROR(ErrorCode::TableDoesNotExist, "Table id {} does not exist", table_id);
@@ -1837,6 +2003,9 @@ Result<uint32_t> Datastore::DeleteByIndexRange(TableId table_id, IndexId index_i
 }
 
 Result<void> Datastore::ClearTable(TableId table_id) {
+    if (IsSystemTableId(table_id)) {
+        return MAKE_ERROR(ErrorCode::AccessDenied, "Cannot clear system table '{}'", kSystemModulesTableName);
+    }
     Table* committed = GetTable(table_id);
     if (!committed) {
         return MAKE_ERROR(ErrorCode::TableDoesNotExist, "Table id {} does not exist", table_id);
@@ -2053,7 +2222,7 @@ Result<uint32_t> Datastore::ScanTableToWbin(TableId table_id, std::vector<uint8_
     }
     const TxTableOverlay* ov = (in_tx_ && !active_overlay_ids_.empty()) ? FindOverlay(table_id) : nullptr;
     if (!ov) {
-        return committed->ScanAllToWbin(blobs_, out);
+        return committed->ScanAllToWbin(BlobsForTable(*committed), out);
     }
 
     uint32_t count = 0;
@@ -2063,7 +2232,7 @@ Result<uint32_t> Datastore::ScanTableToWbin(TableId table_id, std::vector<uint8_
     }
 
     auto res = ScanTable(table_id, [&](const Table& tbl, RowPointer ptr) {
-        const BlobStore& bs = (tbl.StateTag() == SquashedOffset::TxState) ? tx_blobs_ : blobs_;
+        const BlobStore& bs = BlobsForTable(tbl);
         tbl.ReadRowWbinAppend(ptr, bs, out);
         ++count;
         return true;
@@ -2309,6 +2478,7 @@ void Datastore::ResetAll() {
     next_table_id_ = 0;
     next_index_id_ = 1;
     current_lsn_ = 0;
+    ClearSystemModuleRows();
     BumpSchemaEpoch();
 }
 

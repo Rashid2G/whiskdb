@@ -316,7 +316,7 @@ bool QualifierMatches(const std::optional<std::string>& qualifier,
 // -----------------------------------------------------------------------------
 std::optional<TableId> FindTableIdInsensitive(const Datastore& db, std::string_view name) noexcept {
     if (auto exact = db.FindTableId(name)) return exact;
-    for (const TableSchema* s : db.ListSchemas()) {
+    for (const TableSchema* s : db.ListSchemas(true)) {
         if (s && AsciiIEquals(s->name, name)) return s->id;
     }
     return std::nullopt;
