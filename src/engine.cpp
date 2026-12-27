@@ -968,9 +968,10 @@ Result<ModuleInfo> Engine::InstallPreparedModule(
     PreparedModule prepared,
     bool defer_strict_push,
     std::vector<SubscriptionHub::PendingPush>* deferred_pushes,
-    lsn_t* out_wait_lsn) {
+    lsn_t* out_wait_lsn,
+    SessionId session_id) {
     auto details = PutPreparedModule(std::move(prepared), ModulePutOptions{},
-                                     defer_strict_push, deferred_pushes, out_wait_lsn);
+                                     defer_strict_push, deferred_pushes, out_wait_lsn, session_id);
     if (!details) return std::unexpected(details.error());
     return ModuleInfo{
         .name = std::move(details->name),

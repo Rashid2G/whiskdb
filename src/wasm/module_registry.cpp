@@ -476,8 +476,9 @@ Result<ModuleDetails> ModuleRegistry::InstallPreparedWithOptions(Datastore& db,
     return details;
 }
 
-Result<ModuleInfo> ModuleRegistry::InstallPrepared(Datastore& db, PreparedModule prepared) {
-    auto details = InstallPreparedWithOptions(db, std::move(prepared), ModulePutOptions{});
+Result<ModuleInfo> ModuleRegistry::InstallPrepared(Datastore& db, PreparedModule prepared,
+                                                   LifecycleHookRun* hook_run) {
+    auto details = InstallPreparedWithOptions(db, std::move(prepared), ModulePutOptions{}, hook_run);
     if (!details) return std::unexpected(details.error());
     return ModuleInfo{
         .name = std::move(details->name),

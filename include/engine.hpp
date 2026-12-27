@@ -142,7 +142,8 @@ public:
                                             const ModulePutOptions& opts = {},
                                             bool defer_strict_push = false,
                                             std::vector<SubscriptionHub::PendingPush>* deferred_pushes = nullptr,
-                                            lsn_t* out_wait_lsn = nullptr);
+                                            lsn_t* out_wait_lsn = nullptr,
+                                            SessionId session_id = 0);
 
     Result<ModuleInfo> PublishModule(std::string_view name, std::span<const uint8_t> wasm_bytes);
     Result<ModuleDetails> PutModule(std::string_view name,
