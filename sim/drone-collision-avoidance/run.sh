@@ -74,8 +74,33 @@ ensure_wasm() {
   docker compose --profile wasm run --rm wasm-builder
 }
 
+ensure_display() {
+  if [ -z "${DISPLAY:-}" ] && [ -d /tmp/.X11-unix ]; then
+    local sock
+    for sock in /tmp/.X11-unix/X*; do
+      if [ -S "$sock" ]; then
+        export DISPLAY=":${sock##*/X}"
+        echo "==> Auto-detected X11/XWayland display: DISPLAY=${DISPLAY}"
+        break
+      fi
+    done
+  fi
+  if [ -z "${WAYLAND_DISPLAY:-}" ] && [ -n "${XDG_RUNTIME_DIR:-}" ]; then
+    local wsock
+    for wsock in "${XDG_RUNTIME_DIR}"/wayland-*; do
+      if [ -S "$wsock" ]; then
+        export WAYLAND_DISPLAY="$(basename "$wsock")"
+        break
+      fi
+    done
+  fi
+}
+
 maybe_launch_desktop_panel() {
   local want_panel="$1"
+  if [ "$want_panel" = "1" ]; then
+    ensure_display
+  fi
   if [ "$want_panel" = "1" ] && [ -n "${DISPLAY:-}" ]; then
     uv run python common/control_panel.py --url "http://127.0.0.1:${CTRL_PORT}" \
       > /tmp/whiskdb-desktop-panel.log 2>&1 &
@@ -165,6 +190,9 @@ case "$CMD" in
       > /tmp/whiskdb-sim-ctrl.log 2>&1 &
     STARTED_CTRL_PID=$!
 
+    if [ "$HAS_GUI" = "1" ]; then
+      ensure_display
+    fi
     if [ "$HAS_GUI" = "1" ] && [ "$NO_PANEL" = "0" ]; then
       maybe_launch_desktop_panel 1
     fi
@@ -185,6 +213,7 @@ case "$CMD" in
     ensure_wasm
     ensure_whiskdb
     docker build -t whiskdb-gazebo-sim:local -f docker/Dockerfile.gazebo "$REPO_ROOT"
+    ensure_display
     DISP="${DISPLAY:-:0}"
     if command -v xhost >/dev/null 2>&1; then
       DISPLAY="$DISP" xhost +local:docker >/dev/null 2>&1 || true
@@ -219,6 +248,7 @@ case "$CMD" in
       --reform "${REFORM:-1}" --avoidance "${AVOIDANCE:-1}" "${PASSTHRU[@]}"
     ;;
   panel)
+    ensure_display
     uv sync --quiet
     uv run python common/control_panel.py --url "http://127.0.0.1:${CTRL_PORT}" "$@"
     ;;

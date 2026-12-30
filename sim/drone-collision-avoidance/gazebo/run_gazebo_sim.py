@@ -325,7 +325,7 @@ def parse_args() -> argparse.Namespace:
     # Sky-Crossings parameters
     p.add_argument("--drones", type=int, default=32, help="Active drone count for sky_crossings")
     p.add_argument("--layers", type=int, default=2, help="Altitude layers for sky_crossings")
-    p.add_argument("--arena-radius", type=float, default=8.5, help="Arena radius (m) for sky_crossings")
+    p.add_argument("--arena-radius", type=float, default=None, help="Arena radius (m) for sky_crossings (auto-scales with drone count)")
     p.add_argument("--cruise-speed", type=float, default=3.2, help="Target cruise speed (m/s) for sky_crossings")
     p.add_argument("--auto-cycle", type=int, choices=[0, 1], default=1)
     # Falling-Plane parameters
@@ -352,6 +352,11 @@ def parse_args() -> argparse.Namespace:
         ns.auto_start = 0
     if ns.failing is None:
         ns.failing = 0 if ns.scenario == "sky_crossings" else 1
+    if ns.arena_radius is None:
+        if ns.drones >= 44:
+            ns.arena_radius = 9.5
+        else:
+            ns.arena_radius = 8.5
     return ns
 
 
