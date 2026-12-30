@@ -1,0 +1,60 @@
+# syntax=docker/dockerfile:1
+# Multi-stage reproducible Gazebo Harmonic (gz-sim8) + WhiskDB Per-Drone C++ Plugin
+# Build context: repository root (../..)
+
+FROM ubuntu:24.04 AS wasm-builder
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends clang lld \
+    && rm -rf /var/lib/apt/lists/*
+COPY include/sdk /sdk
+COPY sim/drone-collision-avoidance/wasm/drone_control_whisk.cpp /work/drone_control_whisk.cpp
+RUN mkdir -p /work/build && clang++ \
+    --target=wasm32 -std=c++23 -O3 -mbulk-memory -msimd128 -nostdlib \
+    -fno-exceptions -fno-rtti -Wl,--no-entry -Wl,--export-dynamic \
+    -I/sdk /work/drone_control_whisk.cpp -o /work/build/drone_control_whisk.wasm
+
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    cmake \
+    curl \
+    g++ \
+    gnupg \
+    libegl1 \
+    libgl1-mesa-dri \
+    libglu1-mesa \
+    libzmq3-dev \
+    lsb-release \
+    make \
+    mesa-utils \
+    ninja-build \
+    pkg-config \
+    python3 \
+    xvfb \
+    && mkdir -p /usr/share/keyrings \
+    && curl -fsSL https://packages.osrfoundation.org/gazebo.gpg -o /usr/share/keyrings/pkgs-osrf-archive-keyring.gpg \
+    && echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/pkgs-osrf-archive-keyring.gpg] http://packages.osrfoundation.org/gazebo/ubuntu-stable $(lsb_release -cs) main" \
+       > /etc/apt/sources.list.d/gazebo-stable.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends \
+       gz-harmonic \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /opt/whisk-gz-src
+COPY sim/drone-collision-avoidance/gazebo/plugin /opt/whisk-gz-src
+
+RUN cmake -S /opt/whisk-gz-src -B /opt/whisk-gz-plugin -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    && cmake --build /opt/whisk-gz-plugin -j"$(nproc)"
+
+WORKDIR /sim
+COPY sim/drone-collision-avoidance/common /sim/common
+COPY sim/drone-collision-avoidance/gazebo /sim/gazebo
+COPY sim/drone-collision-avoidance/assets/gazebo_x3 /sim/assets/gazebo_x3
+COPY --from=wasm-builder /work/build/drone_control_whisk.wasm /sim/wasm/build/drone_control_whisk.wasm
+
+ENV GZ_SIM_SYSTEM_PLUGIN_PATH=/opt/whisk-gz-plugin \
+    GZ_SIM_RESOURCE_PATH=/sim/assets
+ENTRYPOINT ["python3", "/sim/gazebo/run_gazebo_sim.py"]

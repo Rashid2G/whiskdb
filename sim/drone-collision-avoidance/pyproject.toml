@@ -1,0 +1,10 @@
+[project]
+name = "whiskdb-drone-sim"
+version = "0.2.0"
+description = "Reproducible Native MuJoCo & Gazebo 3D Drone Collision-Avoidance Swarm powered by WhiskDB"
+requires-python = ">=3.11"
+dependencies = [
+    "mujoco>=3.2.0",
+    "numpy>=1.26.0",
+    "pillow>=10.0.0",
+]

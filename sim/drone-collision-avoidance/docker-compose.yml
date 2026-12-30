@@ -1,0 +1,157 @@
+# Reproducible WhiskDB Native 3D Drone Collision-Avoidance Suite (MuJoCo + Gazebo Harmonic)
+#
+# Quickstart:
+#   1. Native MuJoCo Skydio X2 Interactive GUI (64-drone Sky-Crossings Mega-Swarm):
+#        ./run.sh mujoco-native --gui
+#
+#   2. Native Gazebo Harmonic X3 UAV Interactive GUI (32-drone Sky-Crossings Mega-Swarm):
+#        ./run.sh gazebo-gui
+#
+#   3. Headless MuJoCo Run (custom scenario/scale):
+#        SCENARIO=sky_crossings DRONES=100 docker compose --profile mujoco up --build --abort-on-container-exit
+#
+#   4. Headless Gazebo Harmonic Run (native C++ per-drone plugin):
+#        SCENARIO=sky_crossings DRONES=32 docker compose --profile gazebo up --build --abort-on-container-exit
+#
+#   5. Rebuild WASM module deterministically on any host:
+#        docker compose --profile wasm run --rm wasm-builder
+
+services:
+  whiskdb:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    platform: linux/amd64
+    restart: unless-stopped
+    ports:
+      - "${WHISKDB_PORT:-8080}:8080"
+    command:
+      - "--host"
+      - "0.0.0.0"
+      - "--port"
+      - "8080"
+      - "--data-dir"
+      - "/var/lib/whiskdb/data"
+      - "--durability"
+      - "${WHISKDB_DURABILITY:-ephemeral}"
+    healthcheck:
+      test: ["CMD", "whisk", "--host", "127.0.0.1", "--port", "8080", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+      start_period: 2s
+
+  wasm-builder:
+    profiles: ["wasm"]
+    build:
+      context: ./docker
+      dockerfile: Dockerfile.wasm-builder
+    platform: linux/amd64
+    volumes:
+      - ../../include/sdk:/sdk:ro
+      - ./wasm:/work
+    command:
+      - "--target=wasm32"
+      - "-std=c++23"
+      - "-O3"
+      - "-mbulk-memory"
+      - "-msimd128"
+      - "-nostdlib"
+      - "-fno-exceptions"
+      - "-fno-rtti"
+      - "-Wl,--no-entry"
+      - "-Wl,--export-dynamic"
+      - "-I/sdk"
+      - "/work/drone_control_whisk.cpp"
+      - "-o"
+      - "/work/build/drone_control_whisk.wasm"
+
+  mujoco-sim:
+    profiles: ["mujoco"]
+    build:
+      context: ../..
+      dockerfile: sim/drone-collision-avoidance/docker/Dockerfile.mujoco
+    platform: linux/amd64
+    depends_on:
+      whiskdb:
+        condition: service_healthy
+    volumes:
+      - ./artifacts:/artifacts
+    command:
+      - "--host"
+      - "whiskdb"
+      - "--port"
+      - "8080"
+      - "--scenario"
+      - "${SCENARIO:-sky_crossings}"
+      - "--drones"
+      - "${DRONES:-64}"
+      - "--layers"
+      - "${LAYERS:-2}"
+      - "--arena-radius"
+      - "${ARENA_RADIUS:-10.5}"
+      - "--cruise-speed"
+      - "${CRUISE_SPEED:-3.4}"
+      - "--rows"
+      - "${ROWS:-3}"
+      - "--cols"
+      - "${COLS:-3}"
+      - "--spacing"
+      - "${SPACING:-1.45}"
+      - "--reform"
+      - "${REFORM:-1}"
+      - "--avoidance"
+      - "${AVOIDANCE:-1}"
+      - "--fail-at"
+      - "${FAIL_AT:-1.2}"
+      - "--duration"
+      - "${DURATION:-12.0}"
+      - "--screenshots"
+      - "/artifacts/mujoco_latest"
+      - "--out-json"
+      - "/artifacts/mujoco_latest/summary.json"
+
+  gazebo-sim:
+    profiles: ["gazebo"]
+    build:
+      context: ../..
+      dockerfile: sim/drone-collision-avoidance/docker/Dockerfile.gazebo
+    platform: linux/amd64
+    depends_on:
+      whiskdb:
+        condition: service_healthy
+    volumes:
+      - ./artifacts:/artifacts
+    command:
+      - "--host"
+      - "whiskdb"
+      - "--port"
+      - "8080"
+      - "--scenario"
+      - "${SCENARIO:-sky_crossings}"
+      - "--drones"
+      - "${DRONES:-32}"
+      - "--layers"
+      - "${LAYERS:-2}"
+      - "--arena-radius"
+      - "${ARENA_RADIUS:-8.5}"
+      - "--cruise-speed"
+      - "${CRUISE_SPEED:-3.2}"
+      - "--rows"
+      - "${ROWS:-3}"
+      - "--cols"
+      - "${COLS:-3}"
+      - "--spacing"
+      - "${SPACING:-1.45}"
+      - "--reform"
+      - "${REFORM:-1}"
+      - "--avoidance"
+      - "${AVOIDANCE:-1}"
+      - "--fail-at"
+      - "${FAIL_AT:-1.2}"
+      - "--duration"
+      - "${DURATION:-12.0}"
+      - "--screenshots"
+      - "/artifacts/gazebo_latest"
+      - "--out-json"
+      - "/artifacts/gazebo_latest/summary.json"

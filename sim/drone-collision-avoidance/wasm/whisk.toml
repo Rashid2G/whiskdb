@@ -1,0 +1,4 @@
+[module]
+name = "drone_sim"
+entry = "drone_control_whisk.cpp"
+output = "build/drone_control_whisk.wasm"

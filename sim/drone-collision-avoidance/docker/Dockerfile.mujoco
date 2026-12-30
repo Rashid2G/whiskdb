@@ -1,0 +1,42 @@
+# syntax=docker/dockerfile:1
+# Multi-stage reproducible MuJoCo 3D Drone Swarm (Skydio X2)
+# Build context: repository root (../..)
+
+FROM ubuntu:24.04 AS wasm-builder
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends clang lld \
+    && rm -rf /var/lib/apt/lists/*
+COPY include/sdk /sdk
+COPY sim/drone-collision-avoidance/wasm/drone_control_whisk.cpp /work/drone_control_whisk.cpp
+RUN mkdir -p /work/build && clang++ \
+    --target=wasm32 -std=c++23 -O3 -mbulk-memory -msimd128 -nostdlib \
+    -fno-exceptions -fno-rtti -Wl,--no-entry -Wl,--export-dynamic \
+    -I/sdk /work/drone_control_whisk.cpp -o /work/build/drone_control_whisk.wasm
+
+FROM python:3.12-slim
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    MUJOCO_GL=osmesa
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libegl1 \
+    libgl1 \
+    libglib2.0-0 \
+    libosmesa6 \
+    libosmesa6-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN pip install --no-cache-dir \
+    "mujoco>=3.2.0" \
+    "numpy>=1.26.0" \
+    "pillow>=10.0.0"
+
+WORKDIR /sim
+COPY sim/drone-collision-avoidance/common /sim/common
+COPY sim/drone-collision-avoidance/mujoco /sim/mujoco
+COPY sim/drone-collision-avoidance/assets/skydio_x2 /sim/assets/skydio_x2
+COPY --from=wasm-builder /work/build/drone_control_whisk.wasm /sim/wasm/build/drone_control_whisk.wasm
+
+ENTRYPOINT ["python3", "/sim/mujoco/run_mujoco_sim.py"]
