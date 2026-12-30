@@ -1,14 +1,6 @@
-name: Performance Benchmark & PR Impact
+name: Performance Benchmark
 
 on:
-  pull_request:
-    branches: [master, main, dev]
-    paths-ignore:
-      - '**.md'
-      - 'docs/**'
-      - 'mkdocs.yml'
-      - 'LICENSE'
-      - '.gitignore'
   workflow_dispatch:
     inputs:
       target_branch:
@@ -21,11 +13,11 @@ concurrency:
   cancel-in-progress: true
 
 env:
+  # Single-source Wasmtime C API version: keep in sync across CMakeLists.txt, Dockerfile, and .github/workflows/*.yml
   WASMTIME_VERSION: v50.0.1
 
 permissions:
   contents: read
-  pull-requests: write
 
 jobs:
   benchmark:
@@ -34,7 +26,7 @@ jobs:
 
     steps:
       - name: Checkout Code with Full History
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
 
@@ -45,7 +37,7 @@ jobs:
 
       - name: Cache Wasmtime C API
         id: cache-wasmtime
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/wasmtime-${{ env.WASMTIME_VERSION }}
           key: wasmtime-${{ env.WASMTIME_VERSION }}-x86_64-linux-c-api
@@ -58,7 +50,7 @@ jobs:
             | tar -xJ --strip-components=1 -C "${{ runner.temp }}/wasmtime-${{ env.WASMTIME_VERSION }}"
 
       - name: Cache CMake FetchContent Deps
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: build/_deps
           key: cmake-deps-${{ runner.os }}-${{ hashFiles('CMakeLists.txt') }}
@@ -67,7 +59,7 @@ jobs:
         run: mkdir -p build/_deps
 
       - name: Cache ccache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.ccache
           key: ccache-${{ runner.os }}-perf-${{ hashFiles('CMakeLists.txt', 'src/**', 'include/**', 'app/**') }}
@@ -81,8 +73,8 @@ jobs:
           CXX: g++-14
           WASMTIME_ROOT: ${{ runner.temp }}/wasmtime-${{ env.WASMTIME_VERSION }}
         run: |
-          TARGET="${{ github.base_ref || inputs.target_branch || 'dev' }}"
-          echo "Comparing PR against baseline target: $TARGET"
+          TARGET="${{ inputs.target_branch || 'dev' }}"
+          echo "Comparing against baseline target: $TARGET"
 
           python3 scripts/benchmark_branch.py \
             --target "$TARGET" \
@@ -96,39 +88,3 @@ jobs:
         if: always() && hashFiles('benchmark_report.md') != ''
         run: |
           cat benchmark_report.md >> $GITHUB_STEP_SUMMARY
-
-      - name: Report Performance Impact to Pull Request
-        if: github.event_name == 'pull_request' && hashFiles('benchmark_report.md') != ''
-        uses: actions/github-script@v7
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          script: |
-            const fs = require('fs');
-            const report = fs.readFileSync('benchmark_report.md', 'utf8');
-            const marker = '<!-- WHISKDB_PERF_BENCHMARK_REPORT -->';
-            const body = `${marker}\n${report}`;
-
-            const { data: comments } = await github.rest.issues.listComments({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: context.issue.number,
-            });
-
-            const existingComment = comments.find(c => c.body && c.body.includes(marker));
-            if (existingComment) {
-              await github.rest.issues.updateComment({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                comment_id: existingComment.id,
-                body: body,
-              });
-              console.log(`Updated existing benchmark comment ID ${existingComment.id}`);
-            } else {
-              await github.rest.issues.createComment({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                issue_number: context.issue.number,
-                body: body,
-              });
-              console.log('Created new benchmark PR comment');
-            }

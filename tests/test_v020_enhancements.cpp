@@ -143,7 +143,17 @@ WHISK_FUNC(ping_mod) { return whisk::ok(uint64_t{7}); }
         assert(tbl.has_value());
         auto idx_r = unauth.CreateIndex(tbl->id, "idx_name", 1, IndexKind::Hash);
         assert(idx_r.has_value());
+#ifndef WHISKDB_DISABLE_SQL
         assert(unauth.ExecuteSql("INSERT INTO items VALUES (1, 'ok');").has_value());
+#else
+        {
+            std::vector<uint8_t> row;
+            WbinWriter w(row);
+            w.WriteU64(1);
+            w.WriteString("ok");
+            assert(unauth.RowInsert(tbl->id, row).has_value());
+        }
+#endif
 
         // Admin/destructive operations fail with AccessDenied when unauthenticated
         auto drop_r = unauth.DropTable(tbl->id);
@@ -173,6 +183,7 @@ WHISK_FUNC(ping_mod) { return whisk::ok(uint64_t{7}); }
         auto del_r = unauth.DeleteModule("m");
         assert(!del_r.has_value() && del_r.error().Code() == ErrorCode::AccessDenied);
 
+#ifndef WHISKDB_DISABLE_SQL
         auto sql_drop = unauth.ExecuteSql("DROP TABLE items;");
         assert(!sql_drop.has_value() && sql_drop.error().Code() == ErrorCode::AccessDenied);
 
@@ -190,6 +201,7 @@ WHISK_FUNC(ping_mod) { return whisk::ok(uint64_t{7}); }
         assert(!sql_batch.has_value() && sql_batch.error().Code() == ErrorCode::AccessDenied);
         auto scan_after = unauth.TableScan(tbl->id);
         assert(scan_after.has_value() && scan_after->row_count == 1);
+#endif // WHISKDB_DISABLE_SQL
 
         // Wrong token rejected
         auto bad_auth = wrong.Authenticate("wrong-token");
@@ -203,11 +215,17 @@ WHISK_FUNC(ping_mod) { return whisk::ok(uint64_t{7}); }
         assert(admin.AlterTableDropColumn(tbl->id, 2).has_value());
         assert(admin.DropIndex(tbl->id, *idx_r).has_value());
         assert(admin.TableClear(tbl->id).has_value());
+#ifndef WHISKDB_DISABLE_SQL
         assert(admin.ExecuteSql("TRUNCATE TABLE items;").has_value());
+#endif
         assert(admin.PublishModule("m", *wasm_res).has_value());
         assert(admin.Snapshot().has_value());
         assert(admin.DeleteModule("m").has_value());
+#ifndef WHISKDB_DISABLE_SQL
         assert(admin.ExecuteSql("DROP TABLE items;").has_value());
+#else
+        assert(admin.DropTable(tbl->id).has_value());
+#endif
 
         unauth.Close();
         wrong.Close();

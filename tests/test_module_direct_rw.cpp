@@ -75,6 +75,7 @@ CmdOutput RunCli(const std::filesystem::path& bin, const std::vector<std::string
     return CmdOutput{code, std::move(out)};
 }
 
+#ifndef WHISKDB_DISABLE_SQL
 std::string EncodeHex(std::span<const uint8_t> bytes) {
     static constexpr char kHex[] = "0123456789abcdef";
     std::string out;
@@ -85,6 +86,7 @@ std::string EncodeHex(std::span<const uint8_t> bytes) {
     }
     return out;
 }
+#endif // WHISKDB_DISABLE_SQL
 
 std::vector<uint8_t> EncodeSystemModuleWriteRow(std::string_view name, std::span<const uint8_t> wasm_bytes) {
     std::vector<uint8_t> out;
@@ -438,6 +440,7 @@ void TestSystemTableCrudSqlSubscriptionsAndPersistence(const std::vector<uint8_t
             assert(DecodeSystemModuleRow(ib).version == 2);
         }
 
+#ifndef WHISKDB_DISABLE_SQL
         // SQL introspection & SELECT on _whisk_modules
         auto show_user = studio.ExecuteSql("SHOW TABLES;");
         assert(show_user.has_value() && show_user->rows.empty());
@@ -480,6 +483,7 @@ void TestSystemTableCrudSqlSubscriptionsAndPersistence(const std::vector<uint8_t
         auto delta5 = sub.ReadPush();
         assert(delta5.has_value() && delta5->event_type == PushEventType::TableDelta);
         assert(!studio.GetModule("m2", false).has_value());
+#endif // WHISKDB_DISABLE_SQL
 
         // Direct RowDelete on _whisk_modules for non-existent returns 0, for m1 works if we test after restart
         std::vector<uint8_t> missing_key;
@@ -633,11 +637,13 @@ void TestCliFetchInspectPutAndRepublish(const std::vector<uint8_t>& wasm_v1,
         assert(r_scan.exit_code == 0);
         assert(r_scan.stdout_str.find(R"("name":"math")") != std::string::npos);
 
+#ifndef WHISKDB_DISABLE_SQL
         auto r_sql = RunCli(whisk_bin, {"--host", "127.0.0.1", "--port", port_s, "--json", "sql",
                                         "SELECT name, version FROM _whisk_modules;"});
         assert(r_sql.exit_code == 0);
         assert(r_sql.stdout_str.find("math") != std::string::npos);
         assert(r_sql.stdout_str.find("3") != std::string::npos);
+#endif
     }
 
     srv.Stop();

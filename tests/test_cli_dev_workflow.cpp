@@ -1,6 +1,8 @@
 #include "cli/dev_workflow.hpp"
+#include "client/whisk_client.hpp"
 #include "engine.hpp"
 #include "network/server.hpp"
+#include "store/wbin.hpp"
 #include "wasm_test_helper.hpp"
 
 #include <cassert>
@@ -140,6 +142,7 @@ void TestLiveCliSubcommands() {
     }
 
     // sql CREATE + INSERT + SELECT --json
+#ifndef WHISKDB_DISABLE_SQL
     {
         auto r1 = RunCli(whisk_bin, {"--host", "127.0.0.1", "--port", port_s, "sql",
                                      "CREATE TABLE cli_t (id U64 PRIMARY KEY, name TEXT NOT NULL)"});
@@ -152,6 +155,23 @@ void TestLiveCliSubcommands() {
         assert(r3.exit_code == 0);
         assert(r3.stdout_str.find("hello") != std::string::npos);
     }
+#else
+    {
+        WhiskClient cli;
+        assert(cli.Connect("127.0.0.1", srv.Port()).has_value());
+        auto tbl = cli.CreateTable("cli_t", {
+            {"id", ColumnType::U64, false, true, false},
+            {"name", ColumnType::String, false, false, false},
+        });
+        assert(tbl.has_value());
+        std::vector<uint8_t> row;
+        WbinWriter w(row);
+        w.WriteU64(1);
+        w.WriteString("hello");
+        assert(cli.RowInsert(tbl->id, row).has_value());
+        cli.Close();
+    }
+#endif
 
     // schema & scan
     {

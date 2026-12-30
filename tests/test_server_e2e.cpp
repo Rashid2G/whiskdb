@@ -426,7 +426,14 @@ WHISK_EXPORT_META(
         }
 
         // SqlQuery + AlterTable + DropIndex over TCP
+#ifndef WHISKDB_DISABLE_SQL
         assert(writer.ExecuteSql("CREATE TABLE kv (id U64 PRIMARY KEY, val I64 NOT NULL)").has_value());
+#else
+        assert(writer.CreateTable("kv", {
+            {"id", ColumnType::U64, false, true, false},
+            {"val", ColumnType::I64, false, false, false},
+        }).has_value());
+#endif
         auto schemas = writer.ListSchema();
         assert(schemas.has_value() && schemas->size() == 1);
         const TableId tid = (*schemas)[0].id;

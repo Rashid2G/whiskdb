@@ -259,6 +259,12 @@ Result<TxDiff> TxDiff::Decode(std::span<const uint8_t> bytes) {
         return MAKE_ERROR(ErrorCode::CorruptedData, "Truncated TxDiff header");
     }
 
+    constexpr size_t kMinDdlOpBytes = 5; // u8 kind + u32 table_id
+    if (static_cast<size_t>(ddl_count) > r.Remaining() / kMinDdlOpBytes) {
+        return MAKE_ERROR(ErrorCode::CorruptedData,
+                          "DdlOp count {} exceeds remaining bytes {} in TxDiff",
+                          ddl_count, r.Remaining());
+    }
     diff.ddl_ops.reserve(ddl_count);
     for (uint32_t i = 0; i < ddl_count; ++i) {
         uint8_t kind_u8 = 0;
@@ -357,6 +363,12 @@ Result<TxDiff> TxDiff::Decode(std::span<const uint8_t> bytes) {
     uint32_t tbl_count = 0;
     if (!r.ReadU32(tbl_count)) {
         return MAKE_ERROR(ErrorCode::CorruptedData, "Truncated table delta count in TxDiff");
+    }
+    constexpr size_t kMinTableDeltaBytes = 21; // u32 table_id + bool + 2*(u32 count + u32 bytes len)
+    if (static_cast<size_t>(tbl_count) > r.Remaining() / kMinTableDeltaBytes) {
+        return MAKE_ERROR(ErrorCode::CorruptedData,
+                          "TableDelta count {} exceeds remaining bytes {} in TxDiff",
+                          tbl_count, r.Remaining());
     }
     diff.tables.reserve(tbl_count);
     for (uint32_t i = 0; i < tbl_count; ++i) {

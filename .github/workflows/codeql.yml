@@ -1,0 +1,70 @@
+name: CodeQL
+
+on:
+  push:
+    branches: [dev, main, master]
+  pull_request:
+    branches: [dev, main, master]
+  schedule:
+    - cron: '0 3 * * 1'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Single-source Wasmtime C API version: keep in sync across CMakeLists.txt, Dockerfile, and .github/workflows/*.yml
+  WASMTIME_VERSION: v50.0.1
+
+permissions:
+  actions: read
+  contents: read
+  security-events: write
+
+jobs:
+  analyze:
+    name: Analyze (C++)
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++-14
+
+      - name: Cache Wasmtime C API
+        id: cache-wasmtime
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/wasmtime-${{ env.WASMTIME_VERSION }}
+          key: wasmtime-${{ env.WASMTIME_VERSION }}-x86_64-linux-c-api
+
+      - name: Download Wasmtime C API
+        if: steps.cache-wasmtime.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "${{ runner.temp }}/wasmtime-${{ env.WASMTIME_VERSION }}"
+          curl -fsSL "https://github.com/bytecodealliance/wasmtime/releases/download/${{ env.WASMTIME_VERSION }}/wasmtime-${{ env.WASMTIME_VERSION }}-x86_64-linux-c-api.tar.xz" \
+            | tar -xJ --strip-components=1 -C "${{ runner.temp }}/wasmtime-${{ env.WASMTIME_VERSION }}"
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@107d1bed955603d0450c957e04541fd3660ec063 # v3
+        with:
+          languages: cpp
+
+      - name: Build project for CodeQL extraction
+        env:
+          CC: gcc-14
+          CXX: g++-14
+          WASMTIME_ROOT: ${{ runner.temp }}/wasmtime-${{ env.WASMTIME_VERSION }}
+        run: |
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DWHISKDB_NATIVE_ARCH=OFF
+          cmake --build build --parallel
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@107d1bed955603d0450c957e04541fd3660ec063 # v3
+        with:
+          category: "/language:cpp"

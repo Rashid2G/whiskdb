@@ -9,7 +9,9 @@
 #include "engine.hpp"
 #include "client/whisk_client.hpp"
 #include "network/server.hpp"
+#ifndef WHISKDB_DISABLE_SQL
 #include "sql/sql_frontend.hpp"
+#endif
 #include "store/datastore.hpp"
 #include "store/wbin.hpp"
 #include "wasm/module_registry.hpp"
@@ -1051,6 +1053,7 @@ void RunSection2WasmGate(BenchReport& rep, const std::vector<uint8_t>& wasm_byte
     emit_cmp("physics_tick_256 (32k pairs)", nat_phys, zc_phys, eng_phys);
 }
 
+#ifndef WHISKDB_DISABLE_SQL
 // =============================================================================
 // Section 3: Isolated SQL Frontend vs. Direct Binary API
 // =============================================================================
@@ -1157,6 +1160,7 @@ void RunSection3SqlVsBinary(BenchReport& rep) {
     });
     emit_sql_cmp("single_update (WHERE id = 42)", bin_upd, sql_upd);
 }
+#endif // WHISKDB_DISABLE_SQL
 
 // =============================================================================
 // Section 4: 3 Durability Modes (ephemeral / relaxed / strict) Over Live TCP
@@ -1735,7 +1739,9 @@ int main(int argc, char** argv) {
 
     RunSection1Datastore(rep);
     RunSection2WasmGate(rep, wasm_bytes);
+#ifndef WHISKDB_DISABLE_SQL
     RunSection3SqlVsBinary(rep);
+#endif
     RunSection4TcpDurability(rep, wasm_bytes);
     RunSection5TcpColocationAndFanout(rep, wasm_bytes);
     RunSection6BootAndMemory(rep, wasm_bytes);

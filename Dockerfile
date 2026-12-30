@@ -1,5 +1,6 @@
 # syntax=docker/dockerfile:1
 
+# NOTE: Keep WASMTIME_VERSION in sync with CMakeLists.txt and .github/workflows/*.yml
 ARG WASMTIME_VERSION=v50.0.1
 
 # -----------------------------------------------------------------------------

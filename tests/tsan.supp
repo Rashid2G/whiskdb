@@ -1,0 +1,10 @@
+# ThreadSanitizer suppressions for WhiskDB.
+#
+# 1. Prebuilt libwasmtime.so (Rust / Rayon / Cranelift) is not compiled with TSan
+#    instrumentation, so TSan cannot observe Rust's internal parking_lot / futex
+#    synchronization and reports false-positive races inside libwasmtime.so.
+called_from_lib:libwasmtime.so
+
+# 2. Wasmtime's synchronous POSIX signal handler (SIGSEGV/SIGFPE/SIGILL) catches
+#    WebAssembly guest traps and allocates a Box<Trap> inside wasmtime::runtime::vm::traphandlers.
+signal:libwasmtime.so

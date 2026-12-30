@@ -211,6 +211,12 @@ Result<TableSchema> TableSchema::Decode(std::span<const uint8_t> bytes, size_t& 
         return MAKE_ERROR(ErrorCode::CorruptedData, "Truncated TableSchema header");
     }
 
+    constexpr size_t kMinColDefBytes = 6; // u32 name_len + u8 type + u8 flags
+    if (static_cast<size_t>(col_count) > r.Remaining() / kMinColDefBytes) {
+        return MAKE_ERROR(ErrorCode::CorruptedData,
+                          "Column count {} exceeds remaining bytes {} in TableSchema",
+                          col_count, r.Remaining());
+    }
     std::vector<ColumnDef> cols;
     cols.reserve(col_count);
     for (uint16_t i = 0; i < col_count; ++i) {
@@ -236,6 +242,12 @@ Result<TableSchema> TableSchema::Decode(std::span<const uint8_t> bytes, size_t& 
     uint16_t idx_count = 0;
     if (!r.ReadU16(idx_count)) {
         return MAKE_ERROR(ErrorCode::CorruptedData, "Truncated index count in TableSchema");
+    }
+    constexpr size_t kMinIndexDefBytes = 11; // u32 id + u32 name_len + u16 col_id + u8 kind
+    if (static_cast<size_t>(idx_count) > r.Remaining() / kMinIndexDefBytes) {
+        return MAKE_ERROR(ErrorCode::CorruptedData,
+                          "Index count {} exceeds remaining bytes {} in TableSchema",
+                          idx_count, r.Remaining());
     }
     std::vector<IndexDef> idxs;
     idxs.reserve(idx_count);

@@ -10,8 +10,27 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 
 option(WHISKDB_SANITIZE "Enable ASAN and UBSAN" OFF)
+option(WHISKDB_TSAN "Enable ThreadSanitizer (TSAN)" OFF)
+option(WHISKDB_FUZZ "Build coverage-guided fuzz targets under tests/fuzz/" OFF)
+option(WHISKDB_FUZZ_STANDALONE "Use standalone driver instead of libFuzzer for fuzz targets" OFF)
+option(WHISKDB_COVERAGE "Enable code coverage instrumentation" OFF)
+option(WHISKDB_HARDEN_STL "Enable hardened C++ standard library assertions" OFF)
+option(WHISKDB_WERROR "Treat compiler warnings as errors (-Werror)" OFF)
 option(WHISKDB_NATIVE_ARCH "Enable -march=native in Release builds" ON)
 option(WHISKDB_ENABLE_SQL "Build isolated zero-dependency SQL frontend" ON)
+
+set(_whiskdb_default_fault_inj OFF)
+if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+  set(_whiskdb_default_fault_inj ON)
+endif()
+option(WHISKDB_FAULT_INJECTION "Enable deterministic POSIX storage fault injection hooks" ${_whiskdb_default_fault_inj})
+
+if(WHISKDB_TSAN AND WHISKDB_SANITIZE)
+  message(FATAL_ERROR "WHISKDB_TSAN and WHISKDB_SANITIZE (ASan/UBSan) are mutually exclusive.")
+endif()
+if(WHISKDB_TSAN AND WHISKDB_FUZZ)
+  message(FATAL_ERROR "WHISKDB_TSAN and WHISKDB_FUZZ (libFuzzer+ASan/UBSan) are mutually exclusive.")
+endif()
 
 # ---------------------------------------------------------------------------
 # Dependencies: Asio (header-only), toml++ (header-only), Wasmtime C API
@@ -80,6 +99,7 @@ find_library(WASMTIME_LIBRARY
   PATH_SUFFIXES lib lib64
 )
 
+# NOTE: Keep WASMTIME_VERSION (v50.0.1) in sync with Dockerfile and .github/workflows/*.yml
 if(NOT WASMTIME_INCLUDE_DIR OR NOT WASMTIME_LIBRARY)
   FetchContent_Declare(wasmtime_c_api
     URL https://github.com/bytecodealliance/wasmtime/releases/download/v50.0.1/wasmtime-v50.0.1-x86_64-linux-c-api.tar.xz
@@ -120,9 +140,54 @@ endif()
 target_compile_definitions(whiskdb_core PRIVATE WHISKDB_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 target_compile_definitions(whiskdb_core PUBLIC WHISKDB_VERSION="${PROJECT_VERSION}")
 
+if(WHISKDB_WERROR)
+  target_compile_options(whiskdb_core PUBLIC -Werror)
+endif()
+
+if(WHISKDB_HARDEN_STL)
+  target_compile_definitions(whiskdb_core PUBLIC
+    _GLIBCXX_ASSERTIONS
+    _LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_FAST
+  )
+endif()
+
+if(WHISKDB_FAULT_INJECTION)
+  target_compile_definitions(whiskdb_core PUBLIC WHISKDB_FAULT_INJECTION)
+endif()
+
+if(WHISKDB_COVERAGE)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    target_compile_options(whiskdb_core PUBLIC -fprofile-instr-generate -fcoverage-mapping -O0 -g)
+    target_link_options(whiskdb_core PUBLIC -fprofile-instr-generate -fcoverage-mapping)
+  else()
+    target_compile_options(whiskdb_core PUBLIC --coverage -O0 -g)
+    target_link_options(whiskdb_core PUBLIC --coverage)
+  endif()
+endif()
+
 if(WHISKDB_SANITIZE)
   target_compile_options(whiskdb_core PUBLIC -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined)
   target_link_options(whiskdb_core PUBLIC -fsanitize=address,undefined)
+endif()
+
+if(WHISKDB_TSAN)
+  target_compile_options(whiskdb_core PUBLIC -fsanitize=thread -fno-omit-frame-pointer)
+  target_link_options(whiskdb_core PUBLIC -fsanitize=thread)
+endif()
+
+set(_whiskdb_use_libfuzzer OFF)
+if(WHISKDB_FUZZ)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT WHISKDB_FUZZ_STANDALONE)
+    set(_whiskdb_use_libfuzzer ON)
+    if(NOT WHISKDB_SANITIZE)
+      target_compile_options(whiskdb_core PUBLIC -fsanitize=fuzzer-no-link,address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined)
+      target_link_options(whiskdb_core PUBLIC -fsanitize=address,undefined)
+    else()
+      target_compile_options(whiskdb_core PUBLIC -fsanitize=fuzzer-no-link)
+    endif()
+  else()
+    message(STATUS "WHISKDB_FUZZ: using standalone fuzz driver fallback (compiler: ${CMAKE_CXX_COMPILER_ID})")
+  endif()
 endif()
 
 # ---------------------------------------------------------------------------
@@ -161,15 +226,84 @@ function(add_whisk_test test_name test_src)
       set_tests_properties(${test_name} PROPERTIES
         ENVIRONMENT "ASAN_OPTIONS=handle_segv=0:allow_user_segv_handler=1:detect_leaks=1"
       )
+    elseif(WHISKDB_TSAN)
+      set_tests_properties(${test_name} PROPERTIES
+        ENVIRONMENT "TSAN_OPTIONS=halt_on_error=1:suppressions=${CMAKE_SOURCE_DIR}/tests/tsan.supp"
+      )
     endif()
   endif()
 endfunction()
 
 file(GLOB WHISKDB_TESTS CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/tests/test_*.cpp)
+if(NOT WHISKDB_ENABLE_SQL)
+  list(FILTER WHISKDB_TESTS EXCLUDE REGEX ".*/test_sql_frontend\\.cpp$")
+endif()
 foreach(test_src ${WHISKDB_TESTS})
   get_filename_component(test_name ${test_src} NAME_WE)
   add_whisk_test(${test_name} ${test_src})
 endforeach()
+
+# Assign CTest LABELS (unit, integration, slow, compat, fault, oracle)
+function(set_whisk_test_labels test_name)
+  if(TEST ${test_name})
+    set_tests_properties(${test_name} PROPERTIES LABELS "${ARGN}")
+  endif()
+endfunction()
+
+set_whisk_test_labels(test_crc32                  unit)
+set_whisk_test_labels(test_logger_errors          unit)
+set_whisk_test_labels(test_store                  unit)
+set_whisk_test_labels(test_sql_frontend           unit)
+set_whisk_test_labels(test_persistence            integration)
+set_whisk_test_labels(test_module_direct_rw       integration)
+set_whisk_test_labels(test_run_log_service        integration)
+set_whisk_test_labels(test_server_e2e             integration)
+set_whisk_test_labels(test_cli_dev_workflow       integration)
+set_whisk_test_labels(test_v020_enhancements      integration)
+set_whisk_test_labels(test_wasm_direct            integration)
+set_whisk_test_labels(test_wasm_sandbox_safety    integration)
+set_whisk_test_labels(test_crash_recovery_sigkill slow integration)
+set_whisk_test_labels(test_store_stress           slow integration)
+set_whisk_test_labels(test_soak                   slow)
+set_whisk_test_labels(test_format_compat          compat unit)
+set_whisk_test_labels(test_fault_injection        fault integration)
+set_whisk_test_labels(test_differential_oracle    oracle unit)
+
+# ---------------------------------------------------------------------------
+# Coverage-guided fuzz targets (tests/fuzz/fuzz_*.cpp)
+# ---------------------------------------------------------------------------
+if(WHISKDB_FUZZ)
+  set(WHISKDB_FUZZ_TARGETS fuzz_sql fuzz_wire fuzz_wbin fuzz_wal fuzz_wasm_abi)
+  foreach(fuzz_name ${WHISKDB_FUZZ_TARGETS})
+    set(fuzz_src "${CMAKE_SOURCE_DIR}/tests/fuzz/${fuzz_name}.cpp")
+    if(EXISTS "${fuzz_src}")
+      if(_whiskdb_use_libfuzzer)
+        add_executable(${fuzz_name} "${fuzz_src}")
+        target_compile_options(${fuzz_name} PRIVATE -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer)
+        target_link_options(${fuzz_name} PRIVATE -fsanitize=fuzzer,address,undefined)
+      else()
+        add_executable(${fuzz_name} "${fuzz_src}" "${CMAKE_SOURCE_DIR}/tests/fuzz/fuzz_standalone_main.cpp")
+      endif()
+      target_link_libraries(${fuzz_name} PRIVATE whiskdb_core)
+      target_include_directories(${fuzz_name} PRIVATE ${CMAKE_SOURCE_DIR}/tests)
+      target_compile_definitions(${fuzz_name} PRIVATE WHISKDB_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+
+      string(REPLACE "fuzz_" "" corpus_subdir "${fuzz_name}")
+      set(corpus_dir "${CMAKE_SOURCE_DIR}/tests/fuzz/corpus/${corpus_subdir}")
+      if(EXISTS "${corpus_dir}")
+        add_test(NAME ${fuzz_name}_smoke COMMAND ${fuzz_name} "${corpus_dir}" -runs=50 WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+      else()
+        add_test(NAME ${fuzz_name}_smoke COMMAND ${fuzz_name} -runs=50 WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+      endif()
+      set_tests_properties(${fuzz_name}_smoke PROPERTIES LABELS "fuzz")
+      if(WHISKDB_SANITIZE OR _whiskdb_use_libfuzzer)
+        set_tests_properties(${fuzz_name}_smoke PROPERTIES
+          ENVIRONMENT "ASAN_OPTIONS=handle_segv=0:allow_user_segv_handler=1:detect_leaks=1"
+        )
+      endif()
+    endif()
+  endforeach()
+endif()
 
 if(TARGET whiskdb AND TARGET whisk)
   install(TARGETS whiskdb whisk RUNTIME DESTINATION bin)

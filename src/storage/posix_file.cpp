@@ -1,4 +1,7 @@
 #include "posix_file.hpp"
+#ifdef WHISKDB_FAULT_INJECTION
+#include "storage/fault_injection.hpp"
+#endif
 
 #include <cerrno>
 #include <cstring>
@@ -25,7 +28,18 @@ Result<void> WriteAll(int fd, std::span<const uint8_t> data, const std::filesyst
     const uint8_t* p = data.data();
     idx_t remaining = data.size();
     while (remaining > 0) {
-        ssize_t n = ::write(fd, p, remaining);
+        idx_t to_write = remaining;
+#ifdef WHISKDB_FAULT_INJECTION
+        const auto action = fault::Controller::Instance().CheckWrite(path, remaining);
+        if (action.fail_before_write_errno != 0) {
+            return IoError("write", path, action.fail_before_write_errno);
+        }
+        if (action.max_bytes > 0 && action.max_bytes < to_write) {
+            to_write = action.max_bytes;
+        }
+        const int post_write_errno = action.fail_after_write_errno;
+#endif
+        ssize_t n = ::write(fd, p, to_write);
         if (n < 0) {
             if (errno == EINTR) {
                 continue;
@@ -34,6 +48,11 @@ Result<void> WriteAll(int fd, std::span<const uint8_t> data, const std::filesyst
         }
         p += n;
         remaining -= static_cast<idx_t>(n);
+#ifdef WHISKDB_FAULT_INJECTION
+        if (post_write_errno != 0) {
+            return IoError("write", path, post_write_errno);
+        }
+#endif
     }
     return {};
 }
@@ -72,6 +91,11 @@ Result<void> ReadWholeFile(int fd, std::vector<uint8_t>& out, const std::filesys
 
 Result<void> SyncDirectory(const std::filesystem::path& dir) {
     std::filesystem::path target = dir.empty() ? std::filesystem::path(".") : dir;
+#ifdef WHISKDB_FAULT_INJECTION
+    if (const int err = fault::Controller::Instance().CheckSyncDir(target); err != 0) {
+        return IoError("fsync directory", target, err);
+    }
+#endif
     UniqueFd fd(::open(target.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
     if (!fd.IsValid()) {
         return IoError("open directory", target, errno);
@@ -83,6 +107,11 @@ Result<void> SyncDirectory(const std::filesystem::path& dir) {
 }
 
 Result<void> DataSync(int fd, const std::filesystem::path& path) {
+#ifdef WHISKDB_FAULT_INJECTION
+    if (const int err = fault::Controller::Instance().CheckDataSync(path); err != 0) {
+        return IoError("fdatasync", path, err);
+    }
+#endif
     while (::fdatasync(fd) != 0) {
         if (errno != EINTR) {
             return IoError("fdatasync", path, errno);

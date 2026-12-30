@@ -14,6 +14,7 @@
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -34,6 +35,18 @@ int ReadProcessThreadCount() {
     return -1;
 }
 
+int WaitForProcessThreadCount(int expected, int timeout_ms = 500) {
+    int current = ReadProcessThreadCount();
+    if (current < 0 || current == expected) return current;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        current = ReadProcessThreadCount();
+        if (current < 0 || current == expected) return current;
+    }
+    return current;
+}
+
 std::filesystem::path MakeTempPath(std::string_view suffix) {
     const auto ts = std::chrono::steady_clock::now().time_since_epoch().count();
     return std::filesystem::temp_directory_path() /
@@ -52,6 +65,24 @@ void TestDisabledByDefaultAndNoThreadSpawned() {
     assert(!default_opts.run_log_enabled);
     assert(default_opts.run_log_ring_capacity == 4096);
     assert(default_opts.run_log_file.empty());
+
+#if defined(__has_feature)
+#  define WHISKDB_TEST_TSAN_ACTIVE __has_feature(thread_sanitizer)
+#else
+#  define WHISKDB_TEST_TSAN_ACTIVE 0
+#endif
+#if defined(__SANITIZE_THREAD__) || WHISKDB_TEST_TSAN_ACTIVE
+    // TSan lazily spawns its own internal background thread on the first pthread_create;
+    // warm it up once and wait for the dummy thread to be reaped from /proc/self/status.
+    {
+        const int pre_warmup = ReadProcessThreadCount();
+        std::thread([] {}).join();
+        if (pre_warmup > 0) {
+            (void)WaitForProcessThreadCount(pre_warmup + 1, 200);
+        }
+    }
+#endif
+#undef WHISKDB_TEST_TSAN_ACTIVE
 
     const int threads_before = ReadProcessThreadCount();
     {
@@ -86,13 +117,15 @@ void TestDisabledByDefaultAndNoThreadSpawned() {
         assert(st.enabled);
         assert(st.ring_capacity == 64);
 
-        const int threads_during_enabled = ReadProcessThreadCount();
-        if (threads_before > 0 && threads_during_enabled > 0) {
+        if (threads_before > 0) {
+            const int threads_during_enabled = WaitForProcessThreadCount(threads_before + 1);
             assert(threads_during_enabled == threads_before + 1);
         }
     }
-    const int threads_after = ReadProcessThreadCount();
-    if (threads_before > 0 && threads_after > 0) {
+    if (threads_before > 0) {
+        // On Linux, pthread_join() can return slightly before the kernel decrements
+        // signal->nr_threads in /proc/self/status; wait briefly for reaping to complete.
+        const int threads_after = WaitForProcessThreadCount(threads_before);
         assert(threads_after == threads_before);
     }
 

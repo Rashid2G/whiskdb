@@ -1,0 +1,448 @@
+name: Nightly Matrix, Fuzzing, Coverage & Endurance
+
+on:
+  schedule:
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+    inputs:
+      fuzz_seconds:
+        description: "Seconds per libFuzzer target"
+        required: false
+        default: "60"
+      soak_seconds:
+        description: "Duration in seconds for soak endurance test"
+        required: false
+        default: "30"
+      run_benchmark:
+        description: "Run cross-branch benchmark comparison against dev"
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # NOTE: Keep WASMTIME_VERSION in sync with CMakeLists.txt, Dockerfile, and .github/workflows/*.yml
+  WASMTIME_VERSION: v50.0.1
+
+permissions:
+  contents: read
+
+jobs:
+  tsan:
+    name: ThreadSanitizer (GCC-14 + TSan)
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++-14 clang lld ccache
+
+      - name: Cache Wasmtime C API
+        id: cache-wasmtime
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/wasmtime-${{ env.WASMTIME_VERSION }}
+          key: wasmtime-${{ env.WASMTIME_VERSION }}-x86_64-linux-c-api
+
+      - name: Download Wasmtime C API
+        if: steps.cache-wasmtime.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "${{ runner.temp }}/wasmtime-${{ env.WASMTIME_VERSION }}"
+          curl -fsSL "https://github.com/bytecodealliance/wasmtime/releases/download/${{ env.WASMTIME_VERSION }}/wasmtime-${{ env.WASMTIME_VERSION }}-x86_64-linux-c-api.tar.xz" \
+            | tar -xJ --strip-components=1 -C "${{ runner.temp }}/wasmtime-${{ env.WASMTIME_VERSION }}"
+
+      - name: Cache CMake FetchContent Deps
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/cmake-deps
+          key: cmake-deps-${{ runner.os }}-${{ hashFiles('CMakeLists.txt') }}
+
+      - name: Configure & Build (TSan)
+        run: |
+          cmake -S . -B build/tsan -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DWHISKDB_TSAN=ON \
+            -DCMAKE_C_COMPILER=gcc-14 \
+            -DCMAKE_CXX_COMPILER=g++-14 \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DFETCHCONTENT_BASE_DIR="${{ runner.temp }}/cmake-deps" \
+            -DWASMTIME_ROOT="${{ runner.temp }}/wasmtime-${{ env.WASMTIME_VERSION }}"
+          cmake --build build/tsan -j"$(nproc)"
+
+      - name: Run CTest (TSan)
+        env:
+          TSAN_OPTIONS: halt_on_error=1:suppressions=${{ github.workspace }}/tests/tsan.supp
+        run: |
+          ctest --test-dir build/tsan -LE slow --output-on-failure --output-junit junit.xml --timeout 300 -j"$(nproc)"
+
+      - name: Upload JUnit Report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: junit-nightly-tsan
+          path: build/tsan/junit.xml
+          if-no-files-found: ignore
+
+  clang-hardened:
+    name: Clang-19 + Hardened STL + -Werror
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build clang-19 lld ccache
+
+      - name: Cache Wasmtime C API
+        id: cache-wasmtime
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/wasmtime-${{ env.WASMTIME_VERSION }}
+          key: wasmtime-${{ env.WASMTIME_VERSION }}-x86_64-linux-c-api
+
+      - name: Download Wasmtime C API
+        if: steps.cache-wasmtime.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "${{ runner.temp }}/wasmtime-${{ env.WASMTIME_VERSION }}"
+          curl -fsSL "https://github.com/bytecodealliance/wasmtime/releases/download/${{ env.WASMTIME_VERSION }}/wasmtime-${{ env.WASMTIME_VERSION }}-x86_64-linux-c-api.tar.xz" \
+            | tar -xJ --strip-components=1 -C "${{ runner.temp }}/wasmtime-${{ env.WASMTIME_VERSION }}"
+
+      - name: Cache CMake FetchContent Deps
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/cmake-deps
+          key: cmake-deps-${{ runner.os }}-${{ hashFiles('CMakeLists.txt') }}
+
+      - name: Configure & Build (Clang-19, Hardened STL, -Werror)
+        run: |
+          cmake -S . -B build/clang -G Ninja \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DWHISKDB_HARDEN_STL=ON \
+            -DWHISKDB_WERROR=ON \
+            -DCMAKE_C_COMPILER=clang-19 \
+            -DCMAKE_CXX_COMPILER=clang++-19 \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DFETCHCONTENT_BASE_DIR="${{ runner.temp }}/cmake-deps" \
+            -DWASMTIME_ROOT="${{ runner.temp }}/wasmtime-${{ env.WASMTIME_VERSION }}"
+          cmake --build build/clang -j"$(nproc)"
+
+      - name: Run CTest (Clang-19)
+        run: |
+          ctest --test-dir build/clang -LE slow --output-on-failure --output-junit junit.xml --timeout 180 -j"$(nproc)"
+
+      - name: Upload JUnit Report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: junit-nightly-clang19
+          path: build/clang/junit.xml
+          if-no-files-found: ignore
+
+  no-sql-portable:
+    name: SQL=OFF + Portable (NATIVE_ARCH=OFF)
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++-14 clang lld ccache
+
+      - name: Cache Wasmtime C API
+        id: cache-wasmtime
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/wasmtime-${{ env.WASMTIME_VERSION }}
+          key: wasmtime-${{ env.WASMTIME_VERSION }}-x86_64-linux-c-api
+
+      - name: Download Wasmtime C API
+        if: steps.cache-wasmtime.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "${{ runner.temp }}/wasmtime-${{ env.WASMTIME_VERSION }}"
+          curl -fsSL "https://github.com/bytecodealliance/wasmtime/releases/download/${{ env.WASMTIME_VERSION }}/wasmtime-${{ env.WASMTIME_VERSION }}-x86_64-linux-c-api.tar.xz" \
+            | tar -xJ --strip-components=1 -C "${{ runner.temp }}/wasmtime-${{ env.WASMTIME_VERSION }}"
+
+      - name: Cache CMake FetchContent Deps
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/cmake-deps
+          key: cmake-deps-${{ runner.os }}-${{ hashFiles('CMakeLists.txt') }}
+
+      - name: Configure, Build & Test
+        run: |
+          cmake -S . -B build/nosql -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DWHISKDB_ENABLE_SQL=OFF \
+            -DWHISKDB_NATIVE_ARCH=OFF \
+            -DCMAKE_C_COMPILER=gcc-14 \
+            -DCMAKE_CXX_COMPILER=g++-14 \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DFETCHCONTENT_BASE_DIR="${{ runner.temp }}/cmake-deps" \
+            -DWASMTIME_ROOT="${{ runner.temp }}/wasmtime-${{ env.WASMTIME_VERSION }}"
+          cmake --build build/nosql -j"$(nproc)"
+          ctest --test-dir build/nosql --output-on-failure --output-junit junit.xml --timeout 180 -j"$(nproc)"
+
+      - name: Upload JUnit Report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: junit-nightly-nosql
+          path: build/nosql/junit.xml
+          if-no-files-found: ignore
+
+  fuzz:
+    name: Coverage-Guided Fuzzing (libFuzzer)
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Clang-19 & Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build clang-19 lld ccache
+
+      - name: Cache Wasmtime C API
+        id: cache-wasmtime
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/wasmtime-${{ env.WASMTIME_VERSION }}
+          key: wasmtime-${{ env.WASMTIME_VERSION }}-x86_64-linux-c-api
+
+      - name: Download Wasmtime C API
+        if: steps.cache-wasmtime.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "${{ runner.temp }}/wasmtime-${{ env.WASMTIME_VERSION }}"
+          curl -fsSL "https://github.com/bytecodealliance/wasmtime/releases/download/${{ env.WASMTIME_VERSION }}/wasmtime-${{ env.WASMTIME_VERSION }}-x86_64-linux-c-api.tar.xz" \
+            | tar -xJ --strip-components=1 -C "${{ runner.temp }}/wasmtime-${{ env.WASMTIME_VERSION }}"
+
+      - name: Cache CMake FetchContent Deps
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/cmake-deps
+          key: cmake-deps-${{ runner.os }}-${{ hashFiles('CMakeLists.txt') }}
+
+      - name: Build Fuzz Targets
+        run: |
+          cmake -S . -B build/fuzz -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DWHISKDB_FUZZ=ON \
+            -DCMAKE_C_COMPILER=clang-19 \
+            -DCMAKE_CXX_COMPILER=clang++-19 \
+            -DFETCHCONTENT_BASE_DIR="${{ runner.temp }}/cmake-deps" \
+            -DWASMTIME_ROOT="${{ runner.temp }}/wasmtime-${{ env.WASMTIME_VERSION }}"
+          cmake --build build/fuzz --target fuzz_sql fuzz_wire fuzz_wbin fuzz_wal fuzz_wasm_abi -j"$(nproc)"
+
+      - name: Run Timed libFuzzer Campaigns
+        env:
+          ASAN_OPTIONS: handle_segv=0:allow_user_segv_handler=1:detect_leaks=1
+          FUZZ_SECONDS: ${{ inputs.fuzz_seconds || '60' }}
+        run: |
+          for target in sql wire wbin wal wasm_abi; do
+            echo "=== Fuzzing fuzz_${target} for ${FUZZ_SECONDS}s ==="
+            ./build/fuzz/fuzz_${target} "tests/fuzz/corpus/${target}" \
+              -max_total_time="${FUZZ_SECONDS}" \
+              -print_final_stats=1
+          done
+
+  coverage:
+    name: Code Coverage (GCC-14 + gcovr)
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++-14 clang lld gcovr
+
+      - name: Cache Wasmtime C API
+        id: cache-wasmtime
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/wasmtime-${{ env.WASMTIME_VERSION }}
+          key: wasmtime-${{ env.WASMTIME_VERSION }}-x86_64-linux-c-api
+
+      - name: Download Wasmtime C API
+        if: steps.cache-wasmtime.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "${{ runner.temp }}/wasmtime-${{ env.WASMTIME_VERSION }}"
+          curl -fsSL "https://github.com/bytecodealliance/wasmtime/releases/download/${{ env.WASMTIME_VERSION }}/wasmtime-${{ env.WASMTIME_VERSION }}-x86_64-linux-c-api.tar.xz" \
+            | tar -xJ --strip-components=1 -C "${{ runner.temp }}/wasmtime-${{ env.WASMTIME_VERSION }}"
+
+      - name: Cache CMake FetchContent Deps
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/cmake-deps
+          key: cmake-deps-${{ runner.os }}-${{ hashFiles('CMakeLists.txt') }}
+
+      - name: Build, Test & Generate Coverage Report
+        run: |
+          cmake -S . -B build/cov -G Ninja \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DWHISKDB_COVERAGE=ON \
+            -DCMAKE_C_COMPILER=gcc-14 \
+            -DCMAKE_CXX_COMPILER=g++-14 \
+            -DFETCHCONTENT_BASE_DIR="${{ runner.temp }}/cmake-deps" \
+            -DWASMTIME_ROOT="${{ runner.temp }}/wasmtime-${{ env.WASMTIME_VERSION }}"
+          cmake --build build/cov -j"$(nproc)"
+          ctest --test-dir build/cov -LE slow --output-on-failure --timeout 240 -j"$(nproc)"
+          mkdir -p build/cov/report
+          gcovr --root . --gcov-executable gcov-14 \
+            --filter 'src/' --filter 'include/' \
+            --txt-metric branch \
+            --xml build/cov/report/coverage.xml \
+            --html-details build/cov/report/index.html \
+            | tee build/cov/report/summary.txt
+          cat build/cov/report/summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Coverage Report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: coverage-report
+          path: build/cov/report
+          if-no-files-found: ignore
+
+  soak:
+    name: Soak & Endurance Suite (ctest -L slow)
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++-14 clang lld ccache
+
+      - name: Cache Wasmtime C API
+        id: cache-wasmtime
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/wasmtime-${{ env.WASMTIME_VERSION }}
+          key: wasmtime-${{ env.WASMTIME_VERSION }}-x86_64-linux-c-api
+
+      - name: Download Wasmtime C API
+        if: steps.cache-wasmtime.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "${{ runner.temp }}/wasmtime-${{ env.WASMTIME_VERSION }}"
+          curl -fsSL "https://github.com/bytecodealliance/wasmtime/releases/download/${{ env.WASMTIME_VERSION }}/wasmtime-${{ env.WASMTIME_VERSION }}-x86_64-linux-c-api.tar.xz" \
+            | tar -xJ --strip-components=1 -C "${{ runner.temp }}/wasmtime-${{ env.WASMTIME_VERSION }}"
+
+      - name: Cache CMake FetchContent Deps
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/cmake-deps
+          key: cmake-deps-${{ runner.os }}-${{ hashFiles('CMakeLists.txt') }}
+
+      - name: Build & Run Slow/Soak Tests
+        env:
+          WHISKDB_SOAK_SECONDS: ${{ inputs.soak_seconds || '30' }}
+        run: |
+          cmake -S . -B build/soak -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=gcc-14 \
+            -DCMAKE_CXX_COMPILER=g++-14 \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DFETCHCONTENT_BASE_DIR="${{ runner.temp }}/cmake-deps" \
+            -DWASMTIME_ROOT="${{ runner.temp }}/wasmtime-${{ env.WASMTIME_VERSION }}"
+          cmake --build build/soak -j"$(nproc)"
+          ctest --test-dir build/soak -L slow --output-on-failure --output-junit junit.xml --timeout 600
+
+      - name: Upload JUnit Report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: junit-nightly-soak
+          path: build/soak/junit.xml
+          if-no-files-found: ignore
+
+  docker-smoke:
+    name: Docker Build & Container Ping Smoke Test
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Build Docker Image & Smoke Test whisk ping
+        run: |
+          docker build --build-arg WASMTIME_VERSION="${{ env.WASMTIME_VERSION }}" -t whiskdb:nightly .
+          CONTAINER_ID=$(docker run -d --rm whiskdb:nightly)
+          trap 'docker rm -f "$CONTAINER_ID" >/dev/null 2>&1 || true' EXIT
+          for i in $(seq 1 20); do
+            if docker exec "$CONTAINER_ID" whisk --host 127.0.0.1 --port 8080 ping; then
+              echo "Container ping succeeded on attempt $i"
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs "$CONTAINER_ID"
+          exit 1
+
+  benchmark:
+    name: Optional Cross-Branch Benchmark
+    if: github.event_name == 'schedule' || inputs.run_benchmark == true
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout Code with Full History
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++-14 clang lld ccache
+
+      - name: Cache Wasmtime C API
+        id: cache-wasmtime
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/wasmtime-${{ env.WASMTIME_VERSION }}
+          key: wasmtime-${{ env.WASMTIME_VERSION }}-x86_64-linux-c-api
+
+      - name: Download Wasmtime C API
+        if: steps.cache-wasmtime.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "${{ runner.temp }}/wasmtime-${{ env.WASMTIME_VERSION }}"
+          curl -fsSL "https://github.com/bytecodealliance/wasmtime/releases/download/${{ env.WASMTIME_VERSION }}/wasmtime-${{ env.WASMTIME_VERSION }}-x86_64-linux-c-api.tar.xz" \
+            | tar -xJ --strip-components=1 -C "${{ runner.temp }}/wasmtime-${{ env.WASMTIME_VERSION }}"
+
+      - name: Run Benchmark Comparison
+        env:
+          CC: gcc-14
+          CXX: g++-14
+          WASMTIME_ROOT: ${{ runner.temp }}/wasmtime-${{ env.WASMTIME_VERSION }}
+        run: |
+          python3 scripts/benchmark_branch.py \
+            --target dev \
+            --base HEAD \
+            --quick \
+            --threshold 15.0 \
+            --output-markdown benchmark_report.md \
+            --output-json benchmark_report.json
+          cat benchmark_report.md >> "$GITHUB_STEP_SUMMARY"

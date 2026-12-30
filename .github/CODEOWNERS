@@ -1,0 +1,20 @@
+# Default owner
+* @Rashid2G
+
+# Core engine
+/src/ @Rashid2G
+/include/ @Rashid2G
+/app/ @Rashid2G
+
+# Storage engine
+/src/storage/ @Rashid2G
+/include/storage/ @Rashid2G
+
+# WASM runtime
+/src/wasm/ @Rashid2G
+/include/wasm/ @Rashid2G
+
+# CI, workflows, and build configuration
+/.github/ @Rashid2G
+/CMakeLists.txt @Rashid2G
+/Dockerfile @Rashid2G

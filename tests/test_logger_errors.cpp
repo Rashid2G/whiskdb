@@ -93,7 +93,25 @@ void test_logger_performance_overhead() {
 
     std::println("Executed {} disabled log calls in {:.2f} ms ({:.2f} ns per call)",
                  iterations, elapsed_ns / 1'000'000.0, ns_per_call);
-    assert(ns_per_call < 50.0); // Should be a few nanoseconds on modern CPUs
+#if defined(__has_feature)
+#  define WHISKDB_TEST_ASAN_ENABLED __has_feature(address_sanitizer)
+#  define WHISKDB_TEST_TSAN_ENABLED __has_feature(thread_sanitizer)
+#else
+#  define WHISKDB_TEST_ASAN_ENABLED 0
+#  define WHISKDB_TEST_TSAN_ENABLED 0
+#endif
+#if defined(__OPTIMIZE__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__) && \
+    !WHISKDB_TEST_ASAN_ENABLED && !WHISKDB_TEST_TSAN_ENABLED
+    constexpr double kMaxNsPerCall = 50.0; // Should be a few nanoseconds on modern CPUs
+#else
+    // Unoptimized (-O0) and/or sanitizer-instrumented builds do not inline the atomic level check
+    // and add per-call instrumentation overhead, while still being orders of magnitude faster
+    // than accidentally formatting/allocating on a disabled log level.
+    constexpr double kMaxNsPerCall = 500.0;
+#endif
+#undef WHISKDB_TEST_ASAN_ENABLED
+#undef WHISKDB_TEST_TSAN_ENABLED
+    assert(ns_per_call < kMaxNsPerCall);
     std::println("Zero-overhead benchmark PASSED!");
 }
 

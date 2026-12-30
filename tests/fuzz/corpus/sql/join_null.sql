@@ -1,0 +1,1 @@
+SELECT u.name, i.price FROM users u JOIN items i ON u.id = i.user_id WHERE score IS NULL OR score > -1;

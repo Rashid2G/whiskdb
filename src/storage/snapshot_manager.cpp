@@ -388,6 +388,12 @@ Result<std::optional<RestoredSnapshot>> SnapshotManager::LoadLatestSnapshot(Data
     restored.lsn = snap_lsn;
     uint32_t mod_count = 0;
     if (!r.ReadU32(mod_count)) return MAKE_ERROR(ErrorCode::CorruptedData, "Truncated module count");
+    constexpr size_t kMinModuleRecordBytes = 28; // u32 name_len + i64 version + u32 sha_len + i64 updated_at + u32 bytes_len
+    if (static_cast<size_t>(mod_count) > r.Remaining() / kMinModuleRecordBytes) {
+        return MAKE_ERROR(ErrorCode::CorruptedData,
+                          "Module count {} exceeds remaining bytes {} in snapshot",
+                          mod_count, r.Remaining());
+    }
     restored.modules.reserve(mod_count);
     for (uint32_t i = 0; i < mod_count; ++i) {
         PersistedModuleRecord rec;

@@ -1,0 +1,11 @@
+version: 2
+
+# Note: Wasmtime C API version (v50.0.1) is pinned manually and must be kept in sync
+# across CMakeLists.txt, Dockerfile, and .github/workflows/*.yml.
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    target-branch: "dev"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5

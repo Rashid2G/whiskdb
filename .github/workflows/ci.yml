@@ -11,6 +11,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
+  # NOTE: Keep WASMTIME_VERSION in sync with CMakeLists.txt, Dockerfile, and .github/workflows/*.yml
   WASMTIME_VERSION: v50.0.1
 
 permissions:
@@ -26,12 +27,12 @@ jobs:
     steps:
       - name: Checkout (for push events)
         if: github.event_name == 'push'
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
 
       - name: Filter Changed Paths
-        uses: dorny/paths-filter@v3
+        uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3
         id: filter
         with:
           filters: |
@@ -45,6 +46,7 @@ jobs:
               - 'CMakeLists.txt'
               - 'CMakePresets.json'
               - '.clang-tidy'
+              - '.clang-format'
               - 'config.toml'
               - '.github/workflows/ci.yml'
             docs:
@@ -54,13 +56,12 @@ jobs:
 
   test-debug:
     name: Build & Test (Debug + ASAN/UBSAN)
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/dev') || github.event_name == 'pull_request' || (github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'))
     runs-on: ubuntu-24.04
 
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Build & WASM Toolchain Dependencies
         run: |
@@ -69,7 +70,7 @@ jobs:
 
       - name: Cache Wasmtime C API
         id: cache-wasmtime
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/wasmtime-${{ env.WASMTIME_VERSION }}
           key: wasmtime-${{ env.WASMTIME_VERSION }}-x86_64-linux-c-api
@@ -82,13 +83,13 @@ jobs:
             | tar -xJ --strip-components=1 -C "${{ runner.temp }}/wasmtime-${{ env.WASMTIME_VERSION }}"
 
       - name: Cache CMake FetchContent Deps
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/cmake-deps
           key: cmake-deps-${{ runner.os }}-${{ hashFiles('CMakeLists.txt') }}
 
       - name: Cache ccache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.ccache
           key: ccache-${{ runner.os }}-debug-${{ hashFiles('CMakeLists.txt', 'src/**', 'include/**', 'app/**', 'tests/**') }}
@@ -103,7 +104,7 @@ jobs:
           ls -lh /tmp/ci_smoke.wasm
           rm -f /tmp/ci_smoke.wasm
 
-      - name: Configure Debug Build with Sanitizers (ASAN + UBSAN)
+      - name: Configure Debug Build with Sanitizers (ASAN + UBSAN + Hardened STL)
         env:
           CC: gcc-14
           CXX: g++-14
@@ -111,6 +112,8 @@ jobs:
           cmake -S . -B build/debug -G Ninja \
             -DCMAKE_BUILD_TYPE=Debug \
             -DWHISKDB_SANITIZE=ON \
+            -DWHISKDB_FAULT_INJECTION=ON \
+            -DWHISKDB_HARDEN_STL=ON \
             -DCMAKE_C_COMPILER=gcc-14 \
             -DCMAKE_CXX_COMPILER=g++-14 \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
@@ -120,23 +123,30 @@ jobs:
 
       - name: Build Debug Targets
         run: |
-          cmake --build build/debug -j$(nproc)
+          cmake --build build/debug -j"$(nproc)"
 
       - name: Run CTest Test Suite (ASAN + UBSAN)
         env:
           ASAN_OPTIONS: handle_segv=0:allow_user_segv_handler=1:detect_leaks=1
         run: |
-          ctest --test-dir build/debug --output-on-failure --timeout 180 -j$(nproc)
+          ctest --test-dir build/debug --output-on-failure --output-junit junit.xml --timeout 180 -j"$(nproc)"
+
+      - name: Upload JUnit Test Report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: junit-debug-asan
+          path: build/debug/junit.xml
+          if-no-files-found: ignore
 
   build-release:
     name: Build & Smoke Test (Release)
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/dev') || github.event_name == 'pull_request' || (github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'))
     runs-on: ubuntu-24.04
 
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Build & WASM Toolchain Dependencies
         run: |
@@ -145,7 +155,7 @@ jobs:
 
       - name: Cache Wasmtime C API
         id: cache-wasmtime
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/wasmtime-${{ env.WASMTIME_VERSION }}
           key: wasmtime-${{ env.WASMTIME_VERSION }}-x86_64-linux-c-api
@@ -158,13 +168,13 @@ jobs:
             | tar -xJ --strip-components=1 -C "${{ runner.temp }}/wasmtime-${{ env.WASMTIME_VERSION }}"
 
       - name: Cache CMake FetchContent Deps
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/cmake-deps
           key: cmake-deps-${{ runner.os }}-${{ hashFiles('CMakeLists.txt') }}
 
       - name: Cache ccache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.ccache
           key: ccache-${{ runner.os }}-release-${{ hashFiles('CMakeLists.txt', 'src/**', 'include/**', 'app/**') }}
@@ -187,7 +197,7 @@ jobs:
 
       - name: Build Release Executables
         run: |
-          cmake --build build/release --target whisk whiskdb whisk_bench -j$(nproc)
+          cmake --build build/release --target whisk whiskdb whisk_bench -j"$(nproc)"
 
       - name: Verify Executables, Examples & Benchmark Smoke Tests
         run: |
@@ -200,24 +210,23 @@ jobs:
           done
           ./build/release/whisk_bench --quick
 
-  clang-tidy:
-    name: Static Analysis (Clang-Tidy)
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
+  build-options:
+    name: Build Options (SQL=OFF, NATIVE_ARCH=OFF)
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/dev') || github.event_name == 'pull_request' || (github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'))
     runs-on: ubuntu-24.04
 
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Install Clang-Tidy Dependencies
+      - name: Install Build Dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake ninja-build clang-19 clang-tidy-19
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++-14 clang lld ccache
 
       - name: Cache Wasmtime C API
         id: cache-wasmtime
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/wasmtime-${{ env.WASMTIME_VERSION }}
           key: wasmtime-${{ env.WASMTIME_VERSION }}-x86_64-linux-c-api
@@ -230,7 +239,78 @@ jobs:
             | tar -xJ --strip-components=1 -C "${{ runner.temp }}/wasmtime-${{ env.WASMTIME_VERSION }}"
 
       - name: Cache CMake FetchContent Deps
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/cmake-deps
+          key: cmake-deps-${{ runner.os }}-${{ hashFiles('CMakeLists.txt') }}
+
+      - name: Cache ccache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.ccache
+          key: ccache-${{ runner.os }}-nosql-${{ hashFiles('CMakeLists.txt', 'src/**', 'include/**', 'app/**', 'tests/**') }}
+          restore-keys: |
+            ccache-${{ runner.os }}-nosql-
+
+      - name: Configure & Build (SQL=OFF, NATIVE_ARCH=OFF)
+        env:
+          CC: gcc-14
+          CXX: g++-14
+        run: |
+          cmake -S . -B build/nosql -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DWHISKDB_ENABLE_SQL=OFF \
+            -DWHISKDB_NATIVE_ARCH=OFF \
+            -DCMAKE_C_COMPILER=gcc-14 \
+            -DCMAKE_CXX_COMPILER=g++-14 \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DFETCHCONTENT_BASE_DIR="${{ runner.temp }}/cmake-deps" \
+            -DWASMTIME_ROOT="${{ runner.temp }}/wasmtime-${{ env.WASMTIME_VERSION }}"
+          cmake --build build/nosql -j"$(nproc)"
+
+      - name: Run CTest (SQL=OFF, excluding slow)
+        run: |
+          ctest --test-dir build/nosql -LE slow --output-on-failure --output-junit junit.xml --timeout 120 -j"$(nproc)"
+
+      - name: Upload JUnit Test Report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: junit-nosql-portable
+          path: build/nosql/junit.xml
+          if-no-files-found: ignore
+
+  clang-tidy:
+    name: Static Analysis (Clang-Tidy)
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/dev') || github.event_name == 'pull_request' || (github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'))
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Clang-Tidy Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build clang-19 clang-tidy-19
+
+      - name: Cache Wasmtime C API
+        id: cache-wasmtime
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/wasmtime-${{ env.WASMTIME_VERSION }}
+          key: wasmtime-${{ env.WASMTIME_VERSION }}-x86_64-linux-c-api
+
+      - name: Download Wasmtime C API
+        if: steps.cache-wasmtime.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "${{ runner.temp }}/wasmtime-${{ env.WASMTIME_VERSION }}"
+          curl -fsSL "https://github.com/bytecodealliance/wasmtime/releases/download/${{ env.WASMTIME_VERSION }}/wasmtime-${{ env.WASMTIME_VERSION }}-x86_64-linux-c-api.tar.xz" \
+            | tar -xJ --strip-components=1 -C "${{ runner.temp }}/wasmtime-${{ env.WASMTIME_VERSION }}"
+
+      - name: Cache CMake FetchContent Deps
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/cmake-deps
           key: cmake-deps-${{ runner.os }}-${{ hashFiles('CMakeLists.txt') }}
@@ -246,8 +326,60 @@ jobs:
             -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
             -DFETCHCONTENT_BASE_DIR="${{ runner.temp }}/cmake-deps" \
             -DWASMTIME_ROOT="${{ runner.temp }}/wasmtime-${{ env.WASMTIME_VERSION }}"
-          find src app -name '*.cpp' | sort | xargs -P "$(nproc)" -n 1 clang-tidy-19 -p build/tidy \
-            --warnings-as-errors='bugprone-use-after-move,bugprone-dangling-handle,bugprone-infinite-loop,clang-analyzer-core.*'
+          find src app tests -maxdepth 2 -name '*.cpp' ! -path 'tests/fuzz/*' | sort \
+            | xargs -P "$(nproc)" -n 1 clang-tidy-19 -p build/tidy \
+              --warnings-as-errors='bugprone-use-after-move,bugprone-dangling-handle,bugprone-infinite-loop,clang-analyzer-core.*'
+          clang-tidy-19 include/sdk/whisk_guest.hpp \
+            --warnings-as-errors='bugprone-use-after-move,bugprone-dangling-handle,bugprone-infinite-loop,clang-analyzer-core.*' \
+            -- -x c++ -std=c++23 -Iinclude
+
+  clang-format:
+    name: Format Check (clang-format)
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Install clang-format
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-format-19
+
+      - name: Check Changed C++ Files Formatting
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            BASE_REF="origin/${{ github.base_ref }}"
+          else
+            BASE_REF="HEAD~1"
+          fi
+          CHANGED=$(git diff --name-only --diff-filter=ACMR "$BASE_REF"...HEAD -- '*.cpp' '*.hpp' '*.h' '*.cc' || true)
+          if [ -z "$CHANGED" ]; then
+            echo "No changed C++ files to format-check."
+            exit 0
+          fi
+          echo "Checking formatting on:"
+          echo "$CHANGED"
+          echo "$CHANGED" | xargs clang-format-19 --dry-run --Werror
+
+  shellcheck:
+    name: Shell Script Lint (ShellCheck)
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install ShellCheck
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends shellcheck
+
+      - name: Run ShellCheck on scripts/*.sh
+        run: |
+          shellcheck -S warning scripts/*.sh
 
   docs:
     name: Docs Build (MkDocs Strict)
@@ -257,10 +389,10 @@ jobs:
 
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
@@ -282,10 +414,10 @@ jobs:
 
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 

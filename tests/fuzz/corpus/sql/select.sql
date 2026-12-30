@@ -1,0 +1,1 @@
+SELECT id, name, score FROM users WHERE active = true ORDER BY id DESC LIMIT 10;
