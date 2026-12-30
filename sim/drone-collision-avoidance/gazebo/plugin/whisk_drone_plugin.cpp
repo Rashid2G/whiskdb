@@ -48,9 +48,9 @@ namespace whisk {
 
 namespace {
 
-constexpr double kMotorConstant = 8.54858e-06;  // Official Gazebo X3 UAV k_f (N / (rad/s)^2)
-constexpr double kMaxRotorVel   = 1350.0;       // rad/s (~15.5 N max per rotor)
-constexpr uint8_t kOpWhiskCall  = 0x21;
+constexpr double kMotorConstant = 8.54858e-06; // Official Gazebo X3 UAV k_f (N / (rad/s)^2)
+constexpr double kMaxRotorVel = 1350.0;        // rad/s (~15.5 N max per rotor)
+constexpr uint8_t kOpWhiskCall = 0x21;
 
 #pragma pack(push, 1)
 struct ReportPoseArgs {
@@ -80,10 +80,8 @@ inline void WriteBe32(uint8_t* p, uint32_t v) {
 }
 
 inline uint32_t ReadBe32(const uint8_t* p) {
-    return (static_cast<uint32_t>(p[0]) << 24) |
-           (static_cast<uint32_t>(p[1]) << 16) |
-           (static_cast<uint32_t>(p[2]) << 8) |
-           static_cast<uint32_t>(p[3]);
+    return (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) |
+           (static_cast<uint32_t>(p[2]) << 8) | static_cast<uint32_t>(p[3]);
 }
 
 inline uint16_t ReadBe16(const uint8_t* p) {
@@ -151,11 +149,10 @@ inline double ThrustToOmega(double thrust_n) {
 
 } // namespace
 
-class WhiskDronePlugin
-    : public gz::sim::System,
-      public gz::sim::ISystemConfigure,
-      public gz::sim::ISystemReset,
-      public gz::sim::ISystemPreUpdate {
+class WhiskDronePlugin : public gz::sim::System,
+                         public gz::sim::ISystemConfigure,
+                         public gz::sim::ISystemReset,
+                         public gz::sim::ISystemPreUpdate {
 public:
     ~WhiskDronePlugin() override {
         if (sock_fd_ >= 0) {
@@ -164,10 +161,8 @@ public:
         }
     }
 
-    void Configure(const gz::sim::Entity& entity,
-                   const std::shared_ptr<const sdf::Element>& sdf,
-                   gz::sim::EntityComponentManager& ecm,
-                   gz::sim::EventManager&) override {
+    void Configure(const gz::sim::Entity& entity, const std::shared_ptr<const sdf::Element>& sdf,
+                   gz::sim::EntityComponentManager& ecm, gz::sim::EventManager&) override {
         model_ = gz::sim::Model(entity);
         if (!model_.Valid(ecm)) {
             gzerr << "[WhiskDronePlugin] Must be attached to a valid model.\n";
@@ -200,17 +195,18 @@ public:
         const std::string pfx = "/world/whiskdb_x3_drone_swarm/model/" + model_name_ + "/link/";
         for (size_t i = 0; i < 4; ++i) {
             prop_intact_[i].store(true, std::memory_order_relaxed);
-            const std::string ctopic = pfx + "X3/rotor_" + std::to_string(i) + "/sensor/r" + std::to_string(i) + "_contact/contact";
+            const std::string ctopic =
+                pfx + "X3/rotor_" + std::to_string(i) + "/sensor/r" + std::to_string(i) + "_contact/contact";
             gz_node_.Subscribe<gz::msgs::Contacts>(
                 ctopic, [this, i](const gz::msgs::Contacts& msg) { this->OnRotorContact(i, msg); });
         }
         const std::string btopic = pfx + "X3/base_link/sensor/base_contact/contact";
-        gz_node_.Subscribe<gz::msgs::Contacts>(
-            btopic, [this](const gz::msgs::Contacts& msg) { this->OnBaseContact(msg); });
+        gz_node_.Subscribe<gz::msgs::Contacts>(btopic,
+                                               [this](const gz::msgs::Contacts& msg) { this->OnBaseContact(msg); });
 
         // Subscribe to explicit scenario reset topic so all propellers repair immediately
-        gz_node_.Subscribe<gz::msgs::Empty>(
-            "/whisk/reset", [this](const gz::msgs::Empty&) { this->RepairAllRotors(); });
+        gz_node_.Subscribe<gz::msgs::Empty>("/whisk/reset",
+                                            [this](const gz::msgs::Empty&) { this->RepairAllRotors(); });
 
         // Pre-build WhiskCall payload prefix: [str module][str "report_pose"][u32 args_len=40]
         call_prefix_.clear();
@@ -228,16 +224,14 @@ public:
         configured_ = true;
     }
 
-    void Reset(const gz::sim::UpdateInfo&,
-               gz::sim::EntityComponentManager&) override {
+    void Reset(const gz::sim::UpdateInfo&, gz::sim::EntityComponentManager&) override {
         RepairAllRotors();
         last_ctrl_t_ = -1.0;
         last_sim_t_.store(0.0, std::memory_order_relaxed);
         last_cmd_ = MotorCommand{3.7278f, 3.7278f, 3.7278f, 3.7278f, 0u, 99.0f, 0.0f, 0.0f};
     }
 
-    void PreUpdate(const gz::sim::UpdateInfo& info,
-                   gz::sim::EntityComponentManager& ecm) override {
+    void PreUpdate(const gz::sim::UpdateInfo& info, gz::sim::EntityComponentManager& ecm) override {
         if (!configured_ || info.paused) return;
 
         const double sim_t = std::chrono::duration<double>(info.simTime).count();
@@ -305,9 +299,8 @@ private:
         bool expected = true;
         if (!prop_intact_[idx].compare_exchange_strong(expected, false)) return;
         static constexpr const char* kNames[4] = {"rotor_0(FR)", "rotor_1(RL)", "rotor_2(FL)", "rotor_3(RR)"};
-        std::cout << "[GAZEBO PROP SHATTER t=" << last_sim_t_.load(std::memory_order_relaxed)
-                  << "s] drone_" << drone_id_ << " " << kNames[idx]
-                  << " SHATTERED (hit=" << hit_reason
+        std::cout << "[GAZEBO PROP SHATTER t=" << last_sim_t_.load(std::memory_order_relaxed) << "s] drone_"
+                  << drone_id_ << " " << kNames[idx] << " SHATTERED (hit=" << hit_reason
                   << ") -> motor speed locked to 0 rad/s!" << std::endl;
     }
 
@@ -327,16 +320,14 @@ private:
             const auto& c = msg.contact(ci);
             const std::string n1 = c.collision1().name();
             const std::string n2 = c.collision2().name();
-            const bool drone_hit =
-                (n1.find("drone_") != std::string::npos &&
-                 n2.find("drone_") != std::string::npos &&
-                 n1.substr(0, n1.find(':')) != n2.substr(0, n2.find(':')));
+            const bool drone_hit = (n1.find("drone_") != std::string::npos && n2.find("drone_") != std::string::npos &&
+                                    n1.substr(0, n1.find(':')) != n2.substr(0, n2.find(':')));
             if (drone_hit) {
                 bool expected = false;
                 if (midair_logged_.compare_exchange_strong(expected, true)) {
                     std::cout << "[GAZEBO COLLISION t=" << last_sim_t_.load(std::memory_order_relaxed)
-                              << "s] Mid-air impact on " << model_name_
-                              << " (" << n1 << " <-> " << n2 << ")" << std::endl;
+                              << "s] Mid-air impact on " << model_name_ << " (" << n1 << " <-> " << n2 << ")"
+                              << std::endl;
                 }
                 ShatterRotor(0, "midair_body_smash");
                 ShatterRotor(2, "midair_body_smash");
@@ -348,8 +339,8 @@ private:
         if (sock_fd_ >= 0) return true;
         sock_fd_ = ConnectTcp(host_, port_);
         if (sock_fd_ < 0) {
-            gzerr << "[WhiskDronePlugin] Drone " << drone_id_
-                  << " failed to connect to WhiskDB at " << host_ << ":" << port_ << "\n";
+            gzerr << "[WhiskDronePlugin] Drone " << drone_id_ << " failed to connect to WhiskDB at " << host_ << ":"
+                  << port_ << "\n";
             return false;
         }
         return true;
@@ -426,11 +417,7 @@ private:
 
 } // namespace whisk
 
-GZ_ADD_PLUGIN(
-    whisk::WhiskDronePlugin,
-    gz::sim::System,
-    whisk::WhiskDronePlugin::ISystemConfigure,
-    whisk::WhiskDronePlugin::ISystemReset,
-    whisk::WhiskDronePlugin::ISystemPreUpdate)
+GZ_ADD_PLUGIN(whisk::WhiskDronePlugin, gz::sim::System, whisk::WhiskDronePlugin::ISystemConfigure,
+              whisk::WhiskDronePlugin::ISystemReset, whisk::WhiskDronePlugin::ISystemPreUpdate)
 
 GZ_ADD_PLUGIN_ALIAS(whisk::WhiskDronePlugin, "whisk::WhiskDronePlugin")

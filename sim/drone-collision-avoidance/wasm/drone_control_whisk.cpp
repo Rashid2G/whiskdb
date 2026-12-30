@@ -30,14 +30,14 @@ inline constexpr uint32_t kMaxDrones = 2048;
 inline constexpr uint32_t kScenarioFallingPlane = 0;
 inline constexpr uint32_t kScenarioSkyCrossings = 1;
 
-inline constexpr uint32_t kRoleActive  = 0;
+inline constexpr uint32_t kRoleActive = 0;
 inline constexpr uint32_t kRoleFailing = 1;
 
-inline constexpr uint32_t kStatusHovering  = 0;
-inline constexpr uint32_t kStatusEvading   = 1;
+inline constexpr uint32_t kStatusHovering = 0;
+inline constexpr uint32_t kStatusEvading = 1;
 inline constexpr uint32_t kStatusReforming = 2;
-inline constexpr uint32_t kStatusFailing   = 3;
-inline constexpr uint32_t kStatusCrashed   = 4;
+inline constexpr uint32_t kStatusFailing = 3;
+inline constexpr uint32_t kStatusCrashed = 4;
 
 // Shared physical constants & vehicle profiles:
 //   Profile 0: Google DeepMind MuJoCo Menagerie Skydio X2 (1.325 kg, lx=0.14, ly=0.18)
@@ -45,17 +45,17 @@ inline constexpr uint32_t kStatusCrashed   = 4;
 inline constexpr uint32_t kProfileSkydioX2 = 0;
 inline constexpr uint32_t kProfileGazeboX3 = 1;
 
-inline constexpr float kGravity      = 9.81f;
-inline constexpr float kCollisionSep = 0.52f;        // center-to-center physical collision threshold (m)
-inline constexpr float kPi           = 3.14159265358979323846f;
-inline constexpr float kTwoPi        = 6.28318530717958647692f;
+inline constexpr float kGravity = 9.81f;
+inline constexpr float kCollisionSep = 0.52f; // center-to-center physical collision threshold (m)
+inline constexpr float kPi = 3.14159265358979323846f;
+inline constexpr float kTwoPi = 6.28318530717958647692f;
 
 struct VehicleParams {
     float mass;
     float arm_x;
     float arm_y;
     float yaw_coeff;
-    float yaw_sign;       // +1 for MuJoCo Skydio X2 gear signs, -1 for Gazebo X3 MulticopterMotorModel drag signs
+    float yaw_sign; // +1 for MuJoCo Skydio X2 gear signs, -1 for Gazebo X3 MulticopterMotorModel drag signs
     float max_motor_n;
     float max_horiz_accel;
     float kr_x;
@@ -77,20 +77,12 @@ inline VehicleParams GetVehicleParams(uint32_t profile) noexcept {
         //   rotor_2 (FL, m0) & rotor_3 (RR, m2) spin CW  (-1) -> apply +Z drag reaction torque on body
         // Therefore yaw_sign = -1.0f gives true negative-feedback yaw stabilization!
         // Gains tuned for high phase margin with Gazebo motor lag (timeConstantUp=12.5ms, Down=25ms).
-        return VehicleParams{
-            1.52f, 0.13f, 0.21f, 0.016f, -1.0f, 15.0f, 8.8f,
-            1.85f, 3.10f, 0.45f,
-            0.40f, 0.70f, 0.20f,
-            1.35f, 1.85f, 0.12f
-        };
+        return VehicleParams{1.52f, 0.13f, 0.21f, 0.016f, -1.0f, 15.0f, 8.8f,  1.85f,
+                             3.10f, 0.45f, 0.40f, 0.70f,  0.20f, 1.35f, 1.85f, 0.12f};
     }
     // Default Profile 0: DeepMind Skydio X2: mass=1.325 kg, lx=0.14, ly=0.18, gear=±0.0201, max=13 N
-    return VehicleParams{
-        1.325f, 0.14f, 0.18f, 0.0201f, 1.0f, 13.0f, 10.5f,
-        2.60f, 2.40f, 0.60f,
-        0.38f, 0.35f, 0.18f,
-        1.90f, 1.90f, 0.24f
-    };
+    return VehicleParams{1.325f, 0.14f, 0.18f, 0.0201f, 1.0f,  13.0f, 10.5f, 2.60f,
+                         2.40f,  0.60f, 0.38f, 0.35f,   0.18f, 1.90f, 1.90f, 0.24f};
 }
 
 inline float SqrtF(float x) noexcept {
@@ -117,15 +109,19 @@ inline float MinF(float a, float b) noexcept {
 
 // Standalone -nostdlib trig approximations (accurate to < 2e-6 across all angles)
 inline float WrapPi(float x) noexcept {
-    while (x > kPi) x -= kTwoPi;
-    while (x < -kPi) x += kTwoPi;
+    while (x > kPi)
+        x -= kTwoPi;
+    while (x < -kPi)
+        x += kTwoPi;
     return x;
 }
 
 inline float SinF(float x) noexcept {
     x = WrapPi(x);
-    if (x > 0.5f * kPi) x = kPi - x;
-    else if (x < -0.5f * kPi) x = -kPi - x;
+    if (x > 0.5f * kPi)
+        x = kPi - x;
+    else if (x < -0.5f * kPi)
+        x = -kPi - x;
     const float x2 = x * x;
     return x * (1.0f + x2 * (-0.16666667f + x2 * (0.0083333310f + x2 * (-0.0001984090f + x2 * 2.7526e-6f))));
 }
@@ -140,9 +136,15 @@ struct Vec3 {
     float z{0.0f};
 };
 
-inline Vec3 operator+(Vec3 a, Vec3 b) noexcept { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
-inline Vec3 operator-(Vec3 a, Vec3 b) noexcept { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
-inline Vec3 operator*(Vec3 a, float s) noexcept { return {a.x * s, a.y * s, a.z * s}; }
+inline Vec3 operator+(Vec3 a, Vec3 b) noexcept {
+    return {a.x + b.x, a.y + b.y, a.z + b.z};
+}
+inline Vec3 operator-(Vec3 a, Vec3 b) noexcept {
+    return {a.x - b.x, a.y - b.y, a.z - b.z};
+}
+inline Vec3 operator*(Vec3 a, float s) noexcept {
+    return {a.x * s, a.y * s, a.z * s};
+}
 
 inline float Dot(Vec3 a, Vec3 b) noexcept {
     return a.x * b.x + a.y * b.y + a.z * b.z;
@@ -169,14 +171,8 @@ inline Vec3 Normalize(Vec3 a, Vec3 fallback) noexcept {
 
 // Deterministic unit direction in XY for symmetry breaking
 inline Vec3 EscapeDirectionForId(uint64_t id) noexcept {
-    static constexpr float kDirX[8] = {
-        1.0f, 0.70710678f, 0.0f, -0.70710678f,
-        -1.0f, -0.70710678f, 0.0f, 0.70710678f
-    };
-    static constexpr float kDirY[8] = {
-        0.0f, 0.70710678f, 1.0f, 0.70710678f,
-        0.0f, -0.70710678f, -1.0f, -0.70710678f
-    };
+    static constexpr float kDirX[8] = {1.0f, 0.70710678f, 0.0f, -0.70710678f, -1.0f, -0.70710678f, 0.0f, 0.70710678f};
+    static constexpr float kDirY[8] = {0.0f, 0.70710678f, 1.0f, 0.70710678f, 0.0f, -0.70710678f, -1.0f, -0.70710678f};
     const uint32_t idx = static_cast<uint32_t>(id % 8ULL);
     return {kDirX[idx], kDirY[idx], 0.0f};
 }
@@ -190,14 +186,14 @@ inline Vec3 EscapeDirectionForId(uint64_t id) noexcept {
 #pragma pack(push, 1)
 struct SimConfig {
     uint64_t id;
-    uint32_t scenario_mode;     // 0 = falling_plane, 1 = sky_crossings
+    uint32_t scenario_mode; // 0 = falling_plane, 1 = sky_crossings
     uint32_t plane_rows;
     uint32_t plane_cols;
     uint32_t failing_count;
-    uint32_t swarm_count;       // active drones in sky_crossings
-    uint32_t swarm_layers;      // altitude layers in sky_crossings
-    uint32_t wave_index;        // current choreography wave in sky_crossings
-    uint32_t auto_cycle;        // auto-advance waves in sky_crossings
+    uint32_t swarm_count;  // active drones in sky_crossings
+    uint32_t swarm_layers; // altitude layers in sky_crossings
+    uint32_t wave_index;   // current choreography wave in sky_crossings
+    uint32_t auto_cycle;   // auto-advance waves in sky_crossings
     float plane_spacing;
     float plane_altitude;
     float failing_altitude;
@@ -219,8 +215,8 @@ struct SimConfig {
 
 struct Drone {
     uint64_t id;
-    uint32_t role;              // 0 = active swarm/plane, 1 = failing top drone
-    uint32_t group_id;          // 0..3 squadron color tag
+    uint32_t role;     // 0 = active swarm/plane, 1 = failing top drone
+    uint32_t group_id; // 0..3 squadron color tag
     uint32_t status;
     float home_x;
     float home_y;
@@ -284,65 +280,27 @@ static_assert(sizeof(Drone) == 128, "Drone row must be 128 bytes");
 static_assert(sizeof(MotorCommand) == 32, "MotorCommand must be 32 bytes");
 static_assert(sizeof(SimMetrics) == 68, "SimMetrics must be 68 bytes");
 
-WHISK_TABLE(g_config, "sim_config", SimConfig,
-            WHISK_PK(SimConfig, id),
-            WHISK_COL(SimConfig, scenario_mode),
-            WHISK_COL(SimConfig, plane_rows),
-            WHISK_COL(SimConfig, plane_cols),
-            WHISK_COL(SimConfig, failing_count),
-            WHISK_COL(SimConfig, swarm_count),
-            WHISK_COL(SimConfig, swarm_layers),
-            WHISK_COL(SimConfig, wave_index),
-            WHISK_COL(SimConfig, auto_cycle),
-            WHISK_COL(SimConfig, plane_spacing),
-            WHISK_COL(SimConfig, plane_altitude),
-            WHISK_COL(SimConfig, failing_altitude),
-            WHISK_COL(SimConfig, arena_radius),
-            WHISK_COL(SimConfig, cruise_speed),
-            WHISK_COL(SimConfig, wave_start_t),
-            WHISK_COL(SimConfig, reform_enabled),
-            WHISK_COL(SimConfig, failure_triggered),
-            WHISK_COL(SimConfig, avoidance_enabled),
-            WHISK_COL(SimConfig, vehicle_profile),
-            WHISK_COL(SimConfig, failure_trigger_t),
-            WHISK_COL(SimConfig, avoidance_radius),
-            WHISK_COL(SimConfig, threat_radius),
-            WHISK_COL(SimConfig, total_steps),
-            WHISK_COL(SimConfig, collision_count),
-            WHISK_COL(SimConfig, evasion_events),
+WHISK_TABLE(g_config, "sim_config", SimConfig, WHISK_PK(SimConfig, id), WHISK_COL(SimConfig, scenario_mode),
+            WHISK_COL(SimConfig, plane_rows), WHISK_COL(SimConfig, plane_cols), WHISK_COL(SimConfig, failing_count),
+            WHISK_COL(SimConfig, swarm_count), WHISK_COL(SimConfig, swarm_layers), WHISK_COL(SimConfig, wave_index),
+            WHISK_COL(SimConfig, auto_cycle), WHISK_COL(SimConfig, plane_spacing), WHISK_COL(SimConfig, plane_altitude),
+            WHISK_COL(SimConfig, failing_altitude), WHISK_COL(SimConfig, arena_radius),
+            WHISK_COL(SimConfig, cruise_speed), WHISK_COL(SimConfig, wave_start_t),
+            WHISK_COL(SimConfig, reform_enabled), WHISK_COL(SimConfig, failure_triggered),
+            WHISK_COL(SimConfig, avoidance_enabled), WHISK_COL(SimConfig, vehicle_profile),
+            WHISK_COL(SimConfig, failure_trigger_t), WHISK_COL(SimConfig, avoidance_radius),
+            WHISK_COL(SimConfig, threat_radius), WHISK_COL(SimConfig, total_steps),
+            WHISK_COL(SimConfig, collision_count), WHISK_COL(SimConfig, evasion_events),
             WHISK_COL(SimConfig, min_separation));
 
-WHISK_TABLE(g_drones, "drones", Drone,
-            WHISK_PK(Drone, id),
-            WHISK_COL(Drone, role),
-            WHISK_COL(Drone, group_id),
-            WHISK_COL(Drone, status),
-            WHISK_COL(Drone, home_x),
-            WHISK_COL(Drone, home_y),
-            WHISK_COL(Drone, home_z),
-            WHISK_COL(Drone, x),
-            WHISK_COL(Drone, y),
-            WHISK_COL(Drone, z),
-            WHISK_COL(Drone, qw),
-            WHISK_COL(Drone, qx),
-            WHISK_COL(Drone, qy),
-            WHISK_COL(Drone, qz),
-            WHISK_COL(Drone, vx),
-            WHISK_COL(Drone, vy),
-            WHISK_COL(Drone, vz),
-            WHISK_COL(Drone, wx),
-            WHISK_COL(Drone, wy),
-            WHISK_COL(Drone, wz),
-            WHISK_COL(Drone, cmd_x),
-            WHISK_COL(Drone, cmd_y),
-            WHISK_COL(Drone, cmd_z),
-            WHISK_COL(Drone, m0),
-            WHISK_COL(Drone, m1),
-            WHISK_COL(Drone, m2),
-            WHISK_COL(Drone, m3),
-            WHISK_COL(Drone, last_sim_t),
-            WHISK_COL(Drone, nearest_dist),
-            WHISK_COL(Drone, update_count));
+WHISK_TABLE(g_drones, "drones", Drone, WHISK_PK(Drone, id), WHISK_COL(Drone, role), WHISK_COL(Drone, group_id),
+            WHISK_COL(Drone, status), WHISK_COL(Drone, home_x), WHISK_COL(Drone, home_y), WHISK_COL(Drone, home_z),
+            WHISK_COL(Drone, x), WHISK_COL(Drone, y), WHISK_COL(Drone, z), WHISK_COL(Drone, qw), WHISK_COL(Drone, qx),
+            WHISK_COL(Drone, qy), WHISK_COL(Drone, qz), WHISK_COL(Drone, vx), WHISK_COL(Drone, vy),
+            WHISK_COL(Drone, vz), WHISK_COL(Drone, wx), WHISK_COL(Drone, wy), WHISK_COL(Drone, wz),
+            WHISK_COL(Drone, cmd_x), WHISK_COL(Drone, cmd_y), WHISK_COL(Drone, cmd_z), WHISK_COL(Drone, m0),
+            WHISK_COL(Drone, m1), WHISK_COL(Drone, m2), WHISK_COL(Drone, m3), WHISK_COL(Drone, last_sim_t),
+            WHISK_COL(Drone, nearest_dist), WHISK_COL(Drone, update_count));
 
 // Static BSS scan buffer (262 KiB in WASM linear memory) so we NEVER blow the 64 KiB WASM stack!
 static Drone g_scan_drones[kMaxDrones];
@@ -352,8 +310,8 @@ namespace {
 inline size_t ScanAllDronesIntoStatic() noexcept {
     const int32_t tid = g_drones.id();
     if (tid < 0) return 0;
-    const int32_t nbytes = whisk_table_scan_into(
-        tid, whisk::PtrToI32(g_scan_drones), static_cast<int32_t>(sizeof(g_scan_drones)));
+    const int32_t nbytes =
+        whisk_table_scan_into(tid, whisk::PtrToI32(g_scan_drones), static_cast<int32_t>(sizeof(g_scan_drones)));
     if (nbytes >= 0) {
         return static_cast<size_t>(nbytes) / sizeof(Drone);
     }
@@ -420,7 +378,7 @@ inline void AssignCrossingWaveTargets(const SimConfig& cfg, size_t n) noexcept {
 
     // Precomputed 135 deg rotation (cos = -0.7071, sin = +0.7071)
     constexpr float kCos135 = -0.70710678f;
-    constexpr float kSin135 =  0.70710678f;
+    constexpr float kSin135 = 0.70710678f;
 
     uint32_t active_idx = 0;
     for (size_t i = 0; i < n; ++i) {
@@ -449,7 +407,8 @@ inline void AssignCrossingWaveTargets(const SimConfig& cfg, size_t n) noexcept {
             const uint32_t pos_in_layer = idx_in_grp / layers;
 
             uint32_t cols = 1;
-            while (cols * cols < per_layer_g) ++cols;
+            while (cols * cols < per_layer_g)
+                ++cols;
             const uint32_t rows = (per_layer_g + cols - 1U) / cols;
             const uint32_t r = pos_in_layer / cols;
             const uint32_t c = pos_in_layer % cols;
@@ -459,7 +418,7 @@ inline void AssignCrossingWaveTargets(const SimConfig& cfg, size_t n) noexcept {
             const float depth = R * 0.85f + (static_cast<float>(r) - 0.5f * static_cast<float>(rows - 1U)) * lane_sp;
             const float gz = base_z + static_cast<float>(glayer) * layer_dz;
 
-            if (g == 0) {        // Fly to +X East staging (coming from -X after Wave 0!)
+            if (g == 0) { // Fly to +X East staging (coming from -X after Wave 0!)
                 d.cmd_x = depth;
                 d.cmd_y = lat;
             } else if (g == 2) { // Fly to -X West staging (coming from +X!)
@@ -468,7 +427,7 @@ inline void AssignCrossingWaveTargets(const SimConfig& cfg, size_t n) noexcept {
             } else if (g == 1) { // Fly to +Y North staging (coming from -Y!)
                 d.cmd_x = lat;
                 d.cmd_y = depth;
-            } else {             // Fly to -Y South staging (coming from +Y!)
+            } else { // Fly to -Y South staging (coming from +Y!)
                 d.cmd_x = lat;
                 d.cmd_y = -depth;
             }
@@ -518,8 +477,10 @@ inline int32_t PopulateFormation(const SimConfig& cfg) noexcept {
 
             // Split large layers (> 28 drones) into 2 or 3 concentric rings
             uint32_t num_rings = 1;
-            if (count_in_layer > 56) num_rings = 3;
-            else if (count_in_layer > 26) num_rings = 2;
+            if (count_in_layer > 56)
+                num_rings = 3;
+            else if (count_in_layer > 26)
+                num_rings = 2;
 
             // Distribute proportionally to ring radius (outer ring holds more drones)
             uint32_t ring_id = 0;
@@ -546,11 +507,20 @@ inline int32_t PopulateFormation(const SimConfig& cfg) noexcept {
                 const uint32_t r1_n = (count_in_layer * 32U + 50U) / 100U;
                 const uint32_t r2_n = count_in_layer - r0_n - r1_n;
                 if (idx_in_layer < r0_n) {
-                    ring_id = 0; ring_slot = idx_in_layer; ring_count = r0_n; ring_r = R;
+                    ring_id = 0;
+                    ring_slot = idx_in_layer;
+                    ring_count = r0_n;
+                    ring_r = R;
                 } else if (idx_in_layer < r0_n + r1_n) {
-                    ring_id = 1; ring_slot = idx_in_layer - r0_n; ring_count = r1_n; ring_r = R * 0.72f;
+                    ring_id = 1;
+                    ring_slot = idx_in_layer - r0_n;
+                    ring_count = r1_n;
+                    ring_r = R * 0.72f;
                 } else {
-                    ring_id = 2; ring_slot = idx_in_layer - r0_n - r1_n; ring_count = r2_n > 0 ? r2_n : 1U; ring_r = R * 0.44f;
+                    ring_id = 2;
+                    ring_slot = idx_in_layer - r0_n - r1_n;
+                    ring_count = r2_n > 0 ? r2_n : 1U;
+                    ring_r = R * 0.44f;
                 }
             }
 
@@ -564,12 +534,17 @@ inline int32_t PopulateFormation(const SimConfig& cfg) noexcept {
 
             // Assign 4 vivid visual squadrons by compass quadrant
             float norm_ang = theta;
-            while (norm_ang < 0.0f) norm_ang += kTwoPi;
-            while (norm_ang >= kTwoPi) norm_ang -= kTwoPi;
+            while (norm_ang < 0.0f)
+                norm_ang += kTwoPi;
+            while (norm_ang >= kTwoPi)
+                norm_ang -= kTwoPi;
             uint32_t grp = 0;
-            if (norm_ang >= 0.25f * kPi && norm_ang < 0.75f * kPi) grp = 1;
-            else if (norm_ang >= 0.75f * kPi && norm_ang < 1.25f * kPi) grp = 2;
-            else if (norm_ang >= 1.25f * kPi && norm_ang < 1.75f * kPi) grp = 3;
+            if (norm_ang >= 0.25f * kPi && norm_ang < 0.75f * kPi)
+                grp = 1;
+            else if (norm_ang >= 0.75f * kPi && norm_ang < 1.25f * kPi)
+                grp = 2;
+            else if (norm_ang >= 1.25f * kPi && norm_ang < 1.75f * kPi)
+                grp = 3;
 
             Drone d{};
             d.id = static_cast<uint64_t>(idx + 1);
@@ -689,7 +664,8 @@ inline int32_t PopulateFormation(const SimConfig& cfg) noexcept {
     const float span_y = MaxF(0.6f * static_cast<float>(cfg.plane_rows - 1) * cfg.plane_spacing, 0.0f);
 
     uint32_t fcols = 1;
-    while (fcols * fcols < cfg.failing_count) ++fcols;
+    while (fcols * fcols < cfg.failing_count)
+        ++fcols;
     const uint32_t frows = (cfg.failing_count + fcols - 1) / fcols;
 
     for (uint32_t f = 0; f < cfg.failing_count; ++f) {
@@ -740,12 +716,8 @@ inline int32_t PopulateFormation(const SimConfig& cfg) noexcept {
 // Includes:
 //   - Per-vehicle yaw torque chirality (`vp.yaw_sign`) so Gazebo X3 & MuJoCo X2 both have true negative feedback!
 //   - Priority airmode mixing: roll/pitch authority is preserved over yaw and collective saturation.
-inline void ComputeSe3Motors(
-    const VehicleParams& vp,
-    Vec3 a_des,
-    float qw, float qx, float qy, float qz,
-    Vec3 omega,
-    float& m0, float& m1, float& m2, float& m3) noexcept {
+inline void ComputeSe3Motors(const VehicleParams& vp, Vec3 a_des, float qw, float qx, float qy, float qz, Vec3 omega,
+                             float& m0, float& m1, float& m2, float& m3) noexcept {
 
     // Clamp desired horizontal acceleration so tilt stays within safe controllable cone
     const float axy = SqrtF(a_des.x * a_des.x + a_des.y * a_des.y);
@@ -763,9 +735,13 @@ inline void ComputeSe3Motors(
     const float qn = SqrtF(qw * qw + qx * qx + qy * qy + qz * qz);
     if (qn > 1e-6f) {
         const float inv = 1.0f / qn;
-        qw *= inv; qx *= inv; qy *= inv; qz *= inv;
+        qw *= inv;
+        qx *= inv;
+        qy *= inv;
+        qz *= inv;
     } else {
-        qw = 1.0f; qx = qy = qz = 0.0f;
+        qw = 1.0f;
+        qx = qy = qz = 0.0f;
     }
 
     // Current rotation matrix R columns b1, b2, b3 (body->world)
@@ -815,7 +791,7 @@ inline void ComputeSe3Motors(
     // Exact orthogonal rectangular X-quadrotor inverse mixing:
     //   m0=FL(+arm_x,+arm_y), m1=FR(+arm_x,-arm_y),
     //   m2=RR(-arm_x,-arm_y), m3=RL(-arm_x,+arm_y)
-    const float f_term  = thrust * 0.25f;
+    const float f_term = thrust * 0.25f;
     const float tx_term = tx / (4.0f * vp.arm_y);
     const float ty_term = ty / (4.0f * vp.arm_x);
     float tz_term = (vp.yaw_sign * tz) / (4.0f * vp.yaw_coeff);
@@ -831,12 +807,18 @@ inline void ComputeSe3Motors(
     const float min_b = MinF(MinF(b0, b1m), MinF(b2m, b3m));
     if (max_b > vp.max_motor_n) {
         const float shift = max_b - vp.max_motor_n;
-        b0 -= shift; b1m -= shift; b2m -= shift; b3m -= shift;
+        b0 -= shift;
+        b1m -= shift;
+        b2m -= shift;
+        b3m -= shift;
     } else if (min_b < 0.0f) {
         const float shift = -min_b;
         const float headroom = vp.max_motor_n - max_b;
         const float apply = MinF(shift, MaxF(headroom, 0.0f));
-        b0 += apply; b1m += apply; b2m += apply; b3m += apply;
+        b0 += apply;
+        b1m += apply;
+        b2m += apply;
+        b3m += apply;
     }
 
     // Limit yaw term so yaw can NEVER saturate roll/pitch authority!
@@ -845,17 +827,14 @@ inline void ComputeSe3Motors(
     const float yaw_room = MaxF(MinF(min_after, vp.max_motor_n - max_after), 0.25f);
     tz_term = ClampF(tz_term, -yaw_room, yaw_room);
 
-    m0 = ClampF(b0  - tz_term, 0.0f, vp.max_motor_n);
+    m0 = ClampF(b0 - tz_term, 0.0f, vp.max_motor_n);
     m1 = ClampF(b1m + tz_term, 0.0f, vp.max_motor_n);
     m2 = ClampF(b2m - tz_term, 0.0f, vp.max_motor_n);
     m3 = ClampF(b3m + tz_term, 0.0f, vp.max_motor_n);
 }
 
-inline int32_t StepDronePose(
-    uint64_t id,
-    float x, float y, float z,
-    float qw, float qx, float qy, float qz,
-    float sim_t) noexcept {
+inline int32_t StepDronePose(uint64_t id, float x, float y, float z, float qw, float qx, float qy, float qz,
+                             float sim_t) noexcept {
 
     auto cfg_opt = g_config.find(uint64_t{1});
     if (!cfg_opt) {
@@ -893,10 +872,10 @@ inline int32_t StepDronePose(
             self.vz = kAlphaV * rvz + (1.0f - kAlphaV) * self.vz;
 
             // Body angular velocity from q_prev^* * q_curr
-            float dq_w =  self.qw * qw + self.qx * qx + self.qy * qy + self.qz * qz;
-            float dq_x =  self.qw * qx - self.qx * qw - self.qy * qz + self.qz * qy;
-            float dq_y =  self.qw * qy + self.qx * qz - self.qy * qw - self.qz * qx;
-            float dq_z =  self.qw * qz - self.qx * qy + self.qy * qx - self.qz * qw;
+            float dq_w = self.qw * qw + self.qx * qx + self.qy * qy + self.qz * qz;
+            float dq_x = self.qw * qx - self.qx * qw - self.qy * qz + self.qz * qy;
+            float dq_y = self.qw * qy + self.qx * qz - self.qy * qw - self.qz * qx;
+            float dq_z = self.qw * qz - self.qx * qy + self.qy * qx - self.qz * qw;
             if (dq_w < 0.0f) {
                 dq_x = -dq_x;
                 dq_y = -dq_y;
@@ -965,8 +944,8 @@ inline int32_t StepDronePose(
                 4.0f * pos_err.y - 3.0f * self.vy,
                 6.0f * pos_err.z - 3.8f * self.vz,
             };
-            ComputeSe3Motors(vp, a_des, qw, qx, qy, qz, {self.wx, self.wy, self.wz},
-                             self.m0, self.m1, self.m2, self.m3);
+            ComputeSe3Motors(vp, a_des, qw, qx, qy, qz, {self.wx, self.wy, self.wz}, self.m0, self.m1, self.m2,
+                             self.m3);
         }
 
         if (g_drones.update(self) < 0) {
@@ -1000,9 +979,7 @@ inline int32_t StepDronePose(
     }
 
     // 5. Auto-advance wave choreography in `sky_crossings` (checked once per tick by drone #1)
-    if (cfg.scenario_mode == kScenarioSkyCrossings &&
-        cfg.auto_cycle != 0 &&
-        self_idx == 0 &&
+    if (cfg.scenario_mode == kScenarioSkyCrossings && cfg.auto_cycle != 0 && self_idx == 0 &&
         (sim_t - cfg.wave_start_t) >= 4.0f) {
         uint32_t active_cnt = 0;
         uint32_t arrived_cnt = 0;
@@ -1043,8 +1020,8 @@ inline int32_t StepDronePose(
     bool hit_collision = false;
 
     const float r_threat = MaxF(cfg.threat_radius, 1.5f);
-    const float r_avoid  = MaxF(cfg.avoidance_radius, 0.9f);
-    const bool avoid_on  = (cfg.avoidance_enabled != 0);
+    const float r_avoid = MaxF(cfg.avoidance_radius, 0.9f);
+    const bool avoid_on = (cfg.avoidance_enabled != 0);
     const bool is_crossing = (cfg.scenario_mode == kScenarioSkyCrossings);
 
     Vec3 a_swirl{0.0f, 0.0f, 0.0f};
@@ -1052,7 +1029,7 @@ inline int32_t StepDronePose(
     float nearest_active_dist = 999.0f;
 
     const float r_predict = MaxF(r_avoid * 1.65f, 2.80f);
-    const float r_hard    = MaxF(r_avoid * 1.24f, 2.05f);
+    const float r_hard = MaxF(r_avoid * 1.24f, 2.05f);
 
     for (size_t j = 0; j < n; ++j) {
         if (j == self_idx) continue;
@@ -1218,7 +1195,7 @@ inline int32_t StepDronePose(
                 if (dist3 < 1.12f) {
                     const float swirl = ClampF(0.35f * rep_mag, 0.0f, 4.8f);
                     a_peer.x += (-sep_dir.y) * swirl;
-                    a_peer.y += ( sep_dir.x) * swirl;
+                    a_peer.y += (sep_dir.x) * swirl;
                 }
 
                 const float rvx = self.vx - other.vx;
@@ -1256,7 +1233,7 @@ inline int32_t StepDronePose(
             if (r_center > 0.15f && r_center < 4.8f && g_dist_xy > 2.2f) {
                 const float hub_w = (1.0f - r_center / 4.8f);
                 const float tx = -self.y / r_center;
-                const float ty =  self.x / r_center;
+                const float ty = self.x / r_center;
                 const float swirl_v = base_v * 0.52f * hub_w;
                 v_des.x += tx * swirl_v;
                 v_des.y += ty * swirl_v;
@@ -1351,9 +1328,8 @@ inline int32_t StepDronePose(
             self.cmd_y = self.home_y;
             self.cmd_z = self.home_z;
             if (!under_threat) {
-                const float home_err = SqrtF(
-                    (self.home_x - self.x) * (self.home_x - self.x) +
-                    (self.home_y - self.y) * (self.home_y - self.y));
+                const float home_err = SqrtF((self.home_x - self.x) * (self.home_x - self.x) +
+                                             (self.home_y - self.y) * (self.home_y - self.y));
                 if (home_err > 0.22f) {
                     self.status = any_airborne_falling && being_pushed ? kStatusEvading : kStatusReforming;
                 } else {
@@ -1389,8 +1365,7 @@ inline int32_t StepDronePose(
         };
     }
 
-    ComputeSe3Motors(vp, a_des, qw, qx, qy, qz, {self.wx, self.wy, self.wz},
-                     self.m0, self.m1, self.m2, self.m3);
+    ComputeSe3Motors(vp, a_des, qw, qx, qy, qz, {self.wx, self.wy, self.wz}, self.m0, self.m1, self.m2, self.m3);
 
     self.nearest_dist = nearest_dist;
 
@@ -1450,9 +1425,10 @@ WHISK_FUNC(configure_swarm) {
     float failing_altitude = 10.0f;
     uint32_t reform_enabled = 1;
 
-    if (!args.ReadAll(plane_rows, plane_cols, failing_count,
-                      plane_spacing, plane_altitude, failing_altitude, reform_enabled)) {
-        return whisk::err("expected (u32 rows, u32 cols, u32 failing, f32 spacing, f32 plane_alt, f32 failing_alt, u32 reform)");
+    if (!args.ReadAll(plane_rows, plane_cols, failing_count, plane_spacing, plane_altitude, failing_altitude,
+                      reform_enabled)) {
+        return whisk::err(
+            "expected (u32 rows, u32 cols, u32 failing, f32 spacing, f32 plane_alt, f32 failing_alt, u32 reform)");
     }
     if (plane_rows == 0 || plane_cols == 0 || plane_rows * plane_cols + failing_count > kMaxDrones) {
         return whisk::err("invalid swarm dimensions (max 2048 drones)");
@@ -1485,8 +1461,12 @@ WHISK_FUNC(configure_swarm) {
 
     whisk::FmtBuf<128> msg;
     msg.str("configured falling_plane: ")
-       .u64(plane_rows).ch('x').u64(plane_cols)
-       .str(" + ").u64(failing_count).str(" failing");
+        .u64(plane_rows)
+        .ch('x')
+        .u64(plane_cols)
+        .str(" + ")
+        .u64(failing_count)
+        .str(" failing");
     whisk::LogInfo(msg.view());
 
     return whisk::ok(static_cast<uint32_t>(spawned));
@@ -1502,7 +1482,8 @@ WHISK_FUNC(configure_crossing) {
     uint32_t auto_cycle = 1;
 
     if (!args.ReadAll(swarm_count, arena_radius, cruise_speed, layers, failing_count, auto_cycle)) {
-        return whisk::err("expected (u32 swarm_count, f32 arena_radius, f32 cruise_speed, u32 layers, u32 failing_count, u32 auto_cycle)");
+        return whisk::err("expected (u32 swarm_count, f32 arena_radius, f32 cruise_speed, u32 layers, u32 "
+                          "failing_count, u32 auto_cycle)");
     }
     if (swarm_count < 4 || swarm_count + failing_count > kMaxDrones) {
         return whisk::err("sky_crossings swarm_count must be >= 4 and total <= 2048");
@@ -1543,8 +1524,11 @@ WHISK_FUNC(configure_crossing) {
 
     whisk::FmtBuf<128> msg;
     msg.str("configured sky_crossings: ")
-       .u64(swarm_count).str(" active + ").u64(failing_count)
-       .str(" failing, layers=").u64(cfg.swarm_layers);
+        .u64(swarm_count)
+        .str(" active + ")
+        .u64(failing_count)
+        .str(" failing, layers=")
+        .u64(cfg.swarm_layers);
     whisk::LogInfo(msg.view());
 
     return whisk::ok(static_cast<uint32_t>(spawned));
@@ -1699,7 +1683,8 @@ WHISK_FUNC(tune_formation) {
     float failing_altitude = 10.0f;
     float plane_spacing = 1.45f;
     if (!args.ReadAll(threat_radius, avoidance_radius, plane_altitude, failing_altitude, plane_spacing)) {
-        return whisk::err("expected (f32 threat_radius, f32 avoidance_radius, f32 plane_altitude, f32 failing_altitude, f32 plane_spacing)");
+        return whisk::err("expected (f32 threat_radius, f32 avoidance_radius, f32 plane_altitude, f32 "
+                          "failing_altitude, f32 plane_spacing)");
     }
     auto cfg_opt = g_config.find(uint64_t{1});
     if (!cfg_opt) return whisk::err("sim_config missing");
@@ -1718,7 +1703,8 @@ WHISK_FUNC(tune_formation) {
         const float span_x = MaxF(0.6f * static_cast<float>(cfg.plane_cols - 1) * cfg.plane_spacing, 0.0f);
         const float span_y = MaxF(0.6f * static_cast<float>(cfg.plane_rows - 1) * cfg.plane_spacing, 0.0f);
         uint32_t fcols = 1;
-        while (fcols * fcols < cfg.failing_count) ++fcols;
+        while (fcols * fcols < cfg.failing_count)
+            ++fcols;
         const uint32_t frows = (cfg.failing_count + fcols - 1) / fcols;
 
         uint32_t plane_idx = 0;
@@ -1743,8 +1729,10 @@ WHISK_FUNC(tune_formation) {
                 if (cfg.failing_count > 1) {
                     const uint32_t fr = fail_idx / fcols;
                     const uint32_t fc = fail_idx % fcols;
-                    const float u = (fcols > 1) ? (static_cast<float>(fc) / static_cast<float>(fcols - 1) - 0.5f) : 0.0f;
-                    const float v = (frows > 1) ? (static_cast<float>(fr) / static_cast<float>(frows - 1) - 0.5f) : 0.0f;
+                    const float u =
+                        (fcols > 1) ? (static_cast<float>(fc) / static_cast<float>(fcols - 1) - 0.5f) : 0.0f;
+                    const float v =
+                        (frows > 1) ? (static_cast<float>(fr) / static_cast<float>(frows - 1) - 0.5f) : 0.0f;
                     fx = u * span_x;
                     fy = v * span_y;
                 }
@@ -1854,77 +1842,56 @@ WHISK_FUNC(get_metrics) {
     for (size_t i = 0; i < n; ++i) {
         const Drone& d = g_scan_drones[i];
         m.total_steps += d.update_count;
-        if (d.role == kRoleActive) m.plane_count += 1;
-        else m.failing_count += 1;
-        if (d.status == kStatusEvading) m.evading_count += 1;
-        else if (d.status == kStatusReforming) m.reforming_count += 1;
-        else if (d.status == kStatusCrashed) m.crashed_count += 1;
+        if (d.role == kRoleActive)
+            m.plane_count += 1;
+        else
+            m.failing_count += 1;
+        if (d.status == kStatusEvading)
+            m.evading_count += 1;
+        else if (d.status == kStatusReforming)
+            m.reforming_count += 1;
+        else if (d.status == kStatusCrashed)
+            m.crashed_count += 1;
     }
     return whisk::ok(m);
 }
 
 WHISK_EXPORT_META(
-    whisk::fn_meta<uint32_t>("configure_swarm", whisk::args(
-        whisk::arg<uint32_t>("plane_rows"),
-        whisk::arg<uint32_t>("plane_cols"),
-        whisk::arg<uint32_t>("failing_count"),
-        whisk::arg<float>("plane_spacing"),
-        whisk::arg<float>("plane_altitude"),
-        whisk::arg<float>("failing_altitude"),
-        whisk::arg<uint32_t>("reform_enabled"))),
-    whisk::fn_meta<uint32_t>("configure_crossing", whisk::args(
-        whisk::arg<uint32_t>("swarm_count"),
-        whisk::arg<float>("arena_radius"),
-        whisk::arg<float>("cruise_speed"),
-        whisk::arg<uint32_t>("layers"),
-        whisk::arg<uint32_t>("failing_count"),
-        whisk::arg<uint32_t>("auto_cycle"))),
+    whisk::fn_meta<uint32_t>("configure_swarm",
+                             whisk::args(whisk::arg<uint32_t>("plane_rows"), whisk::arg<uint32_t>("plane_cols"),
+                                         whisk::arg<uint32_t>("failing_count"), whisk::arg<float>("plane_spacing"),
+                                         whisk::arg<float>("plane_altitude"), whisk::arg<float>("failing_altitude"),
+                                         whisk::arg<uint32_t>("reform_enabled"))),
+    whisk::fn_meta<uint32_t>("configure_crossing",
+                             whisk::args(whisk::arg<uint32_t>("swarm_count"), whisk::arg<float>("arena_radius"),
+                                         whisk::arg<float>("cruise_speed"), whisk::arg<uint32_t>("layers"),
+                                         whisk::arg<uint32_t>("failing_count"), whisk::arg<uint32_t>("auto_cycle"))),
     whisk::fn_meta<uint32_t>("next_wave"),
-    whisk::fn_meta<float>("set_cruise_speed", whisk::args(
-        whisk::arg<float>("speed"))),
-    whisk::fn_meta<uint32_t>("set_auto_cycle", whisk::args(
-        whisk::arg<uint32_t>("enable"))),
-    whisk::fn_meta<uint32_t>("trigger_failure", whisk::args(
-        whisk::arg<uint32_t>("enable"))),
-    whisk::fn_meta<uint32_t>("set_reform", whisk::args(
-        whisk::arg<uint32_t>("enable"))),
-    whisk::fn_meta<uint32_t>("set_avoidance", whisk::args(
-        whisk::arg<uint32_t>("enable"))),
-    whisk::fn_meta<uint32_t>("set_vehicle_profile", whisk::args(
-        whisk::arg<uint32_t>("profile"))),
-    whisk::fn_meta<uint32_t>("tune_params", whisk::args(
-        whisk::arg<float>("threat_radius"),
-        whisk::arg<float>("avoidance_radius"),
-        whisk::arg<float>("plane_altitude"))),
-    whisk::fn_meta<uint32_t>("tune_formation", whisk::args(
-        whisk::arg<float>("threat_radius"),
-        whisk::arg<float>("avoidance_radius"),
-        whisk::arg<float>("plane_altitude"),
-        whisk::arg<float>("failing_altitude"),
-        whisk::arg<float>("plane_spacing"))),
+    whisk::fn_meta<float>("set_cruise_speed", whisk::args(whisk::arg<float>("speed"))),
+    whisk::fn_meta<uint32_t>("set_auto_cycle", whisk::args(whisk::arg<uint32_t>("enable"))),
+    whisk::fn_meta<uint32_t>("trigger_failure", whisk::args(whisk::arg<uint32_t>("enable"))),
+    whisk::fn_meta<uint32_t>("set_reform", whisk::args(whisk::arg<uint32_t>("enable"))),
+    whisk::fn_meta<uint32_t>("set_avoidance", whisk::args(whisk::arg<uint32_t>("enable"))),
+    whisk::fn_meta<uint32_t>("set_vehicle_profile", whisk::args(whisk::arg<uint32_t>("profile"))),
+    whisk::fn_meta<uint32_t>("tune_params",
+                             whisk::args(whisk::arg<float>("threat_radius"), whisk::arg<float>("avoidance_radius"),
+                                         whisk::arg<float>("plane_altitude"))),
+    whisk::fn_meta<uint32_t>("tune_formation",
+                             whisk::args(whisk::arg<float>("threat_radius"), whisk::arg<float>("avoidance_radius"),
+                                         whisk::arg<float>("plane_altitude"), whisk::arg<float>("failing_altitude"),
+                                         whisk::arg<float>("plane_spacing"))),
     whisk::fn_meta<uint32_t>("reset_scenario"),
-    whisk::fn_meta<uint32_t>("fail_drone", whisk::args(
-        whisk::arg<uint64_t>("drone_id"),
-        whisk::arg<uint32_t>("enable"))),
+    whisk::fn_meta<uint32_t>("fail_drone",
+                             whisk::args(whisk::arg<uint64_t>("drone_id"), whisk::arg<uint32_t>("enable"))),
     whisk::fn_meta("get_config"),
-    whisk::fn_meta("report_pose", whisk::args(
-        whisk::arg<uint64_t>("id"),
-        whisk::arg<float>("x"),
-        whisk::arg<float>("y"),
-        whisk::arg<float>("z"),
-        whisk::arg<float>("qw"),
-        whisk::arg<float>("qx"),
-        whisk::arg<float>("qy"),
-        whisk::arg<float>("qz"),
-        whisk::arg<float>("sim_t"))),
-    whisk::fn_meta("report_position", whisk::args(
-        whisk::arg<uint64_t>("id"),
-        whisk::arg<float>("x"),
-        whisk::arg<float>("y"),
-        whisk::arg<float>("z"),
-        whisk::arg<float>("sim_t"))),
-    whisk::fn_meta("get_metrics")
-)
+    whisk::fn_meta("report_pose",
+                   whisk::args(whisk::arg<uint64_t>("id"), whisk::arg<float>("x"), whisk::arg<float>("y"),
+                               whisk::arg<float>("z"), whisk::arg<float>("qw"), whisk::arg<float>("qx"),
+                               whisk::arg<float>("qy"), whisk::arg<float>("qz"), whisk::arg<float>("sim_t"))),
+    whisk::fn_meta("report_position",
+                   whisk::args(whisk::arg<uint64_t>("id"), whisk::arg<float>("x"), whisk::arg<float>("y"),
+                               whisk::arg<float>("z"), whisk::arg<float>("sim_t"))),
+    whisk::fn_meta("get_metrics"))
 
 WHISK_TEST(default_formation_and_evasion) {
     WHISK_ASSERT_EQ(whisk::test::call(__init__), 0);
@@ -1932,13 +1899,11 @@ WHISK_TEST(default_formation_and_evasion) {
 
     WHISK_ASSERT_EQ(whisk::test::call(trigger_failure, uint32_t{1}), 0);
 
-    WHISK_ASSERT_EQ(whisk::test::call(report_pose,
-        uint64_t{10}, 0.0f, 0.0f, 8.0f, 1.0f, 0.0f, 0.0f, 0.0f, 2.0f), 0);
+    WHISK_ASSERT_EQ(whisk::test::call(report_pose, uint64_t{10}, 0.0f, 0.0f, 8.0f, 1.0f, 0.0f, 0.0f, 0.0f, 2.0f), 0);
     const auto fcmd = whisk::test::result<MotorCommand>();
     WHISK_ASSERT_EQ(fcmd.status, kStatusFailing);
 
-    WHISK_ASSERT_EQ(whisk::test::call(report_pose,
-        uint64_t{5}, 0.0f, 0.0f, 4.0f, 1.0f, 0.0f, 0.0f, 0.0f, 2.02f), 0);
+    WHISK_ASSERT_EQ(whisk::test::call(report_pose, uint64_t{5}, 0.0f, 0.0f, 4.0f, 1.0f, 0.0f, 0.0f, 0.0f, 2.02f), 0);
     const auto pcmd = whisk::test::result<MotorCommand>();
     WHISK_ASSERT_EQ(pcmd.status, kStatusEvading);
     WHISK_ASSERT(AbsF(pcmd.m0 - pcmd.m2) > 0.01f || AbsF(pcmd.m1 - pcmd.m3) > 0.01f);
@@ -1947,8 +1912,8 @@ WHISK_TEST(default_formation_and_evasion) {
 
 WHISK_TEST(sky_crossings_mega_swarm_and_waves) {
     WHISK_ASSERT_EQ(whisk::test::call(__init__), 0);
-    WHISK_ASSERT_EQ(whisk::test::call(configure_crossing,
-        uint32_t{120}, 12.0f, 3.5f, uint32_t{2}, uint32_t{2}, uint32_t{1}), 0);
+    WHISK_ASSERT_EQ(
+        whisk::test::call(configure_crossing, uint32_t{120}, 12.0f, 3.5f, uint32_t{2}, uint32_t{2}, uint32_t{1}), 0);
     WHISK_ASSERT_EQ(whisk::test::result<uint32_t>(), uint32_t{122});
     WHISK_ASSERT_EQ(g_drones.count(), int64_t{122});
 
@@ -1965,8 +1930,8 @@ WHISK_TEST(gazebo_x3_yaw_negative_feedback) {
     // Drone 5 tilted slightly +yaw (qw=cos(0.1), qz=+sin(0.1)) -> must apply -Z body torque!
     // On Gazebo X3, CCW rotors (m1, m3) produce -Z torque on body, CW rotors (m0, m2) produce +Z torque.
     // So to oppose +yaw, m1 & m3 MUST be HIGHER than m0 & m2!
-    WHISK_ASSERT_EQ(whisk::test::call(report_pose,
-        uint64_t{5}, 0.0f, 0.0f, 4.0f, 0.995004f, 0.0f, 0.0f, 0.099833f, 0.02f), 0);
+    WHISK_ASSERT_EQ(
+        whisk::test::call(report_pose, uint64_t{5}, 0.0f, 0.0f, 4.0f, 0.995004f, 0.0f, 0.0f, 0.099833f, 0.02f), 0);
     const auto cmd = whisk::test::result<MotorCommand>();
     WHISK_ASSERT(cmd.m1 > cmd.m0);
     WHISK_ASSERT(cmd.m3 > cmd.m2);
