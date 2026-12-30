@@ -3,4 +3,5 @@ artifacts/
 wasm/build/
 __pycache__/
 .sim_settings.json
+MUJOCO_LOG.TXT
 !assets/skydio_x2/assets/X2_lowpoly.obj
