@@ -1,0 +1,12 @@
+# syntax=docker/dockerfile:1
+# Reproducible WASM compiler image for WhiskDB C++23 Guest SDK modules
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    clang \
+    lld \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /work
+ENTRYPOINT ["clang++"]

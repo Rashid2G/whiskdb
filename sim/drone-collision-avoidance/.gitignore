@@ -1,0 +1,6 @@
+artifacts/
+.venv/
+wasm/build/
+__pycache__/
+.sim_settings.json
+!assets/skydio_x2/assets/X2_lowpoly.obj
